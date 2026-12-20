@@ -632,18 +632,18 @@ impl Player {
         let mut level_changed = false;
         background.context_menu(|ui| {
             ui.set_min_width(230.0);
-            if ui.add_enabled(loaded, egui::Button::new("Trim clip…").shortcut_text("T")).on_hover_text("Cut out a part without re-encoding").clicked() {
+            if ui.add_enabled(loaded, theme::menu_item("Trim clip…").shortcut_text("T")).on_hover_text("Cut out a part without re-encoding").clicked() {
                 choice = Some(MenuChoice::Trim);
             }
-            if ui.add_enabled(loaded, egui::Button::new("Re-encode…")).on_hover_text("Convert to H.265, H.264, AV1 or VP9").clicked() {
+            if ui.add_enabled(loaded, theme::menu_item("Re-encode…")).on_hover_text("Convert to H.265, H.264, AV1 or VP9").clicked() {
                 choice = Some(MenuChoice::Recode);
             }
             ui.separator();
-            if ui.add(egui::Button::new("Open file…").shortcut_text("O")).clicked() {
+            if ui.add(theme::menu_item("Open file…").shortcut_text("O")).clicked() {
                 choice = Some(MenuChoice::Open);
             }
-            level_changed = ui.checkbox(on_top, "Always on top").changed();
-            ui.checkbox(ask, "Ask what to do after exporting");
+            level_changed = theme::menu_check(ui, on_top, "Always on top").changed();
+            theme::menu_check(ui, ask, "Ask what to do after exporting");
         });
         if level_changed {
             let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };

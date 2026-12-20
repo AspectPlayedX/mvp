@@ -1,6 +1,6 @@
 //! The look of everything that isn't video: dark, quiet panels in the same greys as the control pill.
 
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Response, RichText, Shadow, Stroke, Ui, Vec2};
+use eframe::egui::{self, pos2, Color32, CornerRadius, Frame, Margin, Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2};
 
 pub const TEXT: Color32 = Color32::from_gray(236);
 pub const MUTED: Color32 = Color32::from_gray(150);
@@ -84,4 +84,67 @@ pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
 
 pub fn secondary(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(RichText::new(text).color(TEXT)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(84.0, 30.0)))
+}
+
+/// Side of the tick box used by every on/off control.
+const BOX: f32 = 15.0;
+
+/// The tick box: light and filled with a dark tick when on, a quiet outline when off.
+fn paint_box(ui: &Ui, rect: Rect, on: bool, hovered: bool) {
+    let dim = |c: Color32| if ui.is_enabled() { c } else { c.gamma_multiply(0.4) };
+    let painter = ui.painter();
+    if on {
+        painter.rect_filled(rect, 4.0, dim(TEXT));
+        let c = rect.center();
+        let tick = vec![c + Vec2::new(-3.6, 0.2), c + Vec2::new(-1.1, 2.6), c + Vec2::new(3.7, -2.6)];
+        painter.add(egui::Shape::line(tick, Stroke::new(1.8, PANEL)));
+    } else {
+        let edge = Color32::from_gray(if hovered { 150 } else { 106 });
+        painter.rect_stroke(rect.shrink(0.5), 4.0, Stroke::new(1.2, dim(edge)), StrokeKind::Inside);
+    }
+}
+
+/// A checkbox for dialogs: the box, then the label, which wraps if it is long.
+pub fn check(ui: &mut Ui, on: &mut bool, text: impl Into<String>) -> Response {
+    let text = text.into();
+    let color = if ui.is_enabled() { TEXT } else { MUTED };
+    let wrap = (ui.available_width() - BOX - 8.0).max(40.0);
+    let galley = ui.painter().layout(text.clone(), egui::TextStyle::Body.resolve(ui.style()), color, wrap);
+    let size = Vec2::new(BOX + 8.0 + galley.size().x, galley.size().y.max(ui.spacing().interact_size.y));
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let box_rect = Rect::from_center_size(pos2(rect.left() + BOX / 2.0, rect.center().y), Vec2::splat(BOX));
+    paint_box(ui, box_rect, *on, response.hovered());
+    ui.painter().galley(pos2(box_rect.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, &text));
+    response
+}
+
+/// The menu's left column: a tick when `on`, empty otherwise, so every item's label starts at the same place.
+fn gutter(on: bool) -> egui::Atom<'static> {
+    egui::Atom::paint(Vec2::new(14.0, 12.0), move |ui, a| {
+        if on {
+            let p = |x: f32, y: f32| a.rect.left_top() + Vec2::new(x, y);
+            ui.painter().add(egui::Shape::line(vec![p(1.5, 6.2), p(5.0, 9.6), p(12.5, 2.4)], Stroke::new(1.6, a.fallback_text_color)));
+        }
+    })
+}
+
+/// A right-click menu item, with the tick column kept empty.
+pub fn menu_item(text: &str) -> egui::Button<'_> {
+    egui::Button::new((gutter(false), text))
+}
+
+/// An on/off menu item: a tick in the left column when on, like Windows' own menus.
+pub fn menu_check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+    let mut response = ui.add(egui::Button::new((gutter(*on), text)));
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemCheckBox, true, *on, text));
+    response
 }

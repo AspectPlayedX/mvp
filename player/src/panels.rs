@@ -142,7 +142,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
         ui.end_row();
 
         ui.label("Overwrite existing files");
-        ui.checkbox(&mut settings.overwrite, "");
+        theme::check(ui, &mut settings.overwrite, "");
         ui.end_row();
     });
 
@@ -201,12 +201,12 @@ pub fn after_export(ui: &mut Ui, form: &AfterExport, settings: &mut Settings) ->
     ui.label("Do you want to do anything else with the original or the new clip?");
     ui.add_space(2.0);
 
-    ui.checkbox(&mut settings.trash_original, format!("Move the original ({}) to the Recycle Bin", file_name(&form.source)));
+    theme::check(ui, &mut settings.trash_original, format!("Move the original ({}) to the Recycle Bin", file_name(&form.source)));
     ui.indent("delete", |ui| {
-        ui.add_enabled(settings.trash_original, egui::Checkbox::new(&mut settings.delete_if_trash_fails, "Delete it permanently if the Recycle Bin can't take it"));
+        ui.add_enabled_ui(settings.trash_original, |ui| theme::check(ui, &mut settings.delete_if_trash_fails, "Delete it permanently if the Recycle Bin can't take it"));
     });
     ui.add_space(4.0);
-    ui.checkbox(&mut settings.convert_after_export, "Convert the new clip to another video codec (re-encode)");
+    theme::check(ui, &mut settings.convert_after_export, "Convert the new clip to another video codec (re-encode)");
     ui.indent("convert", |ui| {
         ui.add_enabled_ui(settings.convert_after_export, |ui| {
             codec_combo(ui, "after-codec", &mut settings.codec);
@@ -218,7 +218,7 @@ pub fn after_export(ui: &mut Ui, form: &AfterExport, settings: &mut Settings) ->
         });
     });
     ui.add_space(4.0);
-    ui.checkbox(&mut settings.ask_after_export, "Ask this after every export");
+    theme::check(ui, &mut settings.ask_after_export, "Ask this after every export");
 
     let chosen = settings.trash_original || settings.convert_after_export;
     buttons_right(ui, |ui| {
@@ -336,7 +336,7 @@ pub fn recode(ui: &mut Ui, form: &mut RecodeForm, settings: &mut Settings, encod
 
         ui.label("Graphics card");
         ui.horizontal(|ui| {
-            ui.add_enabled(encoders.is_none() || !offered.is_empty(), egui::Checkbox::new(&mut settings.hardware, "Use it"));
+            ui.add_enabled_ui(encoders.is_none() || !offered.is_empty(), |ui| theme::check(ui, &mut settings.hardware, "Use it"));
             match encoders {
                 None => {
                     ui.spinner();
