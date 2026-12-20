@@ -5,7 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use recoder::{convert, find_tools, list_encoders, probe_hardware, Canceller, CodecKey, ConvertOptions, Event, ToolSource, Tools};
+use recoder::{
+    convert, count_tracks, cut, cut_file_name, find_tools, list_encoders, probe_hardware, Canceller, CodecKey, ConvertOptions,
+    CutOptions, Event, ToolSource, Tools,
+};
 
 fn tools() -> Option<Tools> {
     let tools = match std::env::var_os("RECODER_TEST_FFMPEG_DIR") {
@@ -68,6 +71,60 @@ fn converts_a_clip_end_to_end() {
     let summary = convert(&tools, &options, &Canceller::default(), |_| {});
     assert_eq!(summary.succeeded, 1);
     assert!(dir.join("sample clip (2).mp4").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cuts_a_clip_losslessly() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no ffmpeg found");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("recoder-cut-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("long clip.mp4");
+    // a keyframe every second, so the cut lands close to where it was asked for
+    let made = Command::new(tools.ffmpeg.as_ref().unwrap())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=d=6:s=320x240:r=25"])
+        .args(["-f", "lavfi", "-i", "sine=d=6", "-c:v", "libx264", "-g", "25", "-c:a", "aac"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let tracks = count_tracks(&tools, &source);
+    assert_eq!((tracks.video, tracks.audio, tracks.kept(".mp4")), (1, 1, 2));
+
+    let target = dir.join(cut_file_name(&source, 2.0, 4.0, ".mp4"));
+    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.0, end: 4.0, overwrite: false };
+    let mut fractions = Vec::new();
+    let out = cut(&tools, &options, &Canceller::default(), |f| fractions.push(f)).unwrap();
+    assert_eq!(out, dir.join("long clip-00.00.02.000-00.00.04.000.mp4"));
+    let length: f64 = String::from_utf8(
+        Command::new(tools.ffprobe.as_ref().unwrap())
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+            .arg(&out)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    assert!((length - 2.0).abs() < 0.2, "cut is {length}s long");
+    assert_eq!(recoder::describe_file(&tools, &out).split(',').next(), Some("h264"), "must not re-encode");
+
+    // without overwrite a second cut gets its own name; with it, the first is replaced
+    assert_eq!(cut(&tools, &options, &Canceller::default(), |_| {}).unwrap(), dir.join("long clip-00.00.02.000-00.00.04.000 (2).mp4"));
+    let again = CutOptions { overwrite: true, ..options.clone() };
+    assert_eq!(cut(&tools, &again, &Canceller::default(), |_| {}).unwrap(), target);
+
+    // the source itself is never a valid target
+    let onto_source = CutOptions { target: source.clone(), overwrite: true, ..options };
+    assert!(cut(&tools, &onto_source, &Canceller::default(), |_| {}).is_err());
+    assert!(source.exists());
 
     fs::remove_dir_all(&dir).unwrap();
 }
