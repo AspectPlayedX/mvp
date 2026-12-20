@@ -1,7 +1,13 @@
 //! The player window: video only, with a title strip and a floating control pill that fade in on mouse movement.
+//! Right-click for lossless trimming and re-encoding.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod mpv;
+mod panels;
+mod settings;
+mod shell;
+mod theme;
+mod work;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,12 +17,19 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, ResizeDirection, Response, Sense, Shape, Stroke,
     StrokeKind, Ui, Vec2, ViewportCommand,
 };
+use recoder::{Canceller, Tools};
+
+use panels::{AfterAction, AfterExport, Done, DoneAction, ExportAction, ExportForm, RecodeAction, RecodeForm, Reload, Then, Working};
+use settings::Settings;
+use work::{Encoders, Msg, Step};
 
 /// Seconds without input before the controls fade out during playback.
 const HIDE_AFTER: f64 = 1.5;
 /// Width of the invisible resize border around the borderless window.
 const EDGE: f32 = 6.0;
 const TOP_BAR: f32 = 36.0;
+/// The shortest stretch that can be trimmed.
+const MIN_TRIM: f64 = 0.1;
 
 fn main() -> eframe::Result {
     let file = std::env::args_os().nth(1).map(PathBuf::from);
@@ -32,6 +45,42 @@ fn main() -> eframe::Result {
     eframe::run_native("Mpv", options, Box::new(|cc| Ok(Box::new(Player::new(cc, file)?))))
 }
 
+/// The stretch picked for a lossless trim, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Trim {
+    start: f64,
+    end: f64,
+}
+
+enum Panel {
+    Export(ExportForm),
+    Working(Working),
+    AfterExport(AfterExport),
+    Recode(RecodeForm),
+    Done(Done),
+}
+
+struct Toast {
+    text: String,
+    path: Option<PathBuf>,
+    until: f64,
+}
+
+/// What a dialog asked for this frame.
+enum Chosen {
+    Export(ExportAction),
+    After(AfterAction),
+    Recode(RecodeAction),
+    Done(DoneAction),
+    CancelJob,
+}
+
+enum MenuChoice {
+    Trim,
+    Recode,
+    Open,
+}
+
 struct Player {
     mpv: mpv::Mpv,
     title: String,
@@ -42,10 +91,20 @@ struct Player {
     over_controls: bool,
     /// seek-bar position while it is being dragged, 0-1
     scrub: Option<f64>,
+
+    tools: Tools,
+    encoders: Encoders,
+    settings: Settings,
+    saved_settings: Settings,
+    trim: Option<Trim>,
+    panel: Option<Panel>,
+    toast: Option<Toast>,
 }
 
 impl Player {
     fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Result<Self, String> {
+        theme::apply(&cc.egui_ctx);
+        let settings = Settings::load();
         let mut player = Player {
             mpv: mpv::Mpv::new(&cc.egui_ctx)?,
             title: "Mpv".into(),
@@ -55,6 +114,13 @@ impl Player {
             last_pointer: None,
             over_controls: false,
             scrub: None,
+            tools: recoder::find_tools(),
+            encoders: Encoders::default(),
+            saved_settings: settings.clone(),
+            settings,
+            trim: None,
+            panel: None,
+            toast: None,
         };
         if let Some(file) = file {
             player.open(&file);
@@ -63,9 +129,23 @@ impl Player {
     }
 
     fn open(&mut self, path: &Path) {
+        self.load(path, None, true);
+    }
+
+    fn load(&mut self, path: &Path, start: Option<f64>, play: bool) {
         self.error = None;
-        self.mpv.command(&["loadfile", &path.to_string_lossy()]);
-        self.mpv.set_flag("pause", false);
+        self.trim = None;
+        let path = path.to_string_lossy();
+        match start.filter(|s| *s > 0.0) {
+            Some(s) => self.mpv.command(&["loadfile", &path, "replace", "-1", &format!("start={s:.3}")]),
+            None => self.mpv.command(&["loadfile", &path]),
+        }
+        self.mpv.set_flag("pause", !play);
+    }
+
+    /// The file being played, if any.
+    fn current_path(&self) -> Option<PathBuf> {
+        self.mpv.get_string("path").filter(|_| self.loaded).map(PathBuf::from)
     }
 
     fn open_dialog(&mut self) {
@@ -75,10 +155,247 @@ impl Player {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context, paused: bool, volume: f64, muted: bool, fullscreen: bool) {
+    fn start_trim(&mut self, ctx: &egui::Context, position: f64, duration: f64) {
+        if !self.loaded || duration <= MIN_TRIM {
+            return;
+        }
+        let start = if position > 0.5 && position < duration - 1.0 { position } else { 0.0 };
+        self.trim = Some(Trim { start, end: duration });
+        work::warm_up(ctx, &self.tools, &self.encoders);
+    }
+
+    fn open_export(&mut self) {
+        let (Some(trim), Some(source)) = (self.trim, self.current_path()) else { return };
+        let tracks = recoder::count_tracks(&self.tools, &source);
+        self.panel = Some(Panel::Export(ExportForm::new(source, trim.start, trim.end, tracks, &self.settings)));
+    }
+
+    fn open_recode(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.current_path() else { return };
+        work::warm_up(ctx, &self.tools, &self.encoders);
+        let detail = recoder::describe_file(&self.tools, &source);
+        self.panel = Some(Panel::Recode(RecodeForm { source, detail }));
+    }
+
+    fn run_job(&mut self, ctx: &egui::Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then, now: f64) {
+        let cancel = Canceller::default();
+        let rx = work::spawn(ctx, &self.tools, &self.encoders, input, steps, &cancel);
+        self.panel = Some(Panel::Working(Working::new(rx, cancel, then, now)));
+    }
+
+    /// Stop playing `path` if it is what's open, so it can be replaced or moved. Returns where it was playing.
+    fn let_go_of(&mut self, path: &Path, position: f64) -> Option<f64> {
+        let open = self.current_path()?;
+        if !same_file(&open, path) {
+            return None;
+        }
+        self.mpv.command(&["stop"]);
+        self.loaded = false;
+        Some(position)
+    }
+
+    fn poll_job(&mut self, now: f64) {
+        let Some(Panel::Working(w)) = &mut self.panel else { return };
+        let mut finished = None;
+        while let Ok(msg) = w.rx.try_recv() {
+            match msg {
+                Msg::Stage { title, file } => {
+                    w.title = title;
+                    w.file = file;
+                    w.fraction = None;
+                    w.encoder.clear();
+                    w.stage_started = now;
+                }
+                Msg::Encoder(e) => w.encoder = e,
+                Msg::Progress(f) => w.fraction = Some(f),
+                Msg::Note(n) => w.notes.push(n),
+                Msg::Failed(e) => w.error = Some(e),
+                Msg::Finished { result } => finished = Some(result),
+            }
+        }
+        if let Some(result) = finished {
+            if let Some(Panel::Working(w)) = self.panel.take() {
+                self.finish_job(w, result, now);
+            }
+        }
+    }
+
+    fn finish_job(&mut self, w: Working, result: Option<PathBuf>, now: f64) {
+        let cancelled = w.error.as_deref() == Some("Cancelled");
+        match w.then {
+            Then::AfterCut { source } => match result.filter(|_| w.error.is_none()) {
+                Some(exported) if self.settings.ask_after_export => {
+                    let size = std::fs::metadata(&exported).map(|m| recoder::human_size(m.len())).unwrap_or_default();
+                    self.panel = Some(Panel::AfterExport(AfterExport { source, exported, size }));
+                }
+                Some(exported) => self.toast(format!("Exported {}", work::file_name(&exported)), Some(exported), now),
+                None if cancelled => self.toast("Export cancelled".into(), None, now),
+                None => {
+                    self.panel = Some(Panel::Done(Done {
+                        title: "Export didn't work".into(),
+                        notes: w.notes,
+                        error: w.error,
+                        result: None,
+                        playing_result: false,
+                    }))
+                }
+            },
+            Then::Summary { title, reload } => {
+                let mut playing_result = false;
+                if let Some(reload) = reload {
+                    let result_ok = result.as_ref().is_some_and(|r| r.exists());
+                    let target = if reload.prefer_result && result_ok {
+                        result.clone()
+                    } else if reload.original.exists() {
+                        Some(reload.original.clone())
+                    } else {
+                        result.clone().filter(|_| result_ok)
+                    };
+                    if let Some(target) = target {
+                        playing_result = result.as_ref().is_some_and(|r| same_file(r, &target));
+                        let resume = if playing_result && !same_file(&target, &reload.original) { None } else { Some(reload.resume) };
+                        self.load(&target, resume, false);
+                    }
+                }
+                if cancelled && w.notes.is_empty() {
+                    self.toast("Cancelled".into(), None, now);
+                    return;
+                }
+                let title = match (&w.error, w.notes.is_empty()) {
+                    (None, _) => title,
+                    (Some(_), true) => "That didn't work".into(),
+                    (Some(_), false) => "Partly done".into(),
+                };
+                self.panel = Some(Panel::Done(Done { title, notes: w.notes, error: w.error, result, playing_result }));
+            }
+        }
+    }
+
+    fn toast(&mut self, text: String, path: Option<PathBuf>, now: f64) {
+        self.toast = Some(Toast { text, path, until: now + 5.0 });
+    }
+
+    fn act(&mut self, ctx: &egui::Context, chosen: Chosen, position: f64, now: f64) {
+        match chosen {
+            Chosen::Export(ExportAction::Cancel) | Chosen::After(AfterAction::Skip) | Chosen::Done(DoneAction::Close) => self.panel = None,
+            Chosen::Export(ExportAction::Export(options)) => {
+                self.trim = None;
+                let source = options.source.clone();
+                self.run_job(ctx, None, vec![Step::Cut(options)], Then::AfterCut { source }, now);
+            }
+            Chosen::After(AfterAction::ShowInFolder) => {
+                if let Some(Panel::AfterExport(a)) = &self.panel {
+                    shell::show_in_folder(&a.exported);
+                }
+            }
+            Chosen::After(AfterAction::Continue) => {
+                let Some(Panel::AfterExport(a)) = self.panel.take() else { return };
+                let s = &self.settings;
+                let mut steps = Vec::new();
+                if s.convert_after_export {
+                    steps.push(Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, replace: true });
+                }
+                let mut reload = None;
+                if s.trash_original {
+                    steps.push(Step::Trash { path: a.source.clone(), delete_if_fails: s.delete_if_trash_fails });
+                    if self.let_go_of(&a.source, position).is_some() {
+                        // the original is going away: play the new clip from its start
+                        reload = Some(Reload { original: a.source.clone(), resume: 0.0, prefer_result: true });
+                    }
+                }
+                self.run_job(ctx, Some(a.exported), steps, Then::Summary { title: "All done".into(), reload }, now);
+            }
+            Chosen::Recode(RecodeAction::Cancel) => self.panel = None,
+            Chosen::Recode(RecodeAction::Convert) => {
+                let Some(Panel::Recode(form)) = self.panel.take() else { return };
+                let s = &self.settings;
+                let step = Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, replace: s.replace_original };
+                let reload = if s.replace_original {
+                    self.let_go_of(&form.source, position).map(|resume| Reload { original: form.source.clone(), resume, prefer_result: true })
+                } else {
+                    None
+                };
+                self.run_job(ctx, Some(form.source), vec![step], Then::Summary { title: "Re-encoded".into(), reload }, now);
+            }
+            Chosen::Done(DoneAction::Play(path)) => {
+                self.panel = None;
+                self.open(&path);
+            }
+            Chosen::Done(DoneAction::ShowInFolder(path)) => shell::show_in_folder(&path),
+            Chosen::CancelJob => {
+                if let Some(Panel::Working(w)) = &mut self.panel {
+                    w.cancel.cancel();
+                    w.title = "Stopping".into();
+                }
+            }
+        }
+    }
+
+    /// Draw the open dialog, if any, and report what was chosen.
+    fn draw_panel(&mut self, ctx: &egui::Context, now: f64) -> Option<Chosen> {
+        let Player { panel, settings, encoders, .. } = self;
+        let panel = panel.as_mut()?;
+        // each kind of dialog keeps its own size; sharing one id would carry the last dialog's height over
+        let kind = match panel {
+            Panel::Export(_) => "export",
+            Panel::Working(_) => "working",
+            Panel::AfterExport(_) => "after-export",
+            Panel::Recode(_) => "recode",
+            Panel::Done(_) => "done",
+        };
+        let modal = egui::Modal::new(Id::unique(("panel", kind))).frame(theme::panel_frame(ctx)).backdrop_color(Color32::from_black_alpha(130));
+        let shown = modal.show(ctx, |ui| match panel {
+            Panel::Export(form) => panels::export_options(ui, form, settings).map(Chosen::Export),
+            Panel::AfterExport(form) => panels::after_export(ui, form, settings).map(Chosen::After),
+            Panel::Recode(form) => panels::recode(ui, form, settings, encoders.get()).map(Chosen::Recode),
+            Panel::Working(w) => panels::working(ui, w, now).then_some(Chosen::CancelJob),
+            Panel::Done(d) => panels::done(ui, d).map(Chosen::Done),
+        });
+        if let Panel::Working(_) = panel {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        let should_close = shown.should_close();
+        shown.inner.or_else(|| {
+            should_close.then(|| match panel {
+                Panel::Export(_) => Some(Chosen::Export(ExportAction::Cancel)),
+                Panel::AfterExport(_) => Some(Chosen::After(AfterAction::Skip)),
+                Panel::Recode(_) => Some(Chosen::Recode(RecodeAction::Cancel)),
+                Panel::Done(_) => Some(Chosen::Done(DoneAction::Close)),
+                // a running job is only stopped by its Cancel button
+                Panel::Working(_) => None,
+            })?
+        })
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(toast) = &self.toast else { return };
+        if now >= toast.until {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64(toast.until - now));
+        let mut show = None;
+        egui::Area::new(Id::unique("toast")).anchor(Align2::CENTER_TOP, [0.0, TOP_BAR + 12.0]).show(ctx, |ui| {
+            egui::Frame::new().fill(theme::strip_fill(1.0)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&toast.text);
+                    if let Some(path) = &toast.path {
+                        if ui.link("Show in folder").clicked() {
+                            show = Some(path.clone());
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(path) = show {
+            shell::show_in_folder(&path);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, p: &Playback) {
         let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if pressed(Key::Space) || pressed(Key::K) {
-            self.mpv.set_flag("pause", !paused);
+            self.mpv.set_flag("pause", !p.paused);
         }
         if pressed(Key::ArrowRight) {
             self.mpv.command(&["seek", "5"]);
@@ -87,22 +404,42 @@ impl Player {
             self.mpv.command(&["seek", "-5"]);
         }
         if pressed(Key::ArrowUp) {
-            self.mpv.set_f64("volume", (volume + 5.0).min(100.0));
+            self.mpv.set_f64("volume", (p.volume + 5.0).min(100.0));
         }
         if pressed(Key::ArrowDown) {
-            self.mpv.set_f64("volume", (volume - 5.0).max(0.0));
+            self.mpv.set_f64("volume", (p.volume - 5.0).max(0.0));
         }
         if pressed(Key::M) {
-            self.mpv.set_flag("mute", !muted);
+            self.mpv.set_flag("mute", !p.muted);
         }
         if pressed(Key::F) || pressed(Key::Enter) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!p.fullscreen));
         }
-        if fullscreen && pressed(Key::Escape) {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        if pressed(Key::Escape) {
+            if p.fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            } else {
+                self.trim = None;
+            }
         }
-        if pressed(Key::O) {
-            self.open_dialog();
+        if let Some(trim) = &mut self.trim {
+            // the same keys as LosslessCut: I and O mark the start and the end
+            if pressed(Key::I) {
+                trim.start = p.position.min(trim.end - MIN_TRIM).max(0.0);
+            }
+            if pressed(Key::O) {
+                trim.end = p.position.max(trim.start + MIN_TRIM).min(p.duration);
+            }
+            if pressed(Key::E) {
+                self.open_export();
+            }
+        } else {
+            if pressed(Key::O) {
+                self.open_dialog();
+            }
+            if pressed(Key::T) {
+                self.start_trim(ctx, p.position, p.duration);
+            }
         }
     }
 }
@@ -114,6 +451,9 @@ impl eframe::App for Player {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.mpv.free_renderer();
+        if let Some(Panel::Working(w)) = &self.panel {
+            w.cancel.cancel();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -130,8 +470,10 @@ impl eframe::App for Player {
                 }
             }
         }
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty())) {
-            self.open(&path);
+        if self.panel.is_none() {
+            if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty())) {
+                self.open(&path);
+            }
         }
 
         let title = self.mpv.get_string("media-title").filter(|_| self.loaded).unwrap_or_else(|| "Mpv".into());
@@ -140,25 +482,35 @@ impl eframe::App for Player {
             self.title = title;
         }
 
-        let paused = self.mpv.get_flag("pause");
-        let position = self.mpv.get_f64("time-pos").unwrap_or(0.0);
-        let duration = self.mpv.get_f64("duration").unwrap_or(0.0);
-        let volume = self.mpv.get_f64("volume").unwrap_or(100.0);
-        let muted = self.mpv.get_flag("mute");
         let (fullscreen, maximized) =
             ctx.input(|i| (i.viewport().fullscreen.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
+        let p = Playback {
+            paused: self.mpv.get_flag("pause"),
+            position: self.mpv.get_f64("time-pos").unwrap_or(0.0),
+            duration: self.mpv.get_f64("duration").unwrap_or(0.0),
+            volume: self.mpv.get_f64("volume").unwrap_or(100.0),
+            muted: self.mpv.get_flag("mute"),
+            fullscreen,
+        };
+        let now = ctx.input(|i| i.time);
 
-        self.shortcuts(&ctx, paused, volume, muted, fullscreen);
-
-        let wheel: f32 = ctx.input(|i| i.raw.events.iter().filter_map(|e| match e { egui::Event::MouseWheel { delta, .. } => Some(delta.y), _ => None }).sum());
-        if wheel != 0.0 {
-            self.mpv.set_f64("volume", (volume + 5.0 * wheel.signum() as f64).clamp(0.0, 100.0));
+        self.poll_job(now);
+        // while a dialog is open, keys belong to it (typing a file name must not pause the video)
+        if self.panel.is_none() {
+            self.shortcuts(&ctx, &p);
+            let wheel: f32 = ctx.input(|i| i.raw.events.iter().filter_map(|e| match e { egui::Event::MouseWheel { delta, .. } => Some(delta.y), _ => None }).sum());
+            if wheel != 0.0 {
+                self.mpv.set_f64("volume", (p.volume + 5.0 * wheel.signum() as f64).clamp(0.0, 100.0));
+                self.last_activity = now;
+            }
+        }
+        if !self.loaded {
+            self.trim = None;
         }
 
-        let now = ctx.input(|i| i.time);
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let input_seen = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
-        if pointer != self.last_pointer || input_seen || wheel != 0.0 {
+        if pointer != self.last_pointer || input_seen {
             self.last_activity = now;
             self.last_pointer = pointer;
         }
@@ -176,15 +528,16 @@ impl eframe::App for Player {
         });
 
         let idle_for = now - self.last_activity;
-        let visible = !self.loaded || paused || self.scrub.is_some() || self.over_controls || idle_for < HIDE_AFTER;
+        let busy = self.trim.is_some() || self.panel.is_some();
+        let visible = !self.loaded || p.paused || busy || self.scrub.is_some() || self.over_controls || idle_for < HIDE_AFTER;
         let alpha = ctx.animate_bool_with_time(Id::unique("chrome"), visible, 0.18);
-        if visible && self.loaded && !paused {
+        if visible && self.loaded && !p.paused && !busy {
             ctx.request_repaint_after(Duration::from_secs_f64((HIDE_AFTER - idle_for).max(0.05)));
         }
 
-        // the whole window: drag to move, double-click for fullscreen, click to pause
+        // the whole window: drag to move, double-click for fullscreen, click to pause, right-click for the menu
         let background = ui.interact(rect, Id::unique("video"), Sense::click_and_drag());
-        let resize = if fullscreen || maximized || !visible { None } else { pointer.and_then(|p| edge_at(rect, p)) };
+        let resize = if fullscreen || maximized || !visible { None } else { pointer.and_then(|at| edge_at(rect, at)) };
         if let Some(direction) = resize {
             ctx.set_cursor_icon(resize_cursor(direction));
             if ctx.input(|i| i.pointer.primary_pressed()) {
@@ -197,19 +550,29 @@ impl eframe::App for Player {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
             // the first click of the pair already toggled pause; undo it
             if self.loaded {
-                self.mpv.set_flag("pause", !paused);
+                self.mpv.set_flag("pause", !p.paused);
             }
         } else if background.clicked() && self.loaded {
-            self.mpv.set_flag("pause", !paused);
+            self.mpv.set_flag("pause", !p.paused);
         }
+        self.context_menu(&ctx, &background, &p);
 
-        if !self.loaded {
+        if !self.loaded && self.panel.is_none() {
             let painter = ui.painter();
             painter.text(rect.center(), Align2::CENTER_CENTER, "Drop a video or press O", FontId::proportional(16.0), Color32::from_gray(150));
             if let Some(error) = &self.error {
                 let at = rect.center() + Vec2::new(0.0, 26.0);
-                painter.text(at, Align2::CENTER_CENTER, format!("Couldn't play that file: {error}"), FontId::proportional(13.0), Color32::from_rgb(240, 149, 149));
+                painter.text(at, Align2::CENTER_CENTER, format!("Couldn't play that file: {error}"), FontId::proportional(13.0), theme::ERROR);
             }
+        }
+
+        if let Some(chosen) = self.draw_panel(&ctx, now) {
+            self.act(&ctx, chosen, p.position, now);
+        }
+        self.draw_toast(&ctx, now);
+        if self.settings != self.saved_settings {
+            self.settings.save();
+            self.saved_settings = self.settings.clone();
         }
 
         if alpha <= 0.0 {
@@ -220,10 +583,14 @@ impl eframe::App for Player {
 
         let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TOP_BAR));
         let pill = Rect::from_min_max(Pos2::new(rect.left() + 12.0, rect.bottom() - 68.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0));
-        self.over_controls = pointer.is_some_and(|p| top.contains(p) || pill.contains(p));
+        let strip = Rect::from_min_max(Pos2::new(pill.left(), pill.top() - 50.0), Pos2::new(pill.right(), pill.top() - 8.0));
+        self.over_controls = pointer.is_some_and(|at| top.contains(at) || pill.contains(at) || (self.trim.is_some() && strip.contains(at)));
 
         self.top_bar(ui, top, alpha, maximized, fullscreen);
-        self.control_pill(ui, pill, alpha, Playback { paused, position, duration, volume, muted, fullscreen });
+        self.control_pill(ui, pill, alpha, &p);
+        if self.trim.is_some() {
+            self.trim_strip(ui, strip, alpha, &p);
+        }
     }
 }
 
@@ -237,6 +604,63 @@ struct Playback {
 }
 
 impl Player {
+    fn context_menu(&mut self, ctx: &egui::Context, background: &Response, p: &Playback) {
+        let loaded = self.loaded;
+        let mut choice = None;
+        let ask = &mut self.settings.ask_after_export;
+        background.context_menu(|ui| {
+            ui.set_min_width(230.0);
+            if ui.add_enabled(loaded, egui::Button::new("Trim clip…").shortcut_text("T")).on_hover_text("Cut out a part without re-encoding").clicked() {
+                choice = Some(MenuChoice::Trim);
+            }
+            if ui.add_enabled(loaded, egui::Button::new("Re-encode…")).on_hover_text("Convert to H.265, H.264, AV1 or VP9").clicked() {
+                choice = Some(MenuChoice::Recode);
+            }
+            ui.separator();
+            if ui.add(egui::Button::new("Open file…").shortcut_text("O")).clicked() {
+                choice = Some(MenuChoice::Open);
+            }
+            ui.checkbox(ask, "Ask what to do after exporting");
+        });
+        match choice {
+            Some(MenuChoice::Trim) => self.start_trim(ctx, p.position, p.duration),
+            Some(MenuChoice::Recode) => self.open_recode(ctx),
+            Some(MenuChoice::Open) => self.open_dialog(),
+            None => {}
+        }
+    }
+
+    /// The strip above the controls while trimming: the start and end, the length, and Export.
+    fn trim_strip(&mut self, ui: &mut Ui, strip: Rect, alpha: f32, p: &Playback) {
+        let Some(mut trim) = self.trim else { return };
+        ui.painter().rect_filled(strip, 10.0, theme::strip_fill(alpha));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new().max_rect(strip.shrink2(Vec2::new(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.set_opacity(alpha);
+        let mut export = false;
+        let mut cancel = false;
+        child.label(egui::RichText::new("Trim").strong().color(theme::TEXT));
+        child.add_space(4.0);
+        if child.button(format!("Start  {}", panels::precise_time(trim.start))).on_hover_text("Set the start to here (I)").clicked() {
+            trim.start = p.position.min(trim.end - MIN_TRIM).max(0.0);
+        }
+        if child.button(format!("End  {}", panels::precise_time(trim.end))).on_hover_text("Set the end to here (O)").clicked() {
+            trim.end = p.position.max(trim.start + MIN_TRIM).min(p.duration);
+        }
+        theme::muted(&mut child, panels::length_text(trim.end - trim.start));
+        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            export = theme::primary(ui, "Export…", true).on_hover_text("E").clicked();
+            cancel = theme::secondary(ui, "Cancel").on_hover_text("Esc").clicked();
+        });
+        self.trim = Some(trim);
+        if cancel {
+            self.trim = None;
+        } else if export {
+            self.open_export();
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut Ui, top: Rect, alpha: f32, maximized: bool, fullscreen: bool) {
         let ctx = ui.ctx().clone();
         let fg = foreground(alpha);
@@ -294,11 +718,11 @@ impl Player {
         ui.painter().line_segment([m - Vec2::new(5.0, 0.0), m + Vec2::new(5.0, 0.0)], stroke);
     }
 
-    fn control_pill(&mut self, ui: &mut Ui, pill: Rect, alpha: f32, p: Playback) {
+    fn control_pill(&mut self, ui: &mut Ui, pill: Rect, alpha: f32, p: &Playback) {
         let ctx = ui.ctx().clone();
         let fg = foreground(alpha);
         let painter = ui.painter().clone();
-        painter.rect_filled(pill, 10.0, Color32::from_rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8));
+        painter.rect_filled(pill, 10.0, theme::strip_fill(alpha));
 
         // seek bar
         let track = Rect::from_min_max(Pos2::new(pill.left() + 14.0, pill.top() + 14.0), Pos2::new(pill.right() - 14.0, pill.top() + 18.0));
@@ -326,14 +750,27 @@ impl Player {
         let active = seek.hovered() || self.scrub.is_some();
         let bar = if active { track.expand2(Vec2::new(0.0, 1.0)) } else { track };
         painter.rect_filled(bar, 2.0, Color32::from_gray(70).gamma_multiply(alpha));
+        let x_of = |seconds: f64| bar.left() + bar.width() * (seconds / p.duration.max(f64::EPSILON)).clamp(0.0, 1.0) as f32;
         let filled_x = bar.left() + bar.width() * shown as f32;
-        painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(filled_x, bar.bottom())), 2.0, fg);
+        if let Some(trim) = self.trim {
+            // while trimming, the kept stretch is what stands out; the playhead is a thin line
+            let (xs, xe) = (x_of(trim.start), x_of(trim.end));
+            painter.rect_filled(Rect::from_min_max(Pos2::new(xs, bar.top() - 2.0), Pos2::new(xe, bar.bottom() + 2.0)), 2.0, fg.gamma_multiply(0.55));
+            painter.rect_filled(Rect::from_center_size(Pos2::new(filled_x, bar.center().y), Vec2::new(2.0, 14.0)), 1.0, fg);
+        } else {
+            painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(filled_x, bar.bottom())), 2.0, fg);
+            if active {
+                painter.circle_filled(Pos2::new(filled_x, bar.center().y), 6.0, fg);
+            }
+        }
         if active {
-            painter.circle_filled(Pos2::new(filled_x, bar.center().y), 6.0, fg);
             if let (Some(hover), true) = (seek.hover_pos(), p.duration > 0.0) {
                 let at = Pos2::new(hover.x.clamp(track.left() + 20.0, track.right() - 20.0), track.top() - 14.0);
                 painter.text(at, Align2::CENTER_CENTER, fmt_time(fraction_at(hover.x) * p.duration), FontId::proportional(12.0), fg);
             }
+        }
+        if self.trim.is_some() && p.duration > 0.0 {
+            self.trim_handles(ui, bar, alpha, p, &fraction_at);
         }
 
         // buttons row
@@ -406,10 +843,52 @@ impl Player {
             }
         }
     }
+
+    /// The start and end markers on the seek bar. Dragging one shows the frame under it.
+    fn trim_handles(&mut self, ui: &mut Ui, bar: Rect, alpha: f32, p: &Playback, fraction_at: &dyn Fn(f32) -> f64) {
+        let Some(mut trim) = self.trim else { return };
+        let fg = foreground(alpha);
+        for (is_start, id) in [(true, "trim-start"), (false, "trim-end")] {
+            let seconds = if is_start { trim.start } else { trim.end };
+            let x = bar.left() + bar.width() * (seconds / p.duration).clamp(0.0, 1.0) as f32;
+            let handle = ui.interact(Rect::from_center_size(Pos2::new(x, bar.center().y), Vec2::new(14.0, 26.0)), Id::unique(id), Sense::drag());
+            if handle.hovered() || handle.dragged() {
+                ctx_cursor(ui, CursorIcon::ResizeHorizontal);
+            }
+            if let Some(at) = handle.interact_pointer_pos().filter(|_| handle.dragged()) {
+                let t = fraction_at(at.x) * p.duration;
+                if is_start {
+                    trim.start = t.min(trim.end - MIN_TRIM).max(0.0);
+                } else {
+                    trim.end = t.max(trim.start + MIN_TRIM).min(p.duration);
+                }
+                let now = if is_start { trim.start } else { trim.end };
+                self.mpv.command(&["seek", &format!("{now:.3}"), "absolute+keyframes"]);
+            }
+            if handle.drag_stopped() {
+                let now = if is_start { trim.start } else { trim.end };
+                self.mpv.command(&["seek", &format!("{now:.3}"), "absolute+exact"]);
+            }
+            let label_text = if is_start { "Trim start" } else { "Trim end" };
+            handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, label_text));
+            let grow = if handle.hovered() || handle.dragged() { 1.0 } else { 0.0 };
+            ui.painter().rect_filled(Rect::from_center_size(Pos2::new(x, bar.center().y), Vec2::new(4.0 + grow, 18.0 + 2.0 * grow)), 2.0, fg);
+        }
+        self.trim = Some(trim);
+    }
+}
+
+fn ctx_cursor(ui: &Ui, icon: CursorIcon) {
+    ui.ctx().set_cursor_icon(icon);
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
+    abs(a) == abs(b)
 }
 
 fn foreground(alpha: f32) -> Color32 {
-    Color32::from_gray(236).gamma_multiply(alpha)
+    theme::TEXT.gamma_multiply(alpha)
 }
 
 fn label(response: &Response, text: &str) {
@@ -484,5 +963,11 @@ mod tests {
         assert_eq!(edge_at(w, Pos2::new(798.0, 448.0)), Some(ResizeDirection::SouthEast));
         assert_eq!(edge_at(w, Pos2::new(400.0, 1.0)), Some(ResizeDirection::North));
         assert_eq!(edge_at(w, Pos2::new(1.0, 1.0)), Some(ResizeDirection::NorthWest));
+    }
+
+    #[test]
+    fn same_file_ignores_case_and_relative_parts() {
+        assert!(same_file(Path::new("C:/Videos/Clip.mp4"), Path::new("c:/videos/clip.MP4")));
+        assert!(!same_file(Path::new("C:/Videos/a.mp4"), Path::new("C:/Videos/b.mp4")));
     }
 }
