@@ -42,6 +42,8 @@ struct Player {
     over_controls: bool,
     /// seek-bar position while it is being dragged, 0-1
     scrub: Option<f64>,
+    /// whether the pointer moved since pressing the seek bar, so release needs an exact seek of its own
+    scrub_moved: bool,
 }
 
 impl Player {
@@ -55,6 +57,7 @@ impl Player {
             last_pointer: None,
             over_controls: false,
             scrub: None,
+            scrub_moved: false,
         };
         if let Some(file) = file {
             player.open(&file);
@@ -219,11 +222,11 @@ impl eframe::App for Player {
         }
 
         let top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TOP_BAR));
-        let pill = Rect::from_min_max(Pos2::new(rect.left() + 12.0, rect.bottom() - 68.0), Pos2::new(rect.right() - 12.0, rect.bottom() - 12.0));
-        self.over_controls = pointer.is_some_and(|p| top.contains(p) || pill.contains(p));
+        let bottom = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.bottom() - 44.0), Pos2::new(rect.right() - 8.0, rect.bottom()));
+        self.over_controls = pointer.is_some_and(|p| top.contains(p) || bottom.contains(p));
 
         self.top_bar(ui, top, alpha, maximized, fullscreen);
-        self.control_pill(ui, pill, alpha, Playback { paused, position, duration, volume, muted, fullscreen });
+        self.control_bar(ui, bottom, alpha, Playback { paused, position, duration, volume, muted, fullscreen });
     }
 }
 
@@ -240,7 +243,7 @@ impl Player {
     fn top_bar(&mut self, ui: &mut Ui, top: Rect, alpha: f32, maximized: bool, fullscreen: bool) {
         let ctx = ui.ctx().clone();
         let fg = foreground(alpha);
-        ui.painter().rect_filled(top, 0.0, Color32::from_black_alpha((120.0 * alpha) as u8));
+        scrim(ui.painter(), Rect::from_min_size(top.min, Vec2::new(top.width(), 72.0)), 0.55 * alpha, 0.0);
 
         let button = Vec2::new(44.0, TOP_BAR);
         let close = Rect::from_min_size(Pos2::new(top.right() - button.x, top.top()), button);
@@ -248,13 +251,7 @@ impl Player {
         let min = max.translate(Vec2::new(-button.x, 0.0));
 
         let title_area = Rect::from_min_max(top.min + Vec2::new(14.0, 0.0), Pos2::new(min.left() - 8.0, top.bottom()));
-        ui.painter().with_clip_rect(title_area).text(
-            title_area.left_center(),
-            Align2::LEFT_CENTER,
-            &self.title,
-            FontId::proportional(13.0),
-            fg,
-        );
+        shadow_text(&ui.painter().with_clip_rect(title_area), title_area.left_center(), Align2::LEFT_CENTER, &self.title, FontId::proportional(13.0), fg);
 
         if fullscreen {
             return;
@@ -294,54 +291,19 @@ impl Player {
         ui.painter().line_segment([m - Vec2::new(5.0, 0.0), m + Vec2::new(5.0, 0.0)], stroke);
     }
 
-    fn control_pill(&mut self, ui: &mut Ui, pill: Rect, alpha: f32, p: Playback) {
+    fn control_bar(&mut self, ui: &mut Ui, area: Rect, alpha: f32, p: Playback) {
         let ctx = ui.ctx().clone();
         let fg = foreground(alpha);
         let painter = ui.painter().clone();
-        painter.rect_filled(pill, 10.0, Color32::from_rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8));
+        // no box: a soft fade from the video into shadow keeps white text readable on bright frames
+        scrim(&painter, Rect::from_min_max(Pos2::new(area.left(), area.bottom() - 96.0), area.max), 0.0, 0.6 * alpha);
 
-        // seek bar
-        let track = Rect::from_min_max(Pos2::new(pill.left() + 14.0, pill.top() + 14.0), Pos2::new(pill.right() - 14.0, pill.top() + 18.0));
-        let seek = ui.interact(track.expand2(Vec2::new(6.0, 9.0)), Id::unique("seek"), Sense::click_and_drag());
-        let fraction_at = |x: f32| f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0));
-        if p.duration > 0.0 {
-            if seek.is_pointer_button_down_on() {
-                if let Some(at) = seek.interact_pointer_pos() {
-                    let f = fraction_at(at.x);
-                    if self.scrub != Some(f) {
-                        self.scrub = Some(f);
-                        self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+keyframes"]);
-                    }
-                }
-            }
-            if seek.drag_stopped() || seek.clicked() {
-                if let Some(f) = seek.interact_pointer_pos().map(|at| fraction_at(at.x)).or(self.scrub) {
-                    self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+exact"]);
-                }
-                self.scrub = None;
-            }
-        }
-        let shown = self.scrub.unwrap_or(if p.duration > 0.0 { p.position / p.duration } else { 0.0 }).clamp(0.0, 1.0);
-        seek.widget_info(|| egui::WidgetInfo::slider(true, shown * 100.0, "Seek"));
-        let active = seek.hovered() || self.scrub.is_some();
-        let bar = if active { track.expand2(Vec2::new(0.0, 1.0)) } else { track };
-        painter.rect_filled(bar, 2.0, Color32::from_gray(70).gamma_multiply(alpha));
-        let filled_x = bar.left() + bar.width() * shown as f32;
-        painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(filled_x, bar.bottom())), 2.0, fg);
-        if active {
-            painter.circle_filled(Pos2::new(filled_x, bar.center().y), 6.0, fg);
-            if let (Some(hover), true) = (seek.hover_pos(), p.duration > 0.0) {
-                let at = Pos2::new(hover.x.clamp(track.left() + 20.0, track.right() - 20.0), track.top() - 14.0);
-                painter.text(at, Align2::CENTER_CENTER, fmt_time(fraction_at(hover.x) * p.duration), FontId::proportional(12.0), fg);
-            }
-        }
-
-        // buttons row
-        let y = pill.bottom() - 19.0;
-        let size = Vec2::splat(30.0);
+        let y = area.bottom() - 22.0;
+        let size = Vec2::splat(28.0);
         let stroke = Stroke::new(1.5, fg);
 
-        let play = Rect::from_center_size(Pos2::new(pill.left() + 28.0, y), size);
+        // play / pause
+        let play = Rect::from_center_size(Pos2::new(area.left() + 22.0, y), size);
         let play_label = if p.paused { "Play (Space)" } else { "Pause (Space)" };
         if icon_button(ui, play, "play", play_label, alpha, 6.0).clicked() {
             self.mpv.set_flag("pause", !p.paused);
@@ -350,14 +312,19 @@ impl Player {
         if p.paused {
             painter.add(Shape::convex_polygon(vec![c + Vec2::new(-4.0, -7.0), c + Vec2::new(7.0, 0.0), c + Vec2::new(-4.0, 7.0)], fg, Stroke::NONE));
         } else {
-            painter.rect_filled(Rect::from_center_size(c - Vec2::new(4.0, 0.0), Vec2::new(3.5, 13.0)), 1.0, fg);
-            painter.rect_filled(Rect::from_center_size(c + Vec2::new(4.0, 0.0), Vec2::new(3.5, 13.0)), 1.0, fg);
+            painter.rect_filled(Rect::from_center_size(c - Vec2::new(3.5, 0.0), Vec2::new(3.0, 12.0)), 1.0, fg);
+            painter.rect_filled(Rect::from_center_size(c + Vec2::new(3.5, 0.0), Vec2::new(3.0, 12.0)), 1.0, fg);
         }
 
+        // time, in a slot sized for its widest digits so the seek bar does not twitch as numbers change
         let time = format!("{} / {}", fmt_time(p.position), fmt_time(p.duration));
-        painter.text(Pos2::new(play.right() + 8.0, y), Align2::LEFT_CENTER, time, FontId::proportional(13.0), fg);
+        let font = FontId::proportional(12.5);
+        let widest: String = time.chars().map(|ch| if ch.is_ascii_digit() { '0' } else { ch }).collect();
+        let slot = painter.layout_no_wrap(widest, font.clone(), fg).size().x;
+        shadow_text(&painter, Pos2::new(play.right() + 6.0, y), Align2::LEFT_CENTER, time, font, fg);
 
-        let full = Rect::from_center_size(Pos2::new(pill.right() - 28.0, y), size);
+        // right side, from the edge inwards: fullscreen, volume slider, mute
+        let full = Rect::from_center_size(Pos2::new(area.right() - 22.0, y), size);
         let full_label = if p.fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" };
         if icon_button(ui, full, "fullscreen", full_label, alpha, 6.0).clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!p.fullscreen));
@@ -368,8 +335,7 @@ impl Player {
             painter.line_segment([corner, corner + Vec2::new(0.0, 4.0 * dy)], stroke);
         }
 
-        // volume: slider, with a mute button to its left
-        let slider = Rect::from_min_max(Pos2::new(full.left() - 82.0, y - 2.0), Pos2::new(full.left() - 10.0, y + 2.0));
+        let slider = Rect::from_min_max(Pos2::new(full.left() - 62.0, y - 1.5), Pos2::new(full.left() - 8.0, y + 1.5));
         let volume_response = ui.interact(slider.expand2(Vec2::new(4.0, 10.0)), Id::unique("volume"), Sense::click_and_drag());
         if volume_response.is_pointer_button_down_on() {
             if let Some(at) = volume_response.interact_pointer_pos() {
@@ -382,30 +348,101 @@ impl Player {
         }
         volume_response.widget_info(|| egui::WidgetInfo::slider(true, p.volume, "Volume"));
         let level = if p.muted { 0.0 } else { (p.volume / 100.0) as f32 };
-        painter.rect_filled(slider, 2.0, Color32::from_gray(70).gamma_multiply(alpha));
-        painter.rect_filled(Rect::from_min_max(slider.min, Pos2::new(slider.left() + slider.width() * level, slider.bottom())), 2.0, fg);
+        painter.rect_filled(slider, 1.5, Color32::from_white_alpha((70.0 * alpha) as u8));
+        painter.rect_filled(Rect::from_min_max(slider.min, Pos2::new(slider.left() + slider.width() * level, slider.bottom())), 1.5, fg);
 
-        let speaker = Rect::from_center_size(Pos2::new(slider.left() - 20.0, y), size);
+        let speaker = Rect::from_center_size(Pos2::new(slider.left() - 18.0, y), size);
         let mute_label = if p.muted { "Unmute (M)" } else { "Mute (M)" };
         if icon_button(ui, speaker, "mute", mute_label, alpha, 6.0).clicked() {
             self.mpv.set_flag("mute", !p.muted);
         }
-        let s = speaker.center() - Vec2::new(3.0, 0.0);
+        // speaker: a small box and cone, then curved waves (one or two by level), or a cross when muted
+        let s = speaker.center() - Vec2::new(4.0, 0.0);
         painter.add(Shape::convex_polygon(
-            vec![s + Vec2::new(-5.0, -2.5), s + Vec2::new(-2.0, -2.5), s + Vec2::new(2.5, -6.0), s + Vec2::new(2.5, 6.0), s + Vec2::new(-2.0, 2.5), s + Vec2::new(-5.0, 2.5)],
+            vec![s + Vec2::new(-4.5, -2.5), s + Vec2::new(-1.5, -2.5), s + Vec2::new(2.5, -6.0), s + Vec2::new(2.5, 6.0), s + Vec2::new(-1.5, 2.5), s + Vec2::new(-4.5, 2.5)],
             fg,
             Stroke::NONE,
         ));
         if p.muted || p.volume <= 0.0 {
-            painter.line_segment([s + Vec2::new(5.0, -3.0), s + Vec2::new(10.0, 3.0)], stroke);
-            painter.line_segment([s + Vec2::new(5.0, 3.0), s + Vec2::new(10.0, -3.0)], stroke);
+            painter.line_segment([s + Vec2::new(6.0, -3.0), s + Vec2::new(11.0, 3.0)], stroke);
+            painter.line_segment([s + Vec2::new(6.0, 3.0), s + Vec2::new(11.0, -3.0)], stroke);
         } else {
-            painter.line_segment([s + Vec2::new(5.5, -2.5), s + Vec2::new(5.5, 2.5)], stroke);
-            if p.volume > 50.0 {
-                painter.line_segment([s + Vec2::new(8.5, -4.5), s + Vec2::new(8.5, 4.5)], stroke);
+            let waves = if p.volume > 50.0 { 2 } else { 1 };
+            for radius in [4.5, 8.0].into_iter().take(waves) {
+                painter.add(Shape::line(arc(s + Vec2::new(2.5, 0.0), radius, 0.8), stroke));
+            }
+        }
+
+        // seek bar fills the space between the time and the volume
+        let track = Rect::from_min_max(Pos2::new(play.right() + 6.0 + slot + 14.0, y - 1.5), Pos2::new(speaker.left() - 12.0, y + 1.5));
+        if track.width() < 40.0 {
+            return;
+        }
+        let seek = ui.interact(track.expand2(Vec2::new(6.0, 10.0)), Id::unique("seek"), Sense::click_and_drag());
+        let fraction_at = |x: f32| f64::from(((x - track.left()) / track.width()).clamp(0.0, 1.0));
+        if p.duration > 0.0 {
+            if seek.is_pointer_button_down_on() {
+                if let Some(at) = seek.interact_pointer_pos() {
+                    let f = fraction_at(at.x);
+                    if self.scrub.is_none() {
+                        // seek on press, not release: a click lands one exact seek with no wait for the button to come up
+                        self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+exact"]);
+                        self.scrub = Some(f);
+                        self.scrub_moved = false;
+                    } else if self.scrub != Some(f) {
+                        // while dragging, keyframe seeks keep up with the pointer
+                        self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+keyframes"]);
+                        self.scrub = Some(f);
+                        self.scrub_moved = true;
+                    }
+                }
+            } else if let Some(f) = self.scrub.take() {
+                if self.scrub_moved {
+                    self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+exact"]);
+                }
+            }
+        }
+        let shown = self.scrub.unwrap_or(if p.duration > 0.0 { p.position / p.duration } else { 0.0 }).clamp(0.0, 1.0);
+        seek.widget_info(|| egui::WidgetInfo::slider(true, shown * 100.0, "Seek"));
+        let active = seek.hovered() || self.scrub.is_some();
+        let bar = if active { track.expand2(Vec2::new(0.0, 1.0)) } else { track };
+        painter.rect_filled(bar, 2.0, Color32::from_white_alpha((70.0 * alpha) as u8));
+        let filled_x = bar.left() + bar.width() * shown as f32;
+        painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(filled_x, bar.bottom())), 2.0, fg);
+        if active {
+            painter.circle_filled(Pos2::new(filled_x, bar.center().y), 5.5, fg);
+            if let (Some(hover), true) = (seek.hover_pos(), p.duration > 0.0) {
+                let at = Pos2::new(hover.x.clamp(track.left() + 16.0, track.right() - 16.0), track.top() - 14.0);
+                shadow_text(&painter, at, Align2::CENTER_CENTER, fmt_time(fraction_at(hover.x) * p.duration), FontId::proportional(12.0), fg);
             }
         }
     }
+}
+
+/// Points along a circular arc opening to the right, `half_angle` radians either side of horizontal.
+fn arc(center: Pos2, radius: f32, half_angle: f32) -> Vec<Pos2> {
+    (0..=8).map(|i| half_angle * (i as f32 / 4.0 - 1.0)).map(|a| center + radius * Vec2::new(a.cos(), a.sin())).collect()
+}
+
+/// A vertical fade to black, for legibility over video without a hard-edged box.
+fn scrim(painter: &egui::Painter, rect: Rect, top_alpha: f32, bottom_alpha: f32) {
+    let shade = |a: f32| Color32::from_black_alpha((a.clamp(0.0, 1.0) * 255.0) as u8);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), shade(top_alpha));
+    mesh.colored_vertex(rect.right_top(), shade(top_alpha));
+    mesh.colored_vertex(rect.left_bottom(), shade(bottom_alpha));
+    mesh.colored_vertex(rect.right_bottom(), shade(bottom_alpha));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Text with a 1px drop shadow so it stays legible on any frame.
+fn shadow_text(painter: &egui::Painter, at: Pos2, align: Align2, text: impl ToString, font: FontId, fg: Color32) {
+    let text = text.to_string();
+    let shadow = Color32::from_black_alpha(fg.a() / 2);
+    painter.text(at + Vec2::new(0.0, 1.0), align, &text, font.clone(), shadow);
+    painter.text(at, align, text, font, fg);
 }
 
 fn foreground(alpha: f32) -> Color32 {

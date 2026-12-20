@@ -1,0 +1,44 @@
+# Installs the release build for the current user and registers it with Windows as a video player.
+# Windows does not let an app make itself the default: this lists mvp under Settings > Apps > Default apps
+# and opens that page, where "Set default" finishes the job.
+param([string]$Source = (Join-Path $PSScriptRoot '..\target\release'))
+$ErrorActionPreference = 'Stop'
+
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp'
+if (-not (Test-Path $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
+foreach ($file in 'mpv-player.exe', 'libmpv-2.dll') { Copy-Item -Path (Join-Path $Source $file) -Destination $dest -Force }
+$exe = Join-Path $dest 'mpv-player.exe'
+$open = '"' + $exe + '" "%1"'
+
+# keep in step with recoder::VIDEO_SUFFIXES
+$extensions = '.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.wmv', '.flv', '.mpg', '.mpeg', '.ts', '.m2ts', '.mts', '.3gp', '.ogv', '.vob'
+
+# Creates the key only when missing: New-Item -Force on an existing registry key would wipe what is under it.
+function Write-RegValue([string]$Key, [string]$Name, [string]$Value) {
+    if (-not (Test-Path $Key)) { New-Item -Path $Key -Force | Out-Null }
+    New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType String -Force | Out-Null
+}
+
+$classes = 'HKCU:\Software\Classes'
+Write-RegValue "$classes\mvp.video" '(default)' 'Video file'
+Write-RegValue "$classes\mvp.video\DefaultIcon" '(default)' ('"' + $exe + '",0')
+Write-RegValue "$classes\mvp.video\shell\open\command" '(default)' $open
+Write-RegValue "$classes\Applications\mpv-player.exe" 'FriendlyAppName' 'mvp'
+Write-RegValue "$classes\Applications\mpv-player.exe\shell\open\command" '(default)' $open
+
+$capabilities = 'HKCU:\Software\mvp\Capabilities'
+Write-RegValue $capabilities 'ApplicationName' 'mvp'
+Write-RegValue $capabilities 'ApplicationDescription' 'Minimal, lightweight video player'
+foreach ($ext in $extensions) {
+    Write-RegValue "$classes\$ext\OpenWithProgids" 'mvp.video' ''
+    Write-RegValue "$classes\Applications\mpv-player.exe\SupportedTypes" $ext ''
+    Write-RegValue "$capabilities\FileAssociations" $ext 'mvp.video'
+}
+Write-RegValue 'HKCU:\Software\RegisteredApplications' 'mvp' 'Software\mvp\Capabilities'
+
+# tell Explorer the associations changed
+Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, int f, System.IntPtr a, System.IntPtr b);'
+[Win32.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+
+Write-Host "Installed to $dest and registered $($extensions.Count) video types."
+Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp'
