@@ -10,6 +10,7 @@ use recoder::{Canceller, CodecKey, Container, CutOptions, Tools, Tracks, CODECS}
 
 use crate::settings::Settings;
 use crate::theme::{self, ERROR, GOOD, MUTED, TEXT, WARN};
+use crate::upload::{Expiry, Host, Shared};
 use crate::work::{file_name, EncoderInfo, Msg};
 
 const COLUMN: f32 = 170.0;
@@ -396,6 +397,12 @@ pub enum Then {
     AfterCut { source: PathBuf },
     /// show the summary; if playback was stopped so files could be replaced, load something again
     Summary { title: String, reload: Option<Reload> },
+    /// a copy made to fit under a size
+    Fitted,
+    /// an upload: keep it in the list and put its link on the clipboard
+    Shared,
+    /// a Catbox upload taken down: drop it from the list
+    Deleted { url: String },
 }
 
 pub struct Reload {
@@ -418,6 +425,7 @@ pub struct Working {
     pub cancel: Canceller,
     pub rx: Receiver<Msg>,
     pub then: Then,
+    pub uploaded: Option<Shared>,
 }
 
 impl Working {
@@ -433,6 +441,7 @@ impl Working {
             cancel,
             rx,
             then,
+            uploaded: None,
         }
     }
 }
@@ -478,12 +487,19 @@ pub struct Done {
     pub result: Option<PathBuf>,
     /// the player is already showing the result
     pub playing_result: bool,
+    /// a shared clip's link, already on the clipboard
+    pub link: Option<String>,
+    /// offer to put the result file itself on the clipboard (for dropping into Discord)
+    pub copy_file: bool,
 }
 
 pub enum DoneAction {
     Close,
     Play(PathBuf),
     ShowInFolder(PathBuf),
+    CopyFile(PathBuf),
+    CopyLink(String),
+    OpenLink(String),
 }
 
 pub fn done(ui: &mut Ui, d: &Done) -> Option<DoneAction> {
@@ -496,9 +512,30 @@ pub fn done(ui: &mut Ui, d: &Done) -> Option<DoneAction> {
     if let Some(error) = &d.error {
         ui.label(RichText::new(error).color(ERROR));
     }
+    if let Some(link) = &d.link {
+        ui.add_space(4.0);
+        egui::Frame::new().fill(egui::Color32::from_gray(14)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(link).monospace().size(14.0).color(TEXT)).selectable(true));
+        });
+        theme::muted(ui, "Copied to your clipboard. Paste it into Discord.");
+    }
     buttons_right(ui, |ui| {
         if theme::primary(ui, "Close", true).clicked() {
             action = Some(DoneAction::Close);
+        }
+        if let Some(link) = &d.link {
+            if theme::secondary(ui, "Open").clicked() {
+                action = Some(DoneAction::OpenLink(link.clone()));
+            }
+            if theme::secondary(ui, "Copy link").clicked() {
+                action = Some(DoneAction::CopyLink(link.clone()));
+            }
+        }
+        if let Some(result) = d.result.as_ref().filter(|r| r.exists() && d.copy_file) {
+            if theme::secondary(ui, "Copy file").on_hover_text("Puts the file on the clipboard: Ctrl+V in Discord attaches it").clicked() {
+                action = Some(DoneAction::CopyFile(result.clone()));
+            }
         }
         if let Some(result) = d.result.as_ref().filter(|r| r.exists()) {
             if !d.playing_result && theme::secondary(ui, "Play it").clicked() {
@@ -507,6 +544,384 @@ pub fn done(ui: &mut Ui, d: &Done) -> Option<DoneAction> {
             if theme::secondary(ui, "Show in folder").clicked() {
                 action = Some(DoneAction::ShowInFolder(result.clone()));
             }
+        }
+    });
+    action
+}
+
+// Fit for Discord
+
+/// The sizes offered, with what each is for.
+pub const FIT_SIZES: [(u64, &str); 3] = [
+    (10, "Discord's upload limit without Nitro"),
+    (50, "Nitro Basic's upload limit"),
+    (100, "Discord plays links up to about this size"),
+];
+
+pub struct FitForm {
+    pub source: PathBuf,
+    pub probe: recoder::FitSource,
+}
+
+pub enum FitChoice {
+    Cancel,
+    Fit,
+    /// it already fits: put the original on the clipboard instead
+    CopyOriginal,
+}
+
+fn clarity_color(c: recoder::Clarity) -> egui::Color32 {
+    match c {
+        recoder::Clarity::Sharp => GOOD,
+        recoder::Clarity::Clear => TEXT,
+        recoder::Clarity::Soft => WARN,
+        recoder::Clarity::Blurry => ERROR,
+    }
+}
+
+/// "720p · clear", for the resolution and frame rate lists
+fn option_text(plan: &recoder::FitPlan, what: impl Fn(&recoder::Encoding) -> String) -> String {
+    match &plan.action {
+        recoder::FitAction::Encode(e) => format!("{} · {}", what(e), e.clarity.word()),
+        _ => String::new(),
+    }
+}
+
+fn plan_line(ui: &mut Ui, plan: &recoder::FitPlan, mb: u64) {
+    match &plan.action {
+        recoder::FitAction::AlreadyFits => {
+            ui.label(RichText::new("Already fits and plays everywhere, nothing to change").color(GOOD));
+        }
+        recoder::FitAction::Remux => {
+            ui.label(RichText::new("Fits already; it only gets repackaged as mp4, no quality lost").color(GOOD));
+        }
+        recoder::FitAction::Encode(e) => {
+            let hint = match e.clarity {
+                recoder::Clarity::Sharp => "Plenty of room: looks like the original.",
+                recoder::Clarity::Clear => "Enough bits per frame to see what's going on.",
+                recoder::Clarity::Soft => "Fine detail smears in fast motion. A shorter clip or lower resolution reads better.",
+                recoder::Clarity::Blurry => "Too little for this picture: fast motion turns to mush. Trim it or pick a lower resolution.",
+            };
+            ui.label(RichText::new(format!("{} · {}", e.describe(), e.clarity.word())).color(clarity_color(e.clarity))).on_hover_text(hint);
+        }
+        recoder::FitAction::TooLong { needed_mb } => {
+            ui.label(RichText::new(format!("Too long for {mb} MB. Trim it, or pick {needed_mb} MB or more.")).color(ERROR));
+        }
+    }
+}
+
+pub fn fit(ui: &mut Ui, form: &FitForm, settings: &mut Settings) -> Option<FitChoice> {
+    let mut action = None;
+    ui.set_width(600.0);
+    theme::title(ui, "Fit for Discord");
+    theme::muted(ui, format!(
+        "{} · {} · {}",
+        file_name(&form.source),
+        recoder::human_size(form.probe.size()),
+        length_text(form.probe.duration())
+    ));
+    theme::muted(ui, "Makes an H.264 copy that plays on every phone and PC. The original stays as it is.");
+    ui.add_space(6.0);
+
+    if !FIT_SIZES.iter().any(|(mb, _)| *mb == settings.fit_mb) {
+        settings.fit_mb = FIT_SIZES[0].0;
+    }
+    let target = settings.fit_mb * 1_000_000;
+    let source_height = form.probe.height();
+    let source_fps = form.probe.fps();
+    let heights: Vec<u32> = recoder::FIT_HEIGHTS.into_iter().filter(|h| *h <= source_height).collect();
+    let rates: Vec<u32> = recoder::FIT_FPS.into_iter().filter(|f| (*f as f64) <= source_fps + 0.5).collect();
+    // a choice the source can't offer (a 1080p choice on a 720p clip) falls back to automatic
+    if settings.fit_height.is_some_and(|h| !heights.contains(&h)) {
+        settings.fit_height = None;
+    }
+    if settings.fit_fps.is_some_and(|f| !rates.contains(&f)) {
+        settings.fit_fps = None;
+    }
+    let prefs = settings.fit_prefs();
+    let plan = form.probe.plan(target, prefs);
+    let encoding = match &plan.action {
+        recoder::FitAction::Encode(e) => Some(*e),
+        _ => None,
+    };
+
+    grid("fit").show(ui, |ui| {
+        ui.label("Size limit");
+        ui.vertical(|ui| {
+            for (mb, what) in FIT_SIZES {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut settings.fit_mb, mb, format!("{mb} MB"));
+                    theme::muted(ui, what);
+                });
+            }
+        });
+        ui.end_row();
+
+        if encoding.is_some() {
+            ui.label("Resolution");
+            let auto = option_text(&form.probe.plan(target, recoder::FitPrefs { height: None, ..prefs }), |e| format!("{}p", e.height));
+            let shown = match settings.fit_height {
+                None => format!("Auto ({auto})"),
+                Some(h) => option_text(&plan, |_| format!("{h}p")),
+            };
+            egui::ComboBox::from_id_salt("fit-height").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut settings.fit_height, None, format!("Auto ({auto})"));
+                for h in &heights {
+                    let text = option_text(&form.probe.plan(target, recoder::FitPrefs { height: Some(*h), ..prefs }), |_| format!("{h}p"));
+                    ui.selectable_value(&mut settings.fit_height, Some(*h), text);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Frame rate");
+            let auto = option_text(&form.probe.plan(target, recoder::FitPrefs { fps: None, ..prefs }), |e| format!("{} fps", e.fps.round()));
+            let shown = match settings.fit_fps {
+                None => format!("Auto ({auto})"),
+                Some(f) => option_text(&plan, |_| format!("{f} fps")),
+            };
+            egui::ComboBox::from_id_salt("fit-fps").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut settings.fit_fps, None, format!("Auto ({auto})"));
+                for f in &rates {
+                    let text = option_text(&form.probe.plan(target, recoder::FitPrefs { fps: Some(*f), ..prefs }), |_| format!("{f} fps"));
+                    ui.selectable_value(&mut settings.fit_fps, Some(*f), text);
+                }
+            });
+            ui.end_row();
+        }
+
+        ui.label("Result");
+        ui.vertical(|ui| {
+            plan_line(ui, &plan, settings.fit_mb);
+            // when 1080p didn't make it, say how long a clip can be and still get it
+            if let Some(e) = encoding {
+                if settings.fit_height.is_none() && e.height < 1080.min(source_height) {
+                    let secs = form.probe.clear_up_to(target, 1080, 24, prefs.fast).floor();
+                    if secs >= 3.0 {
+                        theme::muted(ui, format!("Trim it to {secs:.0} s or less to keep 1080p."));
+                    }
+                }
+            }
+        });
+        ui.end_row();
+
+        if encoding.is_some() {
+            ui.label("Speed");
+            ui.vertical(|ui| {
+                theme::check(ui, &mut settings.fit_fast, "Faster: use the graphics card");
+                theme::muted(ui, if settings.fit_fast {
+                    "Several times faster, a little softer. Switches to the processor if it can't hit the size."
+                } else {
+                    "The processor gives the sharpest result. Takes a minute or two."
+                });
+            });
+            ui.end_row();
+        }
+    });
+
+    buttons_right(ui, |ui| match plan.action {
+        recoder::FitAction::AlreadyFits => {
+            if theme::primary(ui, "Copy file", true).on_hover_text("Puts the file on the clipboard: Ctrl+V in Discord attaches it").clicked() {
+                action = Some(FitChoice::CopyOriginal);
+            }
+            if theme::secondary(ui, "Cancel").clicked() {
+                action = Some(FitChoice::Cancel);
+            }
+        }
+        _ => {
+            let possible = !matches!(plan.action, recoder::FitAction::TooLong { .. });
+            if theme::primary(ui, "Fit", possible).clicked() {
+                action = Some(FitChoice::Fit);
+            }
+            if theme::secondary(ui, "Cancel").clicked() {
+                action = Some(FitChoice::Cancel);
+            }
+        }
+    });
+    action
+}
+
+// Share
+
+/// Discord shows a player for linked videos up to about this size, and a plain link above it.
+pub const EMBED_BYTES: u64 = 100_000_000;
+
+pub struct ShareForm {
+    pub source: PathBuf,
+    pub probe: recoder::FitSource,
+}
+
+pub enum ShareChoice {
+    Cancel,
+    Upload,
+}
+
+pub fn share(ui: &mut Ui, form: &ShareForm, settings: &mut Settings) -> Option<ShareChoice> {
+    let mut action = None;
+    ui.set_width(560.0);
+    theme::title(ui, "Share");
+    theme::muted(ui, format!("{} · {}", file_name(&form.source), recoder::human_size(form.probe.size())));
+    theme::muted(ui, "Uploads the clip and copies a link to paste into Discord. Your PC doesn't need to stay on.");
+    ui.add_space(6.0);
+
+    let plan = form.probe.plan(EMBED_BYTES, recoder::FitPrefs { fast: settings.fit_fast, ..Default::default() });
+    let needs_fitting = !matches!(plan.action, recoder::FitAction::AlreadyFits);
+    let expiry = match settings.share_host {
+        Host::Litterbox(e) => e,
+        Host::Catbox => Expiry::Day,
+    };
+    grid("share").show(ui, |ui| {
+        ui.label("Upload to");
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut settings.share_host, Host::Catbox, "Catbox");
+                theme::muted(ui, "keeps it for good, up to 200 MB");
+            });
+            ui.horizontal(|ui| {
+                let litter = matches!(settings.share_host, Host::Litterbox(_));
+                if ui.radio(litter, "Litterbox").clicked() && !litter {
+                    settings.share_host = Host::Litterbox(expiry);
+                }
+                theme::muted(ui, "deletes it after");
+                ui.add_enabled_ui(litter, |ui| {
+                    let mut chosen = expiry;
+                    egui::ComboBox::from_id_salt("expiry").selected_text(chosen.label()).width(90.0).show_ui(ui, |ui| {
+                        for e in Expiry::ALL {
+                            ui.selectable_value(&mut chosen, e, e.label());
+                        }
+                    });
+                    if litter && chosen != expiry {
+                        settings.share_host = Host::Litterbox(chosen);
+                    }
+                });
+                theme::muted(ui, "up to 1 GB");
+            });
+        });
+        ui.end_row();
+
+        ui.label("For Discord");
+        ui.vertical(|ui| {
+            ui.add_enabled_ui(needs_fitting, |ui| theme::check(ui, &mut settings.share_fit_first, "Shrink under 100 MB first, so it plays right in the chat"));
+            if needs_fitting && settings.share_fit_first {
+                plan_line(ui, &plan, EMBED_BYTES / 1_000_000);
+            } else if !needs_fitting {
+                theme::muted(ui, "Not needed: it's small enough and plays everywhere");
+            }
+        });
+        ui.end_row();
+
+        if settings.share_host == Host::Catbox {
+            ui.label("Catbox userhash");
+            ui.vertical(|ui| {
+                ui.add(TextEdit::singleline(&mut settings.catbox_userhash).password(true).desired_width(260.0).hint_text("optional"));
+                theme::muted(ui, "From your Catbox account page. Lets you delete uploads later.");
+            });
+            ui.end_row();
+        }
+    });
+    settings.catbox_userhash.retain(|c| c.is_ascii_alphanumeric());
+
+    let fitting = needs_fitting && settings.share_fit_first;
+    let too_long = fitting && matches!(plan.action, recoder::FitAction::TooLong { .. });
+    let sent_size = if fitting && matches!(plan.action, recoder::FitAction::Encode(_)) { EMBED_BYTES.min(form.probe.size()) } else { form.probe.size() };
+    let too_big = sent_size > settings.share_host.max_bytes();
+    if too_big {
+        let other = if settings.share_host == Host::Catbox { " or use Litterbox" } else { "" };
+        ui.label(RichText::new(format!(
+            "Too big for {} (up to {}). Shrink it first{other}.",
+            settings.share_host.name(),
+            recoder::human_size(settings.share_host.max_bytes())
+        )).color(ERROR));
+    } else if !fitting && form.probe.size() > EMBED_BYTES {
+        ui.label(RichText::new("Over 100 MB: Discord will probably show a plain link instead of a player.").color(WARN));
+    } else if !fitting && !form.probe.plays_everywhere() {
+        ui.label(RichText::new("Not H.264 in an mp4, so it may not play for everyone in Discord.").color(WARN));
+    }
+    theme::muted(ui, "Anyone with the link can watch and download it.");
+
+    buttons_right(ui, |ui| {
+        if theme::primary(ui, "Upload", !too_big && !too_long).clicked() {
+            action = Some(ShareChoice::Upload);
+        }
+        if theme::secondary(ui, "Cancel").clicked() {
+            action = Some(ShareChoice::Cancel);
+        }
+    });
+    action
+}
+
+// What was shared
+
+pub enum SharedChoice {
+    Close,
+    Copy(String),
+    Open(String),
+    Delete(String),
+    Forget(String),
+}
+
+fn ago(seconds: i64) -> String {
+    let s = seconds.max(0);
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+fn left(seconds: i64) -> String {
+    match seconds {
+        ..=0 => "expired".into(),
+        1..=3599 => format!("gone in {} min", (seconds + 59) / 60),
+        _ => format!("gone in {} h", (seconds + 3599) / 3600),
+    }
+}
+
+pub fn shared(ui: &mut Ui, list: &[Shared], userhash: &str, now: u64) -> Option<SharedChoice> {
+    let mut action = None;
+    ui.set_width(600.0);
+    theme::title(ui, "Shared clips");
+    if list.is_empty() {
+        theme::muted(ui, "Nothing shared yet. Right-click a clip and choose Share.");
+    }
+    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        for item in list.iter().rev() {
+            let expires = item.expires_in(now);
+            let gone = expires.is_some_and(|s| s <= 0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&item.name).color(if gone { MUTED } else { TEXT }));
+                    let mut info = vec![item.host.name().to_string(), ago(now as i64 - item.at as i64), recoder::human_size(item.size)];
+                    if let Some(s) = expires {
+                        info.push(left(s));
+                    }
+                    theme::muted(ui, info.join(" · ")).on_hover_text(&item.url);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_delete = item.host == Host::Catbox && !userhash.is_empty();
+                    if can_delete {
+                        if ui.button("Delete").on_hover_text("Take it down from Catbox. Works for uploads made with your userhash.").clicked() {
+                            action = Some(SharedChoice::Delete(item.url.clone()));
+                        }
+                    } else if ui.button("Forget").on_hover_text("Remove it from this list. The upload itself stays online.").clicked() {
+                        action = Some(SharedChoice::Forget(item.url.clone()));
+                    }
+                    if !gone {
+                        if ui.button("Open").clicked() {
+                            action = Some(SharedChoice::Open(item.url.clone()));
+                        }
+                        if ui.button("Copy link").clicked() {
+                            action = Some(SharedChoice::Copy(item.url.clone()));
+                        }
+                    }
+                });
+            });
+            ui.separator();
+        }
+    });
+    buttons_right(ui, |ui| {
+        if theme::primary(ui, "Close", true).clicked() {
+            action = Some(SharedChoice::Close);
         }
     });
     action
@@ -557,6 +972,16 @@ mod tests {
         assert_eq!(precise_time(3723.5), "1:02:03.500");
         assert_eq!(length_text(6.047), "6.0 s");
         assert_eq!(length_text(65.2), "1 min 05 s");
+    }
+
+    #[test]
+    fn relative_times() {
+        assert_eq!(ago(30), "just now");
+        assert_eq!(ago(7200), "2 h ago");
+        assert_eq!(ago(3 * 86_400), "3 days ago");
+        assert_eq!(left(-5), "expired");
+        assert_eq!(left(61), "gone in 2 min");
+        assert_eq!(left(3 * 3600), "gone in 3 h");
     }
 
     #[test]

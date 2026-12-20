@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use recoder::{CodecKey, Container};
 
+use crate::upload::{Expiry, Host};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub codec: CodecKey,
@@ -23,6 +25,19 @@ pub struct Settings {
     pub trash_original: bool,
     pub delete_if_trash_fails: bool,
     pub convert_after_export: bool,
+
+    /// the size limit "Fit for Discord" aims under, in MB
+    pub fit_mb: u64,
+    /// picture height and frame rate for Fit for Discord; None lets it choose
+    pub fit_height: Option<u32>,
+    pub fit_fps: Option<u32>,
+    /// use the graphics card for fitting: much faster, a little softer
+    pub fit_fast: bool,
+    pub share_host: Host,
+    /// shrink under 100 MB before uploading, so Discord shows a player instead of a link
+    pub share_fit_first: bool,
+    /// lets Catbox uploads be deleted later; empty for anonymous uploads
+    pub catbox_userhash: String,
 }
 
 impl Default for Settings {
@@ -39,6 +54,13 @@ impl Default for Settings {
             trash_original: false,
             delete_if_trash_fails: false,
             convert_after_export: false,
+            fit_mb: 10,
+            fit_height: None,
+            fit_fps: None,
+            fit_fast: false,
+            share_host: Host::Catbox,
+            share_fit_first: true,
+            catbox_userhash: String::new(),
         }
     }
 }
@@ -86,6 +108,10 @@ fn file() -> Option<PathBuf> {
 }
 
 impl Settings {
+    pub fn fit_prefs(&self) -> recoder::FitPrefs {
+        recoder::FitPrefs { height: self.fit_height, fps: self.fit_fps, fast: self.fit_fast }
+    }
+
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) {
@@ -102,6 +128,18 @@ impl Settings {
                 "trash_original" => s.trash_original = flag,
                 "delete_if_trash_fails" => s.delete_if_trash_fails = flag,
                 "convert_after_export" => s.convert_after_export = flag,
+                "fit_mb" => s.fit_mb = value.parse::<u64>().ok().filter(|m| (1..=1000).contains(m)).unwrap_or(s.fit_mb),
+                "share_host" => {
+                    s.share_host = match value {
+                        "catbox" => Host::Catbox,
+                        other => other.strip_prefix("litterbox:").and_then(Expiry::from_code).map_or(s.share_host, Host::Litterbox),
+                    }
+                }
+                "share_fit_first" => s.share_fit_first = flag,
+                "fit_height" => s.fit_height = value.parse::<u32>().ok().filter(|h| recoder::FIT_HEIGHTS.contains(h)),
+                "fit_fps" => s.fit_fps = value.parse::<u32>().ok().filter(|f| recoder::FIT_FPS.contains(f)),
+                "fit_fast" => s.fit_fast = flag,
+                "catbox_userhash" => s.catbox_userhash = value.chars().filter(char::is_ascii_alphanumeric).collect(),
                 _ => {}
             }
         }
@@ -122,6 +160,19 @@ impl Settings {
             format!("trash_original={}", self.trash_original),
             format!("delete_if_trash_fails={}", self.delete_if_trash_fails),
             format!("convert_after_export={}", self.convert_after_export),
+            format!("fit_mb={}", self.fit_mb),
+            format!(
+                "share_host={}",
+                match self.share_host {
+                    Host::Catbox => "catbox".to_string(),
+                    Host::Litterbox(e) => format!("litterbox:{}", e.code()),
+                }
+            ),
+            format!("share_fit_first={}", self.share_fit_first),
+            format!("fit_height={}", self.fit_height.map(|h| h.to_string()).unwrap_or_default()),
+            format!("fit_fps={}", self.fit_fps.map(|f| f.to_string()).unwrap_or_default()),
+            format!("fit_fast={}", self.fit_fast),
+            format!("catbox_userhash={}", self.catbox_userhash),
         ]
         .join("\n")
             + "\n"
@@ -154,6 +205,13 @@ mod tests {
             container: Container::Mkv,
             export_folder: Some(PathBuf::from("C:\\Users\\me\\Videos")),
             trash_original: true,
+            fit_mb: 50,
+            fit_height: Some(1080),
+            fit_fps: Some(24),
+            fit_fast: true,
+            share_host: Host::Litterbox(Expiry::Day),
+            share_fit_first: false,
+            catbox_userhash: "abc123".into(),
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);

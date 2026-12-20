@@ -13,6 +13,7 @@ use eframe::egui;
 use recoder::{Canceller, CodecKey, ConvertOptions, CutOptions, Event, Tools};
 
 use crate::shell;
+use crate::upload::{self, Host, Shared};
 
 /// What ffmpeg can encode with on this machine. Probing test-encodes on the graphics card, so it is done once,
 /// in the background, the first time anything might need it.
@@ -47,6 +48,10 @@ pub enum Step {
     Cut(CutOptions),
     Convert { codec: CodecKey, quality: u8, hardware: bool, replace: bool },
     Trash { path: PathBuf, delete_if_fails: bool },
+    /// shrink under a size Discord plays (skipped when it already fits)
+    Fit { target_bytes: u64, prefs: recoder::FitPrefs },
+    Upload { host: Host, userhash: Option<String> },
+    DeleteUpload { url: String, userhash: String },
 }
 
 pub enum Msg {
@@ -57,6 +62,8 @@ pub enum Msg {
     /// a line for the summary when everything is done
     Note(String),
     Failed(String),
+    /// a clip went up; the player keeps the list
+    Uploaded(Shared),
     /// the job is over; `result` is the file the last successful step produced
     Finished { result: Option<PathBuf> },
 }
@@ -130,6 +137,53 @@ fn run(tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<St
                     }
                     _ => {
                         send(Msg::Failed(if summary.cancelled { "Cancelled".into() } else { "Converting didn't finish".into() }));
+                        return current;
+                    }
+                }
+            }
+            Step::Fit { target_bytes, prefs } => {
+                let Some(source) = current.clone() else { continue };
+                send(Msg::Stage { title: format!("Fitting under {} MB", target_bytes / 1_000_000), file: file_name(&source) });
+                let info = encoders.get_or_init(|| probe(tools));
+                let options = recoder::FitOptions { source, target_bytes, prefs, encoders: info.usable.clone() };
+                let fitted = recoder::fit(tools, &options, cancel, |event| match event {
+                    recoder::FitEvent::Started { encoder, attempt, .. } => {
+                        send(Msg::Encoder(if attempt > 1 { format!("{encoder}, try {attempt}") } else { encoder }));
+                        send(Msg::Progress(0.0));
+                    }
+                    recoder::FitEvent::Progress(f) => send(Msg::Progress(f)),
+                });
+                match fitted {
+                    Ok(f) => {
+                        send(Msg::Note(format!("{} · {}", file_name(&f.path), f.note)));
+                        current = Some(f.path);
+                    }
+                    Err(e) => {
+                        send(Msg::Failed(e));
+                        return current;
+                    }
+                }
+            }
+            Step::Upload { host, userhash } => {
+                let Some(source) = current.clone() else { continue };
+                send(Msg::Stage { title: format!("Uploading to {}", host.name()), file: file_name(&source) });
+                match upload::upload(&source, host, userhash.as_deref(), cancel, &mut |f| send(Msg::Progress(f))) {
+                    Ok(url) => {
+                        let size = std::fs::metadata(&source).map_or(0, |m| m.len());
+                        send(Msg::Uploaded(Shared { at: upload::now(), host, url, name: file_name(&source), size }));
+                    }
+                    Err(e) => {
+                        send(Msg::Failed(e));
+                        return current;
+                    }
+                }
+            }
+            Step::DeleteUpload { url, userhash } => {
+                send(Msg::Stage { title: "Taking it down from Catbox".into(), file: url.clone() });
+                match upload::delete(&url, &userhash) {
+                    Ok(()) => send(Msg::Note(format!("Deleted {url}"))),
+                    Err(e) => {
+                        send(Msg::Failed(e));
                         return current;
                     }
                 }

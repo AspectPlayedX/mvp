@@ -298,6 +298,10 @@ pub(crate) struct SourceInfo {
     pub audio_bitrate: Option<f64>,
     /// ffmpeg flag and value for each colour tag worth carrying across
     pub colour: Vec<(&'static str, String)>,
+    pub width: u32,
+    pub height: u32,
+    /// frames per second, 0 when unknown
+    pub fps: f64,
 }
 
 fn parse_probe(text: &str) -> SourceInfo {
@@ -327,6 +331,15 @@ fn parse_probe(text: &str) -> SourceInfo {
     info.audio_codec = get(&audio, "codec_name");
     info.pix_fmt = get(&video, "pix_fmt");
     info.audio_bitrate = audio.as_ref().and_then(|a| a.get("bit_rate")).and_then(|b| b.parse().ok());
+    let number = |key: &str| video.as_ref().and_then(|v| v.get(key)).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    info.width = number("width");
+    info.height = number("height");
+    info.fps = video
+        .as_ref()
+        .and_then(|v| v.get("r_frame_rate"))
+        .and_then(|r| r.split_once('/'))
+        .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok().filter(|d| *d > 0.0)?))
+        .unwrap_or(0.0);
     // Carry the colour tags across so wide-gamut footage does not wash out.
     for (entry, flag) in [
         ("color_primaries", "-color_primaries"),
@@ -349,7 +362,7 @@ pub(crate) fn probe_source(tools: &Tools, path: &Path) -> SourceInfo {
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,codec_name,bit_rate,pix_fmt,color_primaries,color_transfer,color_space,color_range",
+        "format=duration:stream=codec_type,codec_name,bit_rate,pix_fmt,width,height,r_frame_rate,color_primaries,color_transfer,color_space,color_range",
         "-of",
         "compact",
     ]
@@ -422,7 +435,7 @@ mod tests {
 
     #[test]
     fn parses_probe_output() {
-        let text = "stream|codec_name=hevc|codec_type=video|pix_fmt=yuv420p10le|color_range=tv|color_space=bt2020nc|color_transfer=smpte2084|color_primaries=unknown\n\
+        let text = "stream|codec_name=hevc|codec_type=video|pix_fmt=yuv420p10le|width=2560|height=1440|r_frame_rate=60000/1001|color_range=tv|color_space=bt2020nc|color_transfer=smpte2084|color_primaries=unknown\n\
                     stream|codec_name=opus|codec_type=audio|bit_rate=128000\n\
                     format|duration=12.500000\n";
         let info = parse_probe(text);
@@ -431,6 +444,8 @@ mod tests {
         assert_eq!(info.audio_codec, "opus");
         assert_eq!(info.pix_fmt, "yuv420p10le");
         assert_eq!(info.audio_bitrate, Some(128000.0));
+        assert_eq!((info.width, info.height), (2560, 1440));
+        assert!((info.fps - 59.94).abs() < 0.01);
         assert_eq!(
             info.colour,
             vec![("-color_trc", String::from("smpte2084")), ("-colorspace", "bt2020nc".into()), ("-color_range", "tv".into())]

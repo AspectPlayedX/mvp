@@ -7,6 +7,7 @@ mod panels;
 mod settings;
 mod shell;
 mod theme;
+mod upload;
 mod work;
 
 use std::path::{Path, PathBuf};
@@ -19,7 +20,10 @@ use eframe::egui::{
 };
 use recoder::{Canceller, Tools};
 
-use panels::{AfterAction, AfterExport, Done, DoneAction, ExportAction, ExportForm, RecodeAction, RecodeForm, Reload, Then, Working};
+use panels::{
+    AfterAction, AfterExport, Done, DoneAction, ExportAction, ExportForm, FitChoice, FitForm, RecodeAction, RecodeForm, Reload, ShareChoice,
+    ShareForm, SharedChoice, Then, Working,
+};
 use settings::Settings;
 use work::{Encoders, Msg, Step};
 
@@ -58,6 +62,9 @@ enum Panel {
     AfterExport(AfterExport),
     Recode(RecodeForm),
     Done(Done),
+    Fit(FitForm),
+    Share(ShareForm),
+    Shared,
 }
 
 struct Toast {
@@ -72,12 +79,18 @@ enum Chosen {
     After(AfterAction),
     Recode(RecodeAction),
     Done(DoneAction),
+    Fit(FitChoice),
+    Share(ShareChoice),
+    Shared(SharedChoice),
     CancelJob,
 }
 
 enum MenuChoice {
     Trim,
     Recode,
+    Fit,
+    Share,
+    SharedList,
     Open,
 }
 
@@ -105,6 +118,8 @@ struct Player {
     trim: Option<Trim>,
     panel: Option<Panel>,
     toast: Option<Toast>,
+    /// clips uploaded from here, oldest first
+    shared: Vec<upload::Shared>,
 }
 
 impl Player {
@@ -130,6 +145,7 @@ impl Player {
             trim: None,
             panel: None,
             toast: None,
+            shared: upload::load_history(),
         };
         if let Some(file) = file {
             player.open(&file);
@@ -187,6 +203,32 @@ impl Player {
         self.panel = Some(Panel::Recode(RecodeForm { source, detail, size, estimate: Default::default() }));
     }
 
+    fn open_fit(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.current_path() else { return };
+        work::warm_up(ctx, &self.tools, &self.encoders);
+        let probe = recoder::probe_fit(&self.tools, &source);
+        self.panel = Some(Panel::Fit(FitForm { source, probe }));
+    }
+
+    fn open_share(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.current_path() else { return };
+        work::warm_up(ctx, &self.tools, &self.encoders);
+        let probe = recoder::probe_fit(&self.tools, &source);
+        self.panel = Some(Panel::Share(ShareForm { source, probe }));
+    }
+
+    fn copy_file(&mut self, path: &Path, now: f64) {
+        match shell::copy_file(path) {
+            Ok(()) => self.toast(format!("Copied {}. Press Ctrl+V in Discord to attach it", work::file_name(path)), None, now),
+            Err(e) => self.toast(format!("Couldn't copy the file: {e}"), None, now),
+        }
+    }
+
+    fn copy_link(&mut self, ctx: &egui::Context, url: String, now: f64) {
+        ctx.copy_text(url);
+        self.toast("Link copied".into(), None, now);
+    }
+
     fn run_job(&mut self, ctx: &egui::Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then, now: f64) {
         let cancel = Canceller::default();
         let rx = work::spawn(ctx, &self.tools, &self.encoders, input, steps, &cancel);
@@ -204,7 +246,7 @@ impl Player {
         Some(position)
     }
 
-    fn poll_job(&mut self, now: f64) {
+    fn poll_job(&mut self, ctx: &egui::Context, now: f64) {
         let Some(Panel::Working(w)) = &mut self.panel else { return };
         let mut finished = None;
         while let Ok(msg) = w.rx.try_recv() {
@@ -220,19 +262,56 @@ impl Player {
                 Msg::Progress(f) => w.fraction = Some(f),
                 Msg::Note(n) => w.notes.push(n),
                 Msg::Failed(e) => w.error = Some(e),
+                Msg::Uploaded(shared) => w.uploaded = Some(shared),
                 Msg::Finished { result } => finished = Some(result),
             }
         }
         if let Some(result) = finished {
             if let Some(Panel::Working(w)) = self.panel.take() {
-                self.finish_job(w, result, now);
+                self.finish_job(ctx, w, result, now);
             }
         }
     }
 
-    fn finish_job(&mut self, w: Working, result: Option<PathBuf>, now: f64) {
+    fn finish_job(&mut self, ctx: &egui::Context, w: Working, result: Option<PathBuf>, now: f64) {
         let cancelled = w.error.as_deref() == Some("Cancelled");
+        let done = |title: &str, w: Working, result: Option<PathBuf>| Done {
+            title: title.into(),
+            notes: w.notes,
+            error: w.error,
+            result,
+            playing_result: false,
+            link: None,
+            copy_file: false,
+        };
         match w.then {
+            _ if cancelled && w.notes.is_empty() && !matches!(w.then, Then::Summary { .. }) => self.toast("Cancelled".into(), None, now),
+            Then::Fitted => {
+                let title = if w.error.is_some() { "Couldn't fit it" } else { "Ready for Discord" };
+                let ok = w.error.is_none();
+                self.panel = Some(Panel::Done(Done { copy_file: ok, ..done(title, w, result.filter(|_| ok)) }));
+            }
+            Then::Shared => match w.uploaded.clone() {
+                Some(shared) => {
+                    ctx.copy_text(shared.url.clone());
+                    let link = Some(shared.url.clone());
+                    self.shared.push(shared);
+                    upload::save_history(&self.shared);
+                    self.panel = Some(Panel::Done(Done { link, ..done("Shared", w, None) }));
+                }
+                None => self.panel = Some(Panel::Done(done("Couldn't share it", w, None))),
+            },
+            Then::Deleted { ref url } => {
+                if w.error.is_none() {
+                    let url = url.clone();
+                    self.shared.retain(|s| s.url != url);
+                    upload::save_history(&self.shared);
+                    self.toast("Deleted from Catbox".into(), None, now);
+                    self.panel = Some(Panel::Shared);
+                } else {
+                    self.panel = Some(Panel::Done(done("Couldn't delete it", w, None)));
+                }
+            }
             Then::AfterCut { source } => match result.filter(|_| w.error.is_none()) {
                 Some(exported) if self.settings.ask_after_export => {
                     let size = std::fs::metadata(&exported).map(|m| recoder::human_size(m.len())).unwrap_or_default();
@@ -247,6 +326,8 @@ impl Player {
                         error: w.error,
                         result: None,
                         playing_result: false,
+                        link: None,
+                        copy_file: false,
                     }))
                 }
             },
@@ -276,7 +357,7 @@ impl Player {
                     (Some(_), true) => "That didn't work".into(),
                     (Some(_), false) => "Partly done".into(),
                 };
-                self.panel = Some(Panel::Done(Done { title, notes: w.notes, error: w.error, result, playing_result }));
+                self.panel = Some(Panel::Done(Done { title, notes: w.notes, error: w.error, result, playing_result, link: None, copy_file: false }));
             }
         }
     }
@@ -332,6 +413,43 @@ impl Player {
                 self.open(&path);
             }
             Chosen::Done(DoneAction::ShowInFolder(path)) => shell::show_in_folder(&path),
+            Chosen::Done(DoneAction::CopyFile(path)) => self.copy_file(&path, now),
+            Chosen::Done(DoneAction::CopyLink(url)) => self.copy_link(ctx, url, now),
+            Chosen::Done(DoneAction::OpenLink(url)) => shell::open_link(&url),
+            Chosen::Fit(FitChoice::Cancel) | Chosen::Share(ShareChoice::Cancel) | Chosen::Shared(SharedChoice::Close) => self.panel = None,
+            Chosen::Fit(FitChoice::CopyOriginal) => {
+                if let Some(Panel::Fit(form)) = self.panel.take() {
+                    self.copy_file(&form.source, now);
+                }
+            }
+            Chosen::Fit(FitChoice::Fit) => {
+                let Some(Panel::Fit(form)) = self.panel.take() else { return };
+                let step = Step::Fit { target_bytes: self.settings.fit_mb * 1_000_000, prefs: self.settings.fit_prefs() };
+                self.run_job(ctx, Some(form.source), vec![step], Then::Fitted, now);
+            }
+            Chosen::Share(ShareChoice::Upload) => {
+                let Some(Panel::Share(form)) = self.panel.take() else { return };
+                let s = &self.settings;
+                let mut steps = Vec::new();
+                let prefs = recoder::FitPrefs { fast: s.fit_fast, ..Default::default() };
+                let needs_fitting = !matches!(form.probe.plan(panels::EMBED_BYTES, prefs).action, recoder::FitAction::AlreadyFits);
+                if needs_fitting && s.share_fit_first {
+                    steps.push(Step::Fit { target_bytes: panels::EMBED_BYTES, prefs });
+                }
+                let userhash = (s.share_host == upload::Host::Catbox && !s.catbox_userhash.is_empty()).then(|| s.catbox_userhash.clone());
+                steps.push(Step::Upload { host: s.share_host, userhash });
+                self.run_job(ctx, Some(form.source), steps, Then::Shared, now);
+            }
+            Chosen::Shared(SharedChoice::Copy(url)) => self.copy_link(ctx, url, now),
+            Chosen::Shared(SharedChoice::Open(url)) => shell::open_link(&url),
+            Chosen::Shared(SharedChoice::Forget(url)) => {
+                self.shared.retain(|s| s.url != url);
+                upload::save_history(&self.shared);
+            }
+            Chosen::Shared(SharedChoice::Delete(url)) => {
+                let step = Step::DeleteUpload { url: url.clone(), userhash: self.settings.catbox_userhash.clone() };
+                self.run_job(ctx, None, vec![step], Then::Deleted { url }, now);
+            }
             Chosen::CancelJob => {
                 if let Some(Panel::Working(w)) = &mut self.panel {
                     w.cancel.cancel();
@@ -343,7 +461,7 @@ impl Player {
 
     /// Draw the open dialog, if any, and report what was chosen.
     fn draw_panel(&mut self, ctx: &egui::Context, now: f64) -> Option<Chosen> {
-        let Player { panel, settings, encoders, tools, .. } = self;
+        let Player { panel, settings, encoders, tools, shared, .. } = self;
         let panel = panel.as_mut()?;
         // each kind of dialog keeps its own size; sharing one id would carry the last dialog's height over
         let kind = match panel {
@@ -352,7 +470,11 @@ impl Player {
             Panel::AfterExport(_) => "after-export",
             Panel::Recode(_) => "recode",
             Panel::Done(_) => "done",
+            Panel::Fit(_) => "fit",
+            Panel::Share(_) => "share",
+            Panel::Shared => "shared",
         };
+        let seconds = upload::now();
         let modal = egui::Modal::new(Id::unique(("panel", kind))).frame(theme::panel_frame(ctx)).backdrop_color(Color32::from_black_alpha(130));
         let shown = modal.show(ctx, |ui| match panel {
             Panel::Export(form) => panels::export_options(ui, form, settings).map(Chosen::Export),
@@ -360,6 +482,9 @@ impl Player {
             Panel::Recode(form) => panels::recode(ui, form, settings, encoders.get(), tools, now).map(Chosen::Recode),
             Panel::Working(w) => panels::working(ui, w, now).then_some(Chosen::CancelJob),
             Panel::Done(d) => panels::done(ui, d).map(Chosen::Done),
+            Panel::Fit(form) => panels::fit(ui, form, settings).map(Chosen::Fit),
+            Panel::Share(form) => panels::share(ui, form, settings).map(Chosen::Share),
+            Panel::Shared => panels::shared(ui, shared, &settings.catbox_userhash, seconds).map(Chosen::Shared),
         });
         if let Panel::Working(_) = panel {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -371,6 +496,9 @@ impl Player {
                 Panel::AfterExport(_) => Some(Chosen::After(AfterAction::Skip)),
                 Panel::Recode(_) => Some(Chosen::Recode(RecodeAction::Cancel)),
                 Panel::Done(_) => Some(Chosen::Done(DoneAction::Close)),
+                Panel::Fit(_) => Some(Chosen::Fit(FitChoice::Cancel)),
+                Panel::Share(_) => Some(Chosen::Share(ShareChoice::Cancel)),
+                Panel::Shared => Some(Chosen::Shared(SharedChoice::Close)),
                 // a running job is only stopped by its Cancel button
                 Panel::Working(_) => None,
             })?
@@ -504,7 +632,7 @@ impl eframe::App for Player {
         };
         let now = ctx.input(|i| i.time);
 
-        self.poll_job(now);
+        self.poll_job(&ctx, now);
         // dragging: one exact seek at a time, always to the latest spot, so the picture shows the very frame under
         // the pointer and never falls behind a queue of seeks (keyframe seeks showed whole seconds off on replays)
         if let Some(t) = self.pending_seek {
@@ -639,6 +767,16 @@ impl Player {
                 choice = Some(MenuChoice::Recode);
             }
             ui.separator();
+            if ui.add_enabled(loaded, theme::menu_item("Fit for Discord…")).on_hover_text("Make an H.264 copy under 10, 50 or 100 MB").clicked() {
+                choice = Some(MenuChoice::Fit);
+            }
+            if ui.add_enabled(loaded, theme::menu_item("Share…")).on_hover_text("Upload to Catbox or Litterbox and copy a link").clicked() {
+                choice = Some(MenuChoice::Share);
+            }
+            if ui.add(theme::menu_item("Shared clips…")).clicked() {
+                choice = Some(MenuChoice::SharedList);
+            }
+            ui.separator();
             if ui.add(theme::menu_item("Open file…").shortcut_text("O")).clicked() {
                 choice = Some(MenuChoice::Open);
             }
@@ -652,6 +790,9 @@ impl Player {
         match choice {
             Some(MenuChoice::Trim) => self.start_trim(ctx, p.position, p.duration),
             Some(MenuChoice::Recode) => self.open_recode(ctx),
+            Some(MenuChoice::Fit) => self.open_fit(ctx),
+            Some(MenuChoice::Share) => self.open_share(ctx),
+            Some(MenuChoice::SharedList) => self.panel = Some(Panel::Shared),
             Some(MenuChoice::Open) => self.open_dialog(),
             None => {}
         }

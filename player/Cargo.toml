@@ -12,3 +12,4 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 egui_glow = "0.38"
 rfd = "0.18"
 recoder = { path = "../recoder" }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }

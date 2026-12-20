@@ -56,6 +56,117 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+mod clip {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// The header in front of the file list in a CF_HDROP clipboard entry.
+    #[repr(C)]
+    struct DropFiles {
+        files_offset: u32,
+        x: i32,
+        y: i32,
+        non_client: i32,
+        wide: i32,
+    }
+
+    const CF_HDROP: u32 = 15;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "user32", kind = "raw-dylib")]
+    extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, data: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(memory: *mut c_void) -> i32;
+        fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "shell32", kind = "raw-dylib")]
+    extern "system" {
+        fn ShellExecuteW(hwnd: *mut c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> *mut c_void;
+    }
+
+    pub fn copy_file(path: &Path) -> Result<(), String> {
+        let full = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let name: Vec<u16> = full.as_os_str().encode_wide().chain([0, 0]).collect();
+        let header = std::mem::size_of::<DropFiles>();
+        let bytes = header + name.len() * 2;
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if memory.is_null() {
+                return Err("out of memory".into());
+            }
+            let at = GlobalLock(memory) as *mut u8;
+            if at.is_null() {
+                GlobalFree(memory);
+                return Err("couldn't lock the clipboard memory".into());
+            }
+            let drop = DropFiles { files_offset: header as u32, x: 0, y: 0, non_client: 0, wide: 1 };
+            std::ptr::write_unaligned(at as *mut DropFiles, drop);
+            std::ptr::copy_nonoverlapping(name.as_ptr() as *const u8, at.add(header), name.len() * 2);
+            GlobalUnlock(memory);
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                GlobalFree(memory);
+                return Err("another program is using the clipboard".into());
+            }
+            EmptyClipboard();
+            // once the clipboard takes the memory it owns it; only free it if it didn't
+            let taken = !SetClipboardData(CF_HDROP, memory).is_null();
+            CloseClipboard();
+            if !taken {
+                GlobalFree(memory);
+                return Err("the clipboard didn't take the file".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open(target: &str) {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (op, file) = (wide("open"), wide(target));
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        }
+    }
+}
+
+/// Put the file itself on the clipboard, as Explorer's Copy does, so Ctrl+V in Discord attaches it.
+pub fn copy_file(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        clip::copy_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("copying files is only supported on Windows".into())
+    }
+}
+
+/// Open a link in the default browser.
+pub fn open_link(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(windows)]
+    clip::open(url);
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 /// Move a file to the Recycle Bin, so it can be restored.
 pub fn trash(path: &Path) -> Result<(), String> {
     #[cfg(windows)]

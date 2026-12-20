@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use recoder::{
-    convert, count_tracks, cut, cut_file_name, find_tools, list_encoders, probe_hardware, Canceller, CodecKey, ConvertOptions,
+    convert, count_tracks, cut, cut_file_name, find_tools, fit, plan_fit, FitAction, FitOptions, list_encoders, probe_hardware, Canceller, CodecKey, ConvertOptions,
     CutOptions, Event, ToolSource, Tools,
 };
 
@@ -150,4 +150,83 @@ fn cancel_before_start_converts_nothing() {
     };
     let summary = convert(&tools, &options, &cancel, |_| {});
     assert_eq!((summary.succeeded, summary.failed, summary.cancelled), (0, 0, true));
+}
+
+/// A noisy 1080p60 clip far too big for 1.5 MB comes out under it, as H.264 that plays everywhere; on the processor
+/// (two passes) and, when there is one, on the graphics card.
+#[test]
+fn fits_a_clip_under_a_size() {
+    let Some(tools) = tools() else {
+        eprintln!("skipped: no ffmpeg found");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("recoder-fit-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("big clip.mkv");
+    // noise is the worst case for an encoder, so the source is huge for its length
+    let made = Command::new(tools.ffmpeg.as_ref().unwrap())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=d=4:s=1920x1080:r=60,noise=alls=40:allf=t"])
+        .args(["-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264", "-crf", "12", "-preset", "ultrafast", "-c:a", "aac"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let limit = 1_500_000;
+    assert!(fs::metadata(&source).unwrap().len() > limit * 3);
+    assert!(matches!(plan_fit(&tools, &source, limit).action, FitAction::Encode(_)));
+
+    let listed = list_encoders(&tools);
+    let hw = probe_hardware(&tools, &listed);
+    let mut runs = vec![false];
+    if hw.usable.iter().any(|e| e.starts_with("h264_")) {
+        runs.push(true);
+    }
+    for hardware in runs {
+        let prefs = recoder::FitPrefs { fast: hardware, ..Default::default() };
+        let options = FitOptions { source: source.clone(), target_bytes: limit, prefs, encoders: hw.usable.clone() };
+        let mut progressed = false;
+        let fitted = fit(&tools, &options, &Canceller::default(), |e| {
+            match e {
+                recoder::FitEvent::Progress(f) => progressed |= f > 0.0,
+                recoder::FitEvent::Started { encoder, attempt, encoding } => eprintln!("  attempt {attempt} with {encoder}: {encoding:?}"),
+            }
+        })
+        .unwrap_or_else(|e| panic!("hardware={hardware}: {e}"));
+        eprintln!("hardware={hardware}: {} -> {}", fitted.path.display(), fitted.note);
+        assert!(fitted.size <= limit, "{} bytes is over {limit}", fitted.size);
+        assert!(fitted.size > limit / 3, "{} bytes wastes most of the room", fitted.size);
+        assert!(progressed);
+        let described = recoder::describe_file(&tools, &fitted.path);
+        assert!(described.starts_with("h264"), "{described}");
+        // and once it fits, asking again changes nothing
+        assert_eq!(plan_fit(&tools, &fitted.path, limit).action, FitAction::AlreadyFits);
+        fs::remove_file(&fitted.path).unwrap();
+    }
+    let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(leftovers.len(), 1, "temporary files left behind: {leftovers:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Fits a real clip, for tuning by hand: RECODER_FIT_SAMPLE=path [RECODER_FIT_MB=10]. Skipped without it.
+#[test]
+fn fits_a_real_sample() {
+    let (Some(tools), Some(sample)) = (tools(), std::env::var_os("RECODER_FIT_SAMPLE")) else {
+        eprintln!("skipped: set RECODER_FIT_SAMPLE to a clip");
+        return;
+    };
+    let mb: u64 = std::env::var("RECODER_FIT_MB").ok().and_then(|m| m.parse().ok()).unwrap_or(10);
+    let source = PathBuf::from(sample);
+    let plan = plan_fit(&tools, &source, mb * 1_000_000);
+    eprintln!("plan: {plan:?}");
+    let listed = list_encoders(&tools);
+    let options = FitOptions { source, target_bytes: mb * 1_000_000, prefs: Default::default(), encoders: probe_hardware(&tools, &listed).usable };
+    let started = std::time::Instant::now();
+    let fitted = fit(&tools, &options, &Canceller::default(), |e| {
+        if let recoder::FitEvent::Started { encoder, attempt, encoding } = e {
+            eprintln!("attempt {attempt} with {encoder}: {}", encoding.describe());
+        }
+    })
+    .unwrap();
+    eprintln!("{} -> {} in {:.0?}", fitted.path.display(), fitted.note, started.elapsed());
+    assert!(fitted.size <= mb * 1_000_000);
 }
