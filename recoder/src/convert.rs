@@ -5,11 +5,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
-use crate::ffmpeg::{command, first_real_error, probe_source, SourceInfo, Tools};
+use crate::ffmpeg::{command, first_real_error, probe_source, run, SourceInfo, Tools};
 use crate::{ext_of, human_size, pick_encoder, quality_value, Codec, CodecKey};
 
 /// Different encoder families spell 'quality' differently.
@@ -404,6 +405,60 @@ pub fn convert(tools: &Tools, options: &ConvertOptions, cancel: &Canceller, mut 
     summary
 }
 
+/// Where to take the size samples, and how long each is: three short stretches spread over the video,
+/// or the whole of a short one.
+fn sample_plan(duration: f64) -> (Vec<f64>, f64) {
+    const LENGTH: f64 = 2.0;
+    if duration <= 4.0 * LENGTH {
+        return (vec![0.0], duration);
+    }
+    ([0.2, 0.5, 0.8].into_iter().map(|f| duration * f - LENGTH / 2.0).collect(), LENGTH)
+}
+
+/// Bits per second the audio will take in the output.
+fn audio_rate(info: &SourceInfo, container: &str) -> f64 {
+    match audio_arguments(info, container) {
+        ["-an"] => 0.0,
+        [.., "-b:a", rate] => rate.trim_end_matches('k').parse::<f64>().unwrap_or(0.0) * 1000.0,
+        // shortcut: copied audio whose file states no bitrate (common in mkv) is taken as 128 kb/s; fine for an estimate
+        _ => info.audio_bitrate.unwrap_or(128_000.0),
+    }
+}
+
+static SAMPLE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Guess the converted file's size by encoding a few seconds with exactly these settings and scaling up.
+/// Costs about as much as converting six seconds of the video.
+pub fn estimate_size(tools: &Tools, source: &Path, codec: CodecKey, slider: u8, encoder: &str) -> Result<u64, String> {
+    let ffmpeg = tools.ffmpeg.as_deref().ok_or("ffmpeg was not found")?;
+    let info = probe_source(tools, source);
+    if info.duration <= 0.0 {
+        return Err("couldn't read the video's length".into());
+    }
+    let codec = codec.codec();
+    let container = output_container(codec, source);
+    let id = SAMPLE_ID.fetch_add(1, Ordering::Relaxed);
+    let sample = std::env::temp_dir().join(format!("recoder-estimate-{}-{id}{container}", std::process::id()));
+    let video_only = SourceInfo { audio_codec: String::new(), ..info.clone() };
+    let (starts, length) = sample_plan(info.duration);
+    let mut bytes = 0;
+    for start in &starts {
+        let mut args: Vec<OsString> = ["-ss", &format!("{start:.3}"), "-t", &format!("{length:.3}")].map(OsString::from).to_vec();
+        args.extend(build_arguments(source, &sample, &video_only, codec, encoder, slider, encoder != codec.software));
+        let ran = run(ffmpeg, &args, Duration::from_secs(300));
+        let size = file_size(&sample);
+        let _ = fs::remove_file(&sample);
+        let ran = ran.map_err(|e| e.to_string())?;
+        if ran.code != Some(0) || size == 0 {
+            let reason = first_real_error(&ran.stderr);
+            return Err(if reason.is_empty() { "the test encode failed".into() } else { reason });
+        }
+        bytes += size;
+    }
+    let video_rate = bytes as f64 / (starts.len() as f64 * length);
+    Ok(((video_rate + audio_rate(&info, container) / 8.0) * info.duration) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +469,24 @@ mod tests {
 
     fn args_string(args: &[OsString]) -> String {
         args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn samples_spread_over_long_videos() {
+        assert_eq!(sample_plan(5.0), (vec![0.0], 5.0));
+        let (starts, length) = sample_plan(100.0);
+        assert_eq!((starts, length), (vec![19.0, 49.0, 79.0], 2.0));
+    }
+
+    #[test]
+    fn audio_rates() {
+        let mut copied = info("aac", "yuv420p");
+        assert_eq!(audio_rate(&copied, ".mp4"), 128_000.0);
+        copied.audio_bitrate = Some(320_000.0);
+        assert_eq!(audio_rate(&copied, ".mp4"), 320_000.0);
+        assert_eq!(audio_rate(&info("pcm_s16le", "yuv420p"), ".mp4"), 192_000.0);
+        assert_eq!(audio_rate(&info("aac", "yuv420p"), ".webm"), 160_000.0);
+        assert_eq!(audio_rate(&info("", "yuv420p"), ".mp4"), 0.0);
     }
 
     #[test]

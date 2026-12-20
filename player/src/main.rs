@@ -93,6 +93,10 @@ struct Player {
     scrub: Option<f64>,
     /// whether the pointer moved since pressing the seek bar, so release needs an exact seek of its own
     scrub_moved: bool,
+    /// keep the window above other windows (right-click menu)
+    on_top: bool,
+    /// where a drag on the seek bar or a trim marker wants the picture; sent once mpv finishes the seek before
+    pending_seek: Option<f64>,
 
     tools: Tools,
     encoders: Encoders,
@@ -117,6 +121,8 @@ impl Player {
             over_controls: false,
             scrub: None,
             scrub_moved: false,
+            on_top: false,
+            pending_seek: None,
             tools: recoder::find_tools(),
             encoders: Encoders::default(),
             saved_settings: settings.clone(),
@@ -177,7 +183,8 @@ impl Player {
         let Some(source) = self.current_path() else { return };
         work::warm_up(ctx, &self.tools, &self.encoders);
         let detail = recoder::describe_file(&self.tools, &source);
-        self.panel = Some(Panel::Recode(RecodeForm { source, detail }));
+        let size = std::fs::metadata(&source).map_or(0, |m| m.len());
+        self.panel = Some(Panel::Recode(RecodeForm { source, detail, size, estimate: Default::default() }));
     }
 
     fn run_job(&mut self, ctx: &egui::Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then, now: f64) {
@@ -336,7 +343,7 @@ impl Player {
 
     /// Draw the open dialog, if any, and report what was chosen.
     fn draw_panel(&mut self, ctx: &egui::Context, now: f64) -> Option<Chosen> {
-        let Player { panel, settings, encoders, .. } = self;
+        let Player { panel, settings, encoders, tools, .. } = self;
         let panel = panel.as_mut()?;
         // each kind of dialog keeps its own size; sharing one id would carry the last dialog's height over
         let kind = match panel {
@@ -350,7 +357,7 @@ impl Player {
         let shown = modal.show(ctx, |ui| match panel {
             Panel::Export(form) => panels::export_options(ui, form, settings).map(Chosen::Export),
             Panel::AfterExport(form) => panels::after_export(ui, form, settings).map(Chosen::After),
-            Panel::Recode(form) => panels::recode(ui, form, settings, encoders.get()).map(Chosen::Recode),
+            Panel::Recode(form) => panels::recode(ui, form, settings, encoders.get(), tools, now).map(Chosen::Recode),
             Panel::Working(w) => panels::working(ui, w, now).then_some(Chosen::CancelJob),
             Panel::Done(d) => panels::done(ui, d).map(Chosen::Done),
         });
@@ -498,6 +505,16 @@ impl eframe::App for Player {
         let now = ctx.input(|i| i.time);
 
         self.poll_job(now);
+        // dragging: one exact seek at a time, always to the latest spot, so the picture shows the very frame under
+        // the pointer and never falls behind a queue of seeks (keyframe seeks showed whole seconds off on replays)
+        if let Some(t) = self.pending_seek {
+            if self.mpv.get_flag("seeking") {
+                ctx.request_repaint_after(Duration::from_millis(15));
+            } else {
+                self.mpv.command(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+                self.pending_seek = None;
+            }
+        }
         // while a dialog is open, keys belong to it (typing a file name must not pause the video)
         if self.panel.is_none() {
             self.shortcuts(&ctx, &p);
@@ -611,6 +628,8 @@ impl Player {
         let loaded = self.loaded;
         let mut choice = None;
         let ask = &mut self.settings.ask_after_export;
+        let on_top = &mut self.on_top;
+        let mut level_changed = false;
         background.context_menu(|ui| {
             ui.set_min_width(230.0);
             if ui.add_enabled(loaded, egui::Button::new("Trim clip…").shortcut_text("T")).on_hover_text("Cut out a part without re-encoding").clicked() {
@@ -623,8 +642,13 @@ impl Player {
             if ui.add(egui::Button::new("Open file…").shortcut_text("O")).clicked() {
                 choice = Some(MenuChoice::Open);
             }
+            level_changed = ui.checkbox(on_top, "Always on top").changed();
             ui.checkbox(ask, "Ask what to do after exporting");
         });
+        if level_changed {
+            let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        }
         match choice {
             Some(MenuChoice::Trim) => self.start_trim(ctx, p.position, p.duration),
             Some(MenuChoice::Recode) => self.open_recode(ctx),
@@ -814,15 +838,15 @@ impl Player {
                         self.scrub = Some(f);
                         self.scrub_moved = false;
                     } else if self.scrub != Some(f) {
-                        // while dragging, keyframe seeks keep up with the pointer
-                        self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+keyframes"]);
+                        self.pending_seek = Some(f * p.duration);
+                        ctx.request_repaint();
                         self.scrub = Some(f);
                         self.scrub_moved = true;
                     }
                 }
             } else if let Some(f) = self.scrub.take() {
                 if self.scrub_moved {
-                    self.mpv.command(&["seek", &(f * 100.0).to_string(), "absolute-percent+exact"]);
+                    self.pending_seek = Some(f * p.duration);
                 }
             } else if let Some(at) = seek.interact_pointer_pos().filter(|_| seek.clicked()) {
                 // press and release landed in the same frame, so the press branch never ran
@@ -877,11 +901,14 @@ impl Player {
                     trim.end = t.max(trim.start + MIN_TRIM).min(p.duration);
                 }
                 let now = if is_start { trim.start } else { trim.end };
-                self.mpv.command(&["seek", &format!("{now:.3}"), "absolute+keyframes"]);
+                if now != seconds {
+                    self.pending_seek = Some(now);
+                    ui.ctx().request_repaint();
+                }
             }
             if handle.drag_stopped() {
                 let now = if is_start { trim.start } else { trim.end };
-                self.mpv.command(&["seek", &format!("{now:.3}"), "absolute+exact"]);
+                self.pending_seek = Some(now);
             }
             let label_text = if is_start { "Trim start" } else { "Trim end" };
             handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, label_text));

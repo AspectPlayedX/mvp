@@ -62,6 +62,11 @@ fn converts_a_clip_end_to_end() {
     assert_eq!(summary.succeeded, 1, "{events:?}");
     let Some(Event::Finished { ok: true, result: Some(out), .. }) = events.last() else { panic!("{events:?}") };
     assert_eq!(out, &dir.join("sample clip.mp4"));
+    let encoder = recoder::pick_encoder(CodecKey::H264.codec(), true, &hw.usable);
+    let guess = recoder::estimate_size(&tools, &source, CodecKey::H264, 50, encoder).unwrap() as f64;
+    let actual = fs::metadata(out).unwrap().len() as f64;
+    eprintln!("estimated {guess} bytes, converted {actual} bytes");
+    assert!((0.5..2.0).contains(&(guess / actual)), "estimate {guess} is far from {actual}");
     assert!(fs::metadata(out).unwrap().len() > 0);
     assert!(source.exists(), "original must be kept");
     assert!(events.iter().any(|e| matches!(e, Event::Progress { fraction, .. } if *fraction > 0.0 && *fraction < 1.0)));

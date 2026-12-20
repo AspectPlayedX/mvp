@@ -2,10 +2,11 @@
 //! Each draws itself and reports what the user chose; the player acts on it.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use eframe::egui::{self, Grid, RichText, TextEdit, Ui};
-use recoder::{Canceller, CodecKey, Container, CutOptions, Tracks, CODECS};
+use recoder::{Canceller, CodecKey, Container, CutOptions, Tools, Tracks, CODECS};
 
 use crate::settings::Settings;
 use crate::theme::{self, ERROR, GOOD, MUTED, TEXT, WARN};
@@ -237,6 +238,64 @@ pub struct RecodeForm {
     pub source: PathBuf,
     /// e.g. "h264, 312.4 MB"
     pub detail: String,
+    /// the original's size in bytes, to compare the estimate with
+    pub size: u64,
+    pub estimate: SizeEstimate,
+}
+
+/// The output size for the current settings, worked out in the background by a short test encode.
+#[derive(Default)]
+pub struct SizeEstimate {
+    key: Option<(CodecKey, u8, &'static str)>,
+    changed_at: f64,
+    rx: Option<Receiver<Result<u64, String>>>,
+    result: Option<Result<u64, String>>,
+}
+
+/// Settings must sit still this long before a test encode starts, so dragging the slider doesn't start one per step.
+const ESTIMATE_AFTER: f64 = 0.4;
+
+fn size_estimate(ui: &mut Ui, form: &mut RecodeForm, tools: &Tools, key: (CodecKey, u8, &'static str), ready: bool, now: f64) {
+    let e = &mut form.estimate;
+    if e.key != Some(key) {
+        // shortcut: a superseded test encode is left to finish and its answer dropped; cancel it if they ever pile up
+        *e = SizeEstimate { key: Some(key), changed_at: now, ..Default::default() };
+    }
+    if let Some(answer) = e.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        e.result = Some(answer);
+        e.rx = None;
+    }
+    if e.result.is_none() && e.rx.is_none() && ready {
+        let wait = ESTIMATE_AFTER - (now - e.changed_at);
+        if wait > 0.0 {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let (ctx, tools, source) = (ui.ctx().clone(), tools.clone(), form.source.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(recoder::estimate_size(&tools, &source, key.0, key.1, key.2));
+                ctx.request_repaint();
+            });
+            e.rx = Some(rx);
+        }
+    }
+    match &e.result {
+        None => {
+            ui.spinner();
+            theme::muted(ui, "Estimating…");
+        }
+        Some(Ok(bytes)) => {
+            ui.label(format!("About {}", recoder::human_size(*bytes)));
+            if form.size > 0 {
+                let change = (*bytes as f64 / form.size as f64 - 1.0) * 100.0;
+                let text = if change < 0.0 { format!("{:.0}% smaller", -change) } else { format!("{change:.0}% larger") };
+                ui.label(RichText::new(text).color(if change < 0.0 { GOOD } else { WARN }));
+            }
+        }
+        Some(Err(reason)) => {
+            theme::muted(ui, "Couldn't estimate").on_hover_text(reason);
+        }
+    }
 }
 
 pub enum RecodeAction {
@@ -244,7 +303,7 @@ pub enum RecodeAction {
     Convert,
 }
 
-pub fn recode(ui: &mut Ui, form: &RecodeForm, settings: &mut Settings, encoders: Option<&EncoderInfo>) -> Option<RecodeAction> {
+pub fn recode(ui: &mut Ui, form: &mut RecodeForm, settings: &mut Settings, encoders: Option<&EncoderInfo>, tools: &Tools, now: f64) -> Option<RecodeAction> {
     let mut action = None;
     ui.set_width(560.0);
     theme::title(ui, "Re-encode");
@@ -298,6 +357,10 @@ pub fn recode(ui: &mut Ui, form: &RecodeForm, settings: &mut Settings, encoders:
                 },
             }
         });
+        ui.end_row();
+
+        ui.label("Estimated size");
+        ui.horizontal(|ui| size_estimate(ui, form, tools, (settings.codec, settings.quality, encoder), encoders.is_some(), now));
         ui.end_row();
 
         ui.label("Save to");

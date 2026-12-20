@@ -294,6 +294,8 @@ pub(crate) struct SourceInfo {
     pub video_codec: String,
     pub audio_codec: String,
     pub pix_fmt: String,
+    /// bits per second of the first audio track, when the file says
+    pub audio_bitrate: Option<f64>,
     /// ffmpeg flag and value for each colour tag worth carrying across
     pub colour: Vec<(&'static str, String)>,
 }
@@ -324,6 +326,7 @@ fn parse_probe(text: &str) -> SourceInfo {
     info.video_codec = get(&video, "codec_name");
     info.audio_codec = get(&audio, "codec_name");
     info.pix_fmt = get(&video, "pix_fmt");
+    info.audio_bitrate = audio.as_ref().and_then(|a| a.get("bit_rate")).and_then(|b| b.parse().ok());
     // Carry the colour tags across so wide-gamut footage does not wash out.
     for (entry, flag) in [
         ("color_primaries", "-color_primaries"),
@@ -346,7 +349,7 @@ pub(crate) fn probe_source(tools: &Tools, path: &Path) -> SourceInfo {
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,codec_name,pix_fmt,color_primaries,color_transfer,color_space,color_range",
+        "format=duration:stream=codec_type,codec_name,bit_rate,pix_fmt,color_primaries,color_transfer,color_space,color_range",
         "-of",
         "compact",
     ]
@@ -420,13 +423,14 @@ mod tests {
     #[test]
     fn parses_probe_output() {
         let text = "stream|codec_name=hevc|codec_type=video|pix_fmt=yuv420p10le|color_range=tv|color_space=bt2020nc|color_transfer=smpte2084|color_primaries=unknown\n\
-                    stream|codec_name=opus|codec_type=audio\n\
+                    stream|codec_name=opus|codec_type=audio|bit_rate=128000\n\
                     format|duration=12.500000\n";
         let info = parse_probe(text);
         assert_eq!(info.duration, 12.5);
         assert_eq!(info.video_codec, "hevc");
         assert_eq!(info.audio_codec, "opus");
         assert_eq!(info.pix_fmt, "yuv420p10le");
+        assert_eq!(info.audio_bitrate, Some(128000.0));
         assert_eq!(
             info.colour,
             vec![("-color_trc", String::from("smpte2084")), ("-colorspace", "bt2020nc".into()), ("-color_range", "tv".into())]

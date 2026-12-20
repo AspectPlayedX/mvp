@@ -6,7 +6,7 @@ mod convert;
 mod cut;
 mod ffmpeg;
 
-pub use convert::{convert, Canceller, ConvertOptions, Event, Summary};
+pub use convert::{convert, estimate_size, Canceller, ConvertOptions, Event, Summary};
 pub use cut::{count_tracks, cut, cut_file_name, timestamp, Container, CutOptions, Tracks};
 pub use ffmpeg::{
     describe_file, expand_paths, find_tools, list_encoders, probe_hardware, HardwareResult, ToolSource, Tools,
