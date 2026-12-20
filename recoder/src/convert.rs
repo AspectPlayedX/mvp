@@ -121,7 +121,7 @@ fn build_arguments(
     a
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     if cfg!(windows) {
         abs(a).to_string_lossy().to_lowercase() == abs(b).to_string_lossy().to_lowercase()
@@ -131,7 +131,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// Never silently overwrite something that is already there.
-fn unique_path(path: PathBuf) -> PathBuf {
+pub(crate) fn unique_path(path: PathBuf) -> PathBuf {
     if !path.exists() {
         return path;
     }
@@ -141,7 +141,7 @@ fn unique_path(path: PathBuf) -> PathBuf {
     (2..).map(|n| parent.join(format!("{stem} ({n}){suffix}"))).find(|c| !c.exists()).expect("unbounded")
 }
 
-fn file_size(path: &Path) -> u64 {
+pub(crate) fn file_size(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
 
@@ -222,7 +222,7 @@ fn keep(tail: &Mutex<Vec<String>>, line: &str) {
     tail.drain(..excess);
 }
 
-fn run_encode(
+pub(crate) fn run_encode(
     ffmpeg: &Path,
     args: &[OsString],
     total: f64,
