@@ -87,7 +87,8 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
     let mut action = None;
     ui.set_width(560.0);
     theme::title(ui, "Export");
-    theme::muted(ui, format!("{} – {} · {} · lossless", precise_time(form.start), precise_time(form.end), length_text(form.end - form.start)));
+    let kind = if settings.exact_cut { "exact start, rest lossless" } else { "lossless" };
+    theme::muted(ui, format!("{} – {} · {} · {kind}", precise_time(form.start), precise_time(form.end), length_text(form.end - form.start)));
     ui.add_space(6.0);
 
     grid("export").show(ui, |ui| {
@@ -133,6 +134,11 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
         }
         ui.end_row();
 
+        ui.label("Start");
+        theme::check(ui, &mut settings.exact_cut, "Exact frame")
+            .on_hover_text("Re-encodes the second or so up to the next keyframe; the rest is still copied losslessly. H.264 and H.265 only: other videos start at the keyframe before.");
+        ui.end_row();
+
         ui.label("Overwrite");
         theme::check(ui, &mut settings.overwrite, "");
         ui.end_row();
@@ -154,6 +160,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
                 start: form.start,
                 end: form.end,
                 overwrite: settings.overwrite,
+                exact: settings.exact_cut,
             }));
         }
         if theme::secondary(ui, "Cancel").clicked() {
@@ -173,6 +180,7 @@ pub fn quick_cut(source: &Path, start: f64, end: f64, settings: &Settings) -> Cu
         start,
         end,
         overwrite: settings.overwrite,
+        exact: settings.exact_cut,
     }
 }
 

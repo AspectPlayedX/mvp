@@ -39,6 +39,8 @@ pub struct Settings {
     pub catbox_userhash: String,
     /// start over at the end instead of stopping on the last frame
     pub loop_playback: bool,
+    /// trims start on the very frame marked, re-encoding up to the next keyframe
+    pub exact_cut: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +64,7 @@ impl Default for Settings {
             share_fit_first: true,
             catbox_userhash: String::new(),
             loop_playback: false,
+            exact_cut: true,
         }
     }
 }
@@ -136,6 +139,7 @@ impl Settings {
                 "fit_fps" => s.fit_fps = value.parse::<u32>().ok().filter(|f| recoder::FIT_FPS.contains(f)),
                 "fit_fast" => s.fit_fast = flag,
                 "loop" => s.loop_playback = flag,
+                "exact_cut" => s.exact_cut = flag,
                 "catbox_userhash" => s.catbox_userhash = value.chars().filter(char::is_ascii_alphanumeric).collect(),
                 _ => {}
             }
@@ -170,6 +174,7 @@ impl Settings {
             format!("fit_fast={}", self.fit_fast),
             format!("catbox_userhash={}", self.catbox_userhash),
             format!("loop={}", self.loop_playback),
+            format!("exact_cut={}", self.exact_cut),
         ]
         .join("\n")
             + "\n"
@@ -210,6 +215,7 @@ mod tests {
             share_fit_first: false,
             catbox_userhash: "abc123".into(),
             loop_playback: true,
+            exact_cut: false,
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);

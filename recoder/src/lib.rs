@@ -9,7 +9,7 @@ mod fit;
 
 pub use convert::{convert, estimate_size, Canceller, ConvertOptions, Event, Summary};
 pub use fit::{fit, fit_file_name, plan_fit, probe_fit, Clarity, Encoding, FitPrefs, FitSource, FIT_FPS, FIT_HEIGHTS, FitAction, FitEvent, FitOptions, FitPlan, Fitted};
-pub use cut::{count_tracks, cut, cut_file_name, timestamp, Container, CutOptions, Tracks};
+pub use cut::{count_tracks, cut, cut_file_name, keyframes, timestamp, Container, CutOptions, Keyframes, Tracks};
 pub use ffmpeg::{
     describe_file, expand_paths, find_tools, list_encoders, probe_hardware, HardwareResult, ToolSource, Tools,
 };

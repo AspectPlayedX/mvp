@@ -159,6 +159,11 @@ struct Player {
     on_top: bool,
     /// where a drag on the seek bar or a trim marker wants the picture; sent once mpv finishes the seek before
     pending_seek: Option<f64>,
+    /// keyframes of the open file, read in the background once trimming starts
+    keyframes: Option<recoder::Keyframes>,
+    keyframes_rx: Option<Receiver<recoder::Keyframes>>,
+    /// the stretch mpv is told to repeat (Loop while trimming)
+    ab_loop: Option<(f64, f64)>,
     /// when the video was clicked once: it pauses only if no second click makes it a double-click
     pending_click: Option<f64>,
     /// the window's size when last neither fullscreen nor maximized, to put it back under the pointer
@@ -201,6 +206,9 @@ impl Player {
             scrub_moved: false,
             on_top: false,
             pending_seek: None,
+            keyframes: None,
+            keyframes_rx: None,
+            ab_loop: None,
             pending_click: None,
             windowed_size: Vec2::new(960.0, 540.0),
             was_maximized: false,
@@ -265,6 +273,8 @@ impl Player {
     fn load(&mut self, path: &Path, start: Option<f64>, play: bool) {
         self.error = None;
         self.trim = None;
+        self.keyframes = None;
+        self.keyframes_rx = None;
         let path = path.to_string_lossy();
         match start.filter(|s| *s > 0.0) {
             Some(s) => self.mpv.command(&["loadfile", &path, "replace", "-1", &format!("start={s:.3}")]),
@@ -293,6 +303,42 @@ impl Player {
         let start = if position > 0.5 && position < duration - 1.0 { position } else { 0.0 };
         self.trim = Some(Trim { start, end: duration, anchor: None });
         work::warm_up(ctx, &self.tools, &self.encoders);
+        self.read_keyframes(ctx);
+    }
+
+    /// Where the open file's keyframes are, so the trim strip can say where a lossless cut really starts.
+    fn read_keyframes(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.current_path().filter(|_| self.keyframes.is_none() && self.keyframes_rx.is_none()) else { return };
+        let (tx, rx) = mpsc::channel();
+        let (tools, ctx) = (self.tools.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(recoder::keyframes(&tools, &path));
+            ctx.request_repaint();
+        });
+        self.keyframes_rx = Some(rx);
+    }
+
+    /// Loop while trimming repeats just the stretch, except while something is dragged, when mpv would jump back mid-drag.
+    fn sync_ab_loop(&mut self, ctx: &egui::Context) {
+        let want = self
+            .trim
+            .filter(|t| t.anchor.is_none() && self.settings.loop_playback && ctx.dragged_id().is_none())
+            .map(|t| (t.start, t.end));
+        if want != self.ab_loop {
+            let (a, b) = want.map_or(("no".into(), "no".into()), |(a, b)| (format!("{a:.3}"), format!("{b:.3}")));
+            self.mpv.command(&["set", "ab-loop-a", &a]);
+            self.mpv.command(&["set", "ab-loop-b", &b]);
+            self.ab_loop = want;
+        }
+    }
+
+    /// Where the cut will really start, when that isn't the start marker: plain cuts start at the keyframe before.
+    fn real_cut_start(&self, trim: &Trim) -> Option<f64> {
+        let kf = self.keyframes.as_ref()?;
+        if self.settings.exact_cut && kf.exact_possible() {
+            return None;
+        }
+        Some(kf.lossless_start(trim.start)).filter(|s| *s < trim.start - 0.01)
     }
 
     /// T: mark the start here; the second T marks the end.
@@ -303,6 +349,7 @@ impl Player {
         let at = if position < 0.5 { 0.0 } else { position };
         self.trim = Some(Trim::marking(at, duration));
         work::warm_up(ctx, &self.tools, &self.encoders);
+        self.read_keyframes(ctx);
     }
 
     /// Enter: cut the stretch right away with the export settings last used, no dialog.
@@ -830,6 +877,11 @@ impl eframe::App for Player {
         let now = ctx.input(|i| i.time);
 
         self.poll_job(&ctx, now);
+        if let Some(kf) = self.keyframes_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.keyframes = Some(kf);
+            self.keyframes_rx = None;
+        }
+        self.sync_ab_loop(&ctx);
         // dragging: one exact seek at a time, always to the latest spot, so the picture shows the very frame under
         // the pointer and never falls behind a queue of seeks (keyframe seeks showed whole seconds off on replays)
         if let Some(t) = self.pending_seek {
@@ -975,6 +1027,7 @@ impl Player {
         let loaded = self.loaded;
         let mut choice = None;
         let on_top = &mut self.on_top;
+        let loop_label = if self.trim.is_some() { "Loop selection" } else { "Loop" };
         let looping = &mut self.settings.loop_playback;
         let mut level_changed = false;
         let mut loop_changed = false;
@@ -1000,7 +1053,7 @@ impl Player {
             if ui.add(theme::menu_item("Open…").shortcut_text("O")).clicked() {
                 choice = Some(MenuChoice::Open);
             }
-            loop_changed = theme::menu_check(ui, looping, "Loop").changed();
+            loop_changed = theme::menu_check(ui, looping, loop_label).changed();
             level_changed = theme::menu_check(ui, on_top, "Always on top").changed();
         });
         if level_changed {
@@ -1045,6 +1098,11 @@ impl Player {
             theme::muted(&mut child, "T to set end");
         } else {
             theme::muted(&mut child, panels::length_text(trim.end - trim.start));
+            if let Some(real) = self.real_cut_start(&trim) {
+                child.label(egui::RichText::new(format!("Starts at {}", panels::precise_time(real))).color(theme::WARN)).on_hover_text(
+                    "A lossless cut can only start on a keyframe, so it begins here. Turn on Exact frame under Export… to start on the marker (H.264 and H.265).",
+                );
+            }
         }
         child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             cut = theme::primary(ui, "Cut", true).on_hover_text("Enter").clicked();
@@ -1249,6 +1307,11 @@ impl Player {
             // while trimming, the kept stretch is what stands out; the playhead is a thin line
             let (xs, xe) = (x_of(trim.start), x_of(trim.end));
             painter.rect_filled(Rect::from_min_max(Pos2::new(xs, bar.top() - 2.0), Pos2::new(xe, bar.bottom() + 2.0)), 2.0, fg.gamma_multiply(0.55));
+            if let Some(real) = self.real_cut_start(&trim) {
+                // the bit a lossless cut adds before the marker
+                let xr = x_of(real);
+                painter.rect_filled(Rect::from_min_max(Pos2::new(xr, bar.top() - 2.0), Pos2::new(xs, bar.bottom() + 2.0)), 2.0, theme::WARN.gamma_multiply(0.45 * alpha));
+            }
             painter.rect_filled(Rect::from_center_size(Pos2::new(filled_x, bar.center().y), Vec2::new(2.0, 14.0)), 1.0, fg);
         } else {
             painter.rect_filled(Rect::from_min_max(bar.min, Pos2::new(filled_x, bar.bottom())), 2.0, fg);

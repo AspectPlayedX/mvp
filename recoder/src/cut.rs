@@ -1,5 +1,6 @@
 //! Lossless trimming: copy a stretch of a file without re-encoding it, the way LosslessCut does.
-//! The cut snaps to the keyframe at or before the start, so nothing is decoded and the quality is untouched.
+//! A plain cut snaps to the keyframe at or before the start, so nothing is decoded and the quality is untouched.
+//! An exact cut ("smart cut") re-encodes only the stretch from the start to the next keyframe and copies the rest.
 
 use std::ffi::OsString;
 use std::fs;
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::convert::{file_size, run_encode, same_path, unique_path, Canceller};
-use crate::ffmpeg::{first_real_error, run, Tools};
+use crate::ffmpeg::{first_real_error, probe_source, run, Tools};
 use crate::ext_of;
 
 /// The output format offered on the export page.
@@ -118,6 +119,66 @@ pub fn cut_file_name(source: &Path, start: f64, end: f64, ext: &str) -> String {
     format!("{stem}-{}-{}{ext}", timestamp(start), timestamp(end))
 }
 
+/// Half a millisecond's slack when comparing times, well under a frame.
+const EPS: f64 = 0.0005;
+
+/// Where the keyframes of the first video track are, counted from the start of the file as players count.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keyframes {
+    pub times: Vec<f64>,
+    pub codec: String,
+}
+
+impl Keyframes {
+    /// Smart cut re-encodes the head with the same codec, which is only done for H.264 and H.265.
+    pub fn exact_possible(&self) -> bool {
+        matches!(self.codec.as_str(), "h264" | "hevc") && !self.times.is_empty()
+    }
+
+    /// Where a plain lossless cut from `start` really begins: the keyframe at or before it.
+    pub fn lossless_start(&self, start: f64) -> f64 {
+        self.times.iter().rev().find(|&&k| k <= start + EPS).copied().unwrap_or(0.0)
+    }
+
+    /// The first keyframe at or after `start`.
+    fn next(&self, start: f64) -> Option<f64> {
+        self.times.iter().find(|&&k| k >= start - EPS).copied()
+    }
+}
+
+/// ffprobe's csv: "packet,2.000000,K__" for each video packet, plus "stream,h264" and "format,0.000000".
+fn parse_keyframes(text: &str) -> Keyframes {
+    let mut start_time = 0.0;
+    let mut kf = Keyframes::default();
+    for line in text.lines() {
+        let mut parts = line.trim().split(',');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("packet"), Some(t), Some(flags)) if flags.starts_with('K') => kf.times.extend(t.parse::<f64>().ok()),
+            (Some("stream"), Some(codec), _) => kf.codec = codec.to_string(),
+            (Some("format"), Some(t), _) => start_time = t.parse().unwrap_or(0.0),
+            _ => {}
+        }
+    }
+    kf.times.iter_mut().for_each(|t| *t -= start_time);
+    kf.times.sort_by(f64::total_cmp);
+    kf.times.dedup_by(|a, b| (*a - *b).abs() < EPS);
+    kf
+}
+
+/// Reads the keyframe positions without decoding anything; a few seconds even for an hour of video.
+pub fn keyframes(tools: &Tools, path: &Path) -> Keyframes {
+    let Some(ffprobe) = &tools.ffprobe else { return Keyframes::default() };
+    let args: Vec<OsString> = ["-v", "error", "-select_streams", "v:0", "-show_entries", "format=start_time:stream=codec_name:packet=pts_time,flags", "-of", "csv"]
+        .map(OsString::from)
+        .into_iter()
+        .chain([path.into()])
+        .collect();
+    match run(ffprobe, &args, Duration::from_secs(120)) {
+        Ok(ran) => parse_keyframes(&ran.stdout),
+        Err(_) => Keyframes::default(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CutOptions {
     pub source: PathBuf,
@@ -126,6 +187,8 @@ pub struct CutOptions {
     pub end: f64,
     /// replace a file that already has the target name; otherwise the new file gets " (2)" added
     pub overwrite: bool,
+    /// start on the very frame asked for, re-encoding up to the next keyframe; otherwise start at the keyframe before
+    pub exact: bool,
 }
 
 fn cut_arguments(source: &Path, target: &Path, start: f64, end: f64) -> Vec<OsString> {
@@ -157,6 +220,83 @@ fn cut_arguments(source: &Path, target: &Path, start: f64, end: f64) -> Vec<OsSt
     a
 }
 
+/// Quote a path for ffmpeg's concat list, where a ' ends the quoted text.
+fn concat_line(path: &Path) -> String {
+    format!("file '{}'\n", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// The smart cut's three ffmpeg runs: re-encode `start..key`, copy `key..end`, then join them and add the audio.
+/// `key` is None when no keyframe falls inside the stretch, and the whole of it is re-encoded.
+fn smart_arguments(source: &Path, target: &Path, temp: [&Path; 3], start: f64, end: f64, key: Option<f64>, info: &crate::ffmpeg::SourceInfo) -> Vec<Vec<OsString>> {
+    let [head, rest, list] = temp;
+    let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    let head_end = key.unwrap_or(end);
+    let mut encode = os(&["-hide_banner", "-nostdin", "-y", "-ss", &format!("{start:.3}"), "-i"]);
+    encode.push(source.into());
+    // shortcut: the head is a second or two, so the processor encodes it at near-transparent quality rather than matching the source's bitrate
+    let video: &[&str] = if info.video_codec == "hevc" {
+        &["-c:v", "libx265", "-crf", "16", "-preset", "fast", "-x265-params", "log-level=error"]
+    } else {
+        &["-c:v", "libx264", "-crf", "15", "-preset", "fast"]
+    };
+    // stop just short of the keyframe, which the copied part starts with
+    encode.extend(os(&["-t", &format!("{:.4}", head_end - start - EPS), "-map", "0:v:0", "-an", "-sn", "-dn"]));
+    encode.extend(os(video));
+    if !info.pix_fmt.is_empty() {
+        encode.extend(os(&["-pix_fmt", &info.pix_fmt]));
+    }
+    for (flag, value) in &info.colour {
+        encode.extend(os(&[flag, value]));
+    }
+    encode.extend(os(&["-fps_mode", "passthrough", "-f", "mpegts", "-progress", "pipe:1", "-nostats"]));
+    encode.push(head.into());
+
+    let mut steps = vec![encode];
+    if let Some(key) = key {
+        // a hair past the keyframe, so seeking can't round down to the one before
+        let mut copy = os(&["-hide_banner", "-nostdin", "-y", "-ss", &format!("{:.4}", key + EPS), "-i"]);
+        copy.push(source.into());
+        copy.extend(os(&["-t", &format!("{:.3}", end - key), "-map", "0:v:0", "-an", "-sn", "-dn", "-c", "copy", "-f", "mpegts", "-progress", "pipe:1", "-nostats"]));
+        copy.push(rest.into());
+        steps.push(copy);
+    }
+
+    let ext = ext_of(target);
+    let mut join = os(&["-hide_banner", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i"]);
+    join.push(list.into());
+    join.extend(os(&["-ss", &format!("{start:.3}"), "-t", &format!("{:.3}", end - start), "-i"]));
+    join.push(source.into());
+    // shortcut: subtitles are left out of exact cuts; they'd need cutting at the same frame, add them if anyone misses them
+    // -copypriorss 0: seeking lands on the video keyframe before the start, so drop the audio from there, or it runs ahead of the picture
+    join.extend(os(&["-map", "0:v", "-map", "1:a?", "-c", "copy", "-copypriorss", "0", "-map_metadata", "1", "-t", &format!("{:.3}", end - start), "-avoid_negative_ts", "make_zero"]));
+    if MP4_LIKE.contains(&ext.as_str()) {
+        join.extend(os(&["-movflags", "+faststart"]));
+    }
+    if let Some(format) = muxer(&ext) {
+        join.extend(os(&["-f", format]));
+    }
+    join.extend(os(&["-progress", "pipe:1", "-nostats"]));
+    join.push(target.into());
+    steps.push(join);
+    steps
+}
+
+/// One ffmpeg run that must leave a non-empty `out`. Progress is reported as `from..to` of the whole job.
+fn step(ffmpeg: &Path, args: &[OsString], seconds: f64, out: &Path, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64), (from, to): (f64, f64)) -> Result<(), String> {
+    let (code, tail) = run_encode(ffmpeg, args, seconds, cancel, &mut |f| on_fraction(from + (to - from) * f));
+    if cancel.is_cancelled() {
+        return Err("Cancelled".into());
+    }
+    if code != 0 || file_size(out) == 0 {
+        let mut reason = first_real_error(&tail.join("\n"));
+        if reason.is_empty() {
+            reason = format!("ffmpeg exited with code {code}");
+        }
+        return Err(reason.chars().take(200).collect());
+    }
+    Ok(())
+}
+
 /// Copies `start..end` of the source into the target without re-encoding. Blocks until done.
 /// Returns the file written, which differs from the target when that existed and `overwrite` is off.
 /// When cancelled the partial file is removed and the error is "Cancelled".
@@ -177,19 +317,39 @@ pub fn cut(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut on_fract
     let stem = final_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let working = final_path.with_file_name(format!(".{stem}.cut-temp{ext}"));
 
-    let args = cut_arguments(&options.source, &working, options.start, options.end);
-    let (code, tail) = run_encode(ffmpeg, &args, length, cancel, &mut on_fraction);
-    if cancel.is_cancelled() {
-        let _ = fs::remove_file(&working);
-        return Err("Cancelled".into());
-    }
-    if code != 0 || file_size(&working) == 0 {
-        let _ = fs::remove_file(&working);
-        let mut reason = first_real_error(&tail.join("\n"));
-        if reason.is_empty() {
-            reason = format!("ffmpeg exited with code {code}");
+    let kf = if options.exact { keyframes(tools, &options.source) } else { Keyframes::default() };
+    let done = if kf.exact_possible() && kf.lossless_start(options.start) < options.start - EPS {
+        let key = kf.next(options.start).filter(|k| *k < options.end - EPS);
+        let temp = |part: &str| working.with_file_name(format!(".{stem}.cut-temp-{part}"));
+        let (head, rest, list) = (temp("head.ts"), temp("rest.ts"), temp("list.txt"));
+        let mut lines = concat_line(&std::path::absolute(&head).unwrap_or(head.clone()));
+        if key.is_some() {
+            lines += &concat_line(&std::path::absolute(&rest).unwrap_or(rest.clone()));
         }
-        return Err(reason.chars().take(200).collect());
+        let info = probe_source(tools, &options.source);
+        let steps = smart_arguments(&options.source, &working, [&head, &rest, &list], options.start, options.end, key, &info);
+        let head_seconds = key.unwrap_or(options.end) - options.start;
+        // the head is encoded, so it takes far longer per second than copying: weigh it ten times
+        let head_share = (head_seconds * 10.0 / (head_seconds * 10.0 + length)).clamp(0.1, 0.9);
+        let done = fs::write(&list, lines)
+            .map_err(|e| format!("cannot write there: {e}"))
+            .and_then(|_| step(ffmpeg, &steps[0], head_seconds, &head, cancel, &mut on_fraction, (0.0, head_share)))
+            .and_then(|_| match key {
+                Some(key) => step(ffmpeg, &steps[1], options.end - key, &rest, cancel, &mut on_fraction, (head_share, 0.95)),
+                None => Ok(()),
+            })
+            .and_then(|_| step(ffmpeg, steps.last().unwrap(), length, &working, cancel, &mut on_fraction, (0.95, 1.0)));
+        for temp in [&head, &rest, &list] {
+            let _ = fs::remove_file(temp);
+        }
+        done
+    } else {
+        let args = cut_arguments(&options.source, &working, options.start, options.end);
+        step(ffmpeg, &args, length, &working, cancel, &mut on_fraction, (0.0, 1.0))
+    };
+    if let Err(e) = done {
+        let _ = fs::remove_file(&working);
+        return Err(e);
     }
     if let Err(e) = fs::rename(&working, &final_path) {
         let _ = fs::remove_file(&working);
@@ -231,6 +391,35 @@ mod tests {
         assert!(s.contains("-map 0:s?"));
         assert!(s.contains("-f matroska"));
         assert!(!s.contains("faststart"));
+    }
+
+    #[test]
+    fn reads_keyframes() {
+        let kf = parse_keyframes("packet,1.533,K__\npacket,1.566,___\npacket,3.533,K_\nstream,h264\nformat,1.533000\n");
+        assert_eq!(kf.times, vec![0.0, 2.0]);
+        assert!(kf.exact_possible());
+        assert_eq!(kf.lossless_start(1.9), 0.0);
+        assert_eq!(kf.lossless_start(2.0), 2.0);
+        assert_eq!(kf.next(0.5), Some(2.0));
+        assert!(!parse_keyframes("stream,vp9\npacket,0,K_\n").exact_possible());
+    }
+
+    #[test]
+    fn smart_cut_encodes_the_head_and_copies_the_rest() {
+        let info = crate::ffmpeg::SourceInfo { video_codec: "h264".into(), pix_fmt: "yuv420p".into(), ..Default::default() };
+        let (head, rest, list) = (Path::new("h.ts"), Path::new("r.ts"), Path::new("l.txt"));
+        let steps = smart_arguments(Path::new("in.mp4"), Path::new("out.mp4"), [head, rest, list], 3.0, 6.0, Some(4.0), &info);
+        let [encode, copy, join] = &steps[..] else { panic!("three steps") };
+        let encode = args_string(encode);
+        assert!(encode.contains("-ss 3.000 -i in.mp4 -t 0.9995 -map 0:v:0 -an"), "{encode}");
+        assert!(encode.contains("-c:v libx264") && encode.contains("-pix_fmt yuv420p") && encode.ends_with("h.ts"));
+        assert!(args_string(copy).contains("-ss 4.0005 -i in.mp4 -t 2.000 -map 0:v:0 -an -sn -dn -c copy"));
+        let join = args_string(join);
+        assert!(join.contains("-f concat -safe 0 -i l.txt -ss 3.000 -t 3.000 -i in.mp4 -map 0:v -map 1:a? -c copy -copypriorss 0"), "{join}");
+        assert!(join.ends_with("out.mp4"));
+        // no keyframe inside: one encode of the whole stretch, then the join
+        assert_eq!(smart_arguments(Path::new("in.mp4"), Path::new("out.mp4"), [head, rest, list], 3.0, 3.5, None, &info).len(), 2);
+        assert_eq!(concat_line(Path::new("C:/it's.ts")), "file 'C:/it'\\''s.ts'\n");
     }
 
     #[test]

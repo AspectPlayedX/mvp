@@ -102,7 +102,7 @@ fn cuts_a_clip_losslessly() {
     assert_eq!((tracks.video, tracks.audio, tracks.kept(".mp4")), (1, 1, 2));
 
     let target = dir.join(cut_file_name(&source, 2.0, 4.0, ".mp4"));
-    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.0, end: 4.0, overwrite: false };
+    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.0, end: 4.0, overwrite: false, exact: false };
     let mut fractions = Vec::new();
     let out = cut(&tools, &options, &Canceller::default(), |f| fractions.push(f)).unwrap();
     assert_eq!(out, dir.join("long clip-00.00.02.000-00.00.04.000.mp4"));
@@ -229,4 +229,48 @@ fn fits_a_real_sample() {
     .unwrap();
     eprintln!("{} -> {} in {:.0?}", fitted.path.display(), fitted.note, started.elapsed());
     assert!(fitted.size <= mb * 1_000_000);
+}
+
+/// The md5 of every decoded video frame, in order.
+fn frame_hashes(tools: &Tools, path: &std::path::Path) -> Vec<String> {
+    let out = Command::new(tools.ffmpeg.as_ref().unwrap()).args(["-v", "error", "-i"]).arg(path).args(["-map", "0:v", "-f", "framemd5", "-"]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.rsplit(',').next()).map(|h| h.trim().to_string()).collect()
+}
+
+#[test]
+fn cuts_exactly_with_smart_cut() {
+    let Some(tools) = tools() else { return };
+    let dir = std::env::temp_dir().join(format!("recoder-smart-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (codec, name) in [("libx264", "h264"), ("libx265", "hevc")] {
+        let source = dir.join(format!("{name} source.mp4"));
+        // keyframes every 2 s at 30 fps, so a cut from 3.0 s has to re-encode 3.0–4.0
+        let made = Command::new(tools.ffmpeg.as_ref().unwrap())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=d=8:s=320x240:r=30", "-f", "lavfi", "-i", "sine=d=8"])
+            .args(["-c:v", codec, "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-x265-params", "log-level=error:scenecut=0", "-c:a", "aac"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let kf = recoder::keyframes(&tools, &source);
+        assert_eq!((kf.codec.as_str(), kf.lossless_start(3.0)), (name, 2.0), "{:?}", kf.times);
+
+        let options = CutOptions { source: source.clone(), target: dir.join(format!("{name} exact.mp4")), start: 3.0, end: 6.0, overwrite: true, exact: true };
+        let out = cut(&tools, &options, &Canceller::default(), |_| {}).unwrap();
+        let cut_frames = frame_hashes(&tools, &out);
+        let source_frames = frame_hashes(&tools, &source);
+        assert!((89..=92).contains(&cut_frames.len()), "{name}: {} frames, want 90", cut_frames.len());
+        // the copied part, from the keyframe at 4.0 s, is the source's frames untouched
+        assert_eq!(cut_frames[30..90], source_frames[120..180], "{name}: copied frames differ");
+        let decode = Command::new(tools.ffmpeg.as_ref().unwrap()).args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap();
+        assert!(decode.stderr.is_empty(), "{name}: {}", String::from_utf8_lossy(&decode.stderr));
+        assert_eq!(count_tracks(&tools, &out).audio, 1, "{name}: audio kept");
+        // audio and picture start together (within one audio frame), and the audio is as long as the clip
+        let probe = Command::new(tools.ffprobe.as_ref().unwrap()).args(["-v", "error", "-show_entries", "stream=start_time,duration", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+        let times: Vec<f64> = String::from_utf8(probe.stdout).unwrap().split([',', '\n', '\r']).filter_map(|t| t.trim().parse().ok()).collect();
+        let [video_start, _, audio_start, audio_length] = times[..] else { panic!("{name}: {times:?}") };
+        assert!((audio_start - video_start).abs() < 0.03, "{name}: audio starts {audio_start}, video {video_start}");
+        assert!((audio_length - 3.0).abs() < 0.05, "{name}: audio is {audio_length}s");
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
