@@ -9,19 +9,24 @@ pub const ERROR: Color32 = Color32::from_rgb(240, 149, 149);
 pub const GOOD: Color32 = Color32::from_rgb(150, 214, 166);
 pub const WARN: Color32 = Color32::from_rgb(235, 196, 120);
 
-pub fn apply(ctx: &egui::Context) {
+/// Smoked glass: menus and dialogs let the video show through a dark tint, with a brighter hairline edge.
+/// There is no blur behind them (that would need a shader of its own), so the tint stays dark enough to read on anything.
+const GLASS: Color32 = Color32::from_rgba_unmultiplied_const(22, 22, 24, 184);
+
+/// `glass` false is the original solid look, kept as the switch in the right-click menu.
+pub fn apply(ctx: &egui::Context, glass: bool) {
     ctx.all_styles_mut(|style| {
         let v = &mut style.visuals;
         v.dark_mode = true;
-        v.window_fill = PANEL;
+        v.window_fill = if glass { GLASS } else { PANEL };
         v.panel_fill = PANEL;
-        v.extreme_bg_color = Color32::from_gray(14);
+        v.extreme_bg_color = if glass { Color32::from_black_alpha(110) } else { Color32::from_gray(14) };
         v.faint_bg_color = Color32::from_gray(30);
-        v.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(18));
+        v.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(if glass { 42 } else { 18 }));
         v.window_corner_radius = CornerRadius::same(10);
-        v.menu_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(if glass { 10 } else { 8 });
         v.window_shadow = Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(140) };
-        v.popup_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(120) };
+        v.popup_shadow = Shadow { offset: [0, 8], blur: if glass { 26 } else { 18 }, spread: 0, color: Color32::from_black_alpha(120) };
         v.hyperlink_color = TEXT;
         v.selection.bg_fill = Color32::from_gray(225);
         v.selection.stroke = Stroke::new(1.0, Color32::from_gray(20));
@@ -31,9 +36,11 @@ pub fn apply(ctx: &egui::Context) {
         let w = &mut v.widgets;
         w.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_gray(215));
         w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_white_alpha(18));
-        for (state, fill) in [(&mut w.inactive, 40), (&mut w.hovered, 56), (&mut w.active, 68), (&mut w.open, 48)] {
-            state.bg_fill = Color32::from_gray(fill);
-            state.weak_bg_fill = Color32::from_gray(fill);
+        // glass: buttons are lighter veils over the tint rather than solid greys
+        for (state, fill, veil) in [(&mut w.inactive, 40, 24), (&mut w.hovered, 56, 40), (&mut w.active, 68, 56), (&mut w.open, 48, 32)] {
+            let fill = if glass { Color32::from_white_alpha(veil) } else { Color32::from_gray(fill) };
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
             state.bg_stroke = Stroke::NONE;
             state.fg_stroke = Stroke::new(1.5, TEXT);
             state.corner_radius = CornerRadius::same(6);
@@ -53,16 +60,20 @@ pub fn apply(ctx: &egui::Context) {
 pub fn panel_frame(ctx: &egui::Context) -> Frame {
     let style = ctx.global_style();
     Frame::new()
-        .fill(PANEL)
+        .fill(style.visuals.window_fill)
         .stroke(style.visuals.window_stroke)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(20))
         .shadow(style.visuals.window_shadow)
 }
 
-/// The small floating strips laid over the video, same as the control pill.
-pub fn strip_fill(alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8)
+/// The small floating strips laid over the video (trim strip, toasts).
+pub fn strip_fill(glass: bool, alpha: f32) -> Color32 {
+    if glass {
+        GLASS.gamma_multiply(alpha)
+    } else {
+        Color32::from_rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8)
+    }
 }
 
 pub fn title(ui: &mut Ui, text: &str) {

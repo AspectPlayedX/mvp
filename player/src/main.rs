@@ -190,10 +190,10 @@ struct Player {
 
 impl Player {
     fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, listener: Option<instance::Listener>) -> Result<Self, String> {
-        theme::apply(&cc.egui_ctx);
         let (launched, launches) = mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
         let settings = Settings::load();
+        theme::apply(&cc.egui_ctx, settings.glass);
         let mut player = Player {
             mpv: mpv::Mpv::new(&cc.egui_ctx)?,
             title: "Mpv".into(),
@@ -682,8 +682,9 @@ impl Player {
         }
         ctx.request_repaint_after(Duration::from_secs_f64(toast.until - now));
         let mut show = None;
+        let glass = self.settings.glass;
         egui::Area::new(Id::unique("toast")).order(egui::Order::Tooltip).anchor(Align2::CENTER_TOP, [0.0, TOP_BAR + 12.0]).show(ctx, |ui| {
-            egui::Frame::new().fill(theme::strip_fill(1.0)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+            egui::Frame::new().fill(theme::strip_fill(glass, 1.0)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(&toast.text);
                     if let Some(path) = &toast.path {
@@ -1029,7 +1030,9 @@ impl Player {
         let on_top = &mut self.on_top;
         let loop_label = if self.trim.is_some() { "Loop selection" } else { "Loop" };
         let looping = &mut self.settings.loop_playback;
+        let glass = &mut self.settings.glass;
         let mut level_changed = false;
+        let mut glass_changed = false;
         let mut loop_changed = false;
         background.context_menu(|ui| {
             theme::menu_spacing(ui);
@@ -1055,6 +1058,7 @@ impl Player {
             }
             loop_changed = theme::menu_check(ui, looping, loop_label).changed();
             level_changed = theme::menu_check(ui, on_top, "Always on top").changed();
+            glass_changed = theme::menu_check(ui, glass, "Glass look").changed();
         });
         if level_changed {
             let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1062,6 +1066,9 @@ impl Player {
         }
         if loop_changed {
             self.apply_loop();
+        }
+        if glass_changed {
+            theme::apply(ctx, self.settings.glass);
         }
         match choice {
             Some(MenuChoice::Trim) => self.start_trim(ctx, p.position, p.duration),
@@ -1077,7 +1084,7 @@ impl Player {
     /// The strip above the controls while trimming: the start and end, the length, and Export.
     fn trim_strip(&mut self, ui: &mut Ui, strip: Rect, alpha: f32, p: &Playback) {
         let Some(mut trim) = self.trim else { return };
-        ui.painter().rect_filled(strip, 10.0, theme::strip_fill(alpha));
+        ui.painter().rect_filled(strip, 10.0, theme::strip_fill(self.settings.glass, alpha));
         let mut child = ui.new_child(
             egui::UiBuilder::new().max_rect(strip.shrink2(Vec2::new(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
         );

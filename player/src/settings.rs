@@ -41,6 +41,8 @@ pub struct Settings {
     pub loop_playback: bool,
     /// trims start on the very frame marked, re-encoding up to the next keyframe
     pub exact_cut: bool,
+    /// see-through smoked-glass menus and dialogs; off is the original solid look
+    pub glass: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +67,7 @@ impl Default for Settings {
             catbox_userhash: String::new(),
             loop_playback: false,
             exact_cut: true,
+            glass: true,
         }
     }
 }
@@ -140,6 +143,7 @@ impl Settings {
                 "fit_fast" => s.fit_fast = flag,
                 "loop" => s.loop_playback = flag,
                 "exact_cut" => s.exact_cut = flag,
+                "glass" => s.glass = flag,
                 "catbox_userhash" => s.catbox_userhash = value.chars().filter(char::is_ascii_alphanumeric).collect(),
                 _ => {}
             }
@@ -175,6 +179,7 @@ impl Settings {
             format!("catbox_userhash={}", self.catbox_userhash),
             format!("loop={}", self.loop_playback),
             format!("exact_cut={}", self.exact_cut),
+            format!("glass={}", self.glass),
         ]
         .join("\n")
             + "\n"
@@ -216,6 +221,7 @@ mod tests {
             catbox_userhash: "abc123".into(),
             loop_playback: true,
             exact_cut: false,
+            glass: false,
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
