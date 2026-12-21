@@ -1,15 +1,15 @@
-//! mvp Settings: `mpv-player.exe --settings`, its own window with its own Start menu shortcut.
+//! Mvp Settings: `mpv-player.exe --settings`, its own window with its own Start menu shortcut.
 //! Everything the player remembers lives here, so the right-click menu keeps to what you do with a video.
 //! Changes are saved at once; an open player picks them up on its own.
 
 use std::time::SystemTime;
 
-use eframe::egui::{self, Color32, Grid, Rect, RichText, TextEdit, Ui, Vec2};
+use eframe::egui::{self, pos2, Color32, Grid, Rect, RichText, Stroke, TextEdit, Ui, Vec2};
 use recoder::{CodecKey, Container, ToolSource, Tools};
 
 use crate::panels::{codec_combo, FIT_SIZES};
 use crate::settings::Settings;
-use crate::theme::{self, GOOD, MUTED, TEXT, WARN};
+use crate::theme::{self, GOOD, MUTED, WARN};
 use crate::upload::{Expiry, Host};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,11 +46,11 @@ struct SettingsApp {
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("mvp Settings").with_inner_size([660.0, 460.0]).with_min_inner_size([540.0, 360.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Mvp Settings").with_inner_size([660.0, 460.0]).with_min_inner_size([540.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "mvp Settings",
+        "Mvp Settings",
         options,
         Box::new(|cc| {
             // no video behind this window, so glass would only look grey
@@ -76,8 +76,6 @@ impl eframe::App for SettingsApp {
         ui.painter().vline(side.right(), full.y_range(), egui::Stroke::new(1.0, Color32::from_gray(34)));
 
         let mut nav = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink2(Vec2::new(10.0, 16.0))));
-        nav.label(RichText::new("mvp Settings").strong().size(15.0).color(TEXT));
-        nav.add_space(10.0);
         for page in Page::ALL {
             let button = egui::Button::selectable(self.page == page, page.title()).min_size(Vec2::new(side.width() - 20.0, 28.0));
             if nav.add(button).clicked() {
@@ -128,7 +126,7 @@ impl SettingsApp {
             ui.label("ffmpeg");
             match (&self.tools.ffmpeg, self.tools.source) {
                 (Some(path), source) => {
-                    let from = if source == ToolSource::Bundled { "next to mvp" } else { "installed" };
+                    let from = if source == ToolSource::Bundled { "next to Mvp" } else { "installed" };
                     ui.label(RichText::new(format!("Found ({from})")).color(GOOD)).on_hover_text(path.to_string_lossy());
                 }
                 (None, _) => {
@@ -137,6 +135,60 @@ impl SettingsApp {
             }
             ui.end_row();
         });
+        ui.add_space(16.0);
+        ui.label("Right-click menu in the player");
+        ui.add_space(4.0);
+        menu_preview(ui, &self.settings);
+    }
+}
+
+/// The player's right-click menu as it looks with these settings, over a stand-in video so the glass has something to show.
+/// shortcut: the items are listed again here; keep them in step with Player::context_menu.
+fn menu_preview(ui: &mut Ui, s: &Settings) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(340.0, 270.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let mut mesh = egui::Mesh::default();
+    let corners = [(rect.left_top(), (62, 108, 48)), (rect.right_top(), (201, 75, 138)), (rect.right_bottom(), (38, 66, 32)), (rect.left_bottom(), (122, 170, 80))];
+    for (at, (r, g, b)) in corners {
+        mesh.colored_vertex(at, Color32::from_rgb(r, g, b));
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+    for i in 0..4 {
+        let y = rect.top() + 50.0 + i as f32 * 60.0;
+        painter.line_segment([pos2(rect.left(), y + 25.0), pos2(rect.right(), y - 25.0)], Stroke::new(3.0, Color32::from_white_alpha(190)));
+    }
+
+    let mut menu = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min + Vec2::new(26.0, 16.0), Vec2::new(200.0, 250.0))));
+    // a picture, not a menu: nothing in it reacts, but it keeps full colour
+    menu.visuals_mut().disabled_alpha = 1.0;
+    menu.disable();
+    theme::menu_frame(s.glass).show(&mut menu, |ui| {
+        // as egui lays out real menus: full-width items with no button background until hovered
+        ui.set_width(170.0);
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| menu_items(ui, s));
+    });
+}
+
+fn menu_items(ui: &mut Ui, s: &Settings) {
+    let w = &mut ui.visuals_mut().widgets;
+    for state in [&mut w.inactive, &mut w.noninteractive] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+    }
+    {
+        theme::menu_spacing(ui);
+        ui.add(theme::menu_item("Trim…").shortcut_text("T"));
+        ui.add(theme::menu_item("Re-encode…"));
+        theme::menu_separator(ui);
+        ui.add(theme::menu_item("Fit for Discord…"));
+        ui.add(theme::menu_item("Share…"));
+        ui.add(theme::menu_item("Uploads…"));
+        theme::menu_separator(ui);
+        ui.add(theme::menu_item("Open…").shortcut_text("O"));
+        theme::menu_check(ui, &mut s.loop_playback.clone(), "Loop");
+        theme::menu_check(ui, &mut false, "Always on top");
     }
 }
 
@@ -282,19 +334,19 @@ fn sharing(ui: &mut Ui, s: &mut Settings) {
 
         ui.label("Catbox userhash");
         ui.add(TextEdit::singleline(&mut s.catbox_userhash).password(true).desired_width(240.0).hint_text("optional"))
-            .on_hover_text("From your Catbox account; lets mvp delete your uploads later.");
+            .on_hover_text("From your Catbox account; lets Mvp delete your uploads later.");
         ui.end_row();
     });
     s.catbox_userhash.retain(|c| c.is_ascii_alphanumeric());
 }
 
 fn default_player(ui: &mut Ui) {
-    ui.label("Windows only lets you pick the default player yourself. mvp is listed there once it's installed.");
+    ui.label("Windows only lets you pick the default player yourself. Mvp is listed there once it's installed.");
     ui.add_space(6.0);
     if theme::primary(ui, "Open Default apps", true).clicked() {
         // a fixed Settings page, opened the way Explorer opens any ms-settings link
         let _ = std::process::Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=mvp").spawn();
     }
     ui.add_space(6.0);
-    ui.label(RichText::new("Then click “Set default” under mvp.").color(MUTED));
+    ui.label(RichText::new("Then click “Set default” under Mvp.").color(MUTED));
 }

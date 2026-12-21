@@ -102,7 +102,7 @@ fn cuts_a_clip_losslessly() {
     assert_eq!((tracks.video, tracks.audio, tracks.kept(".mp4")), (1, 1, 2));
 
     let target = dir.join(cut_file_name(&source, 2.0, 4.0, ".mp4"));
-    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.0, end: 4.0, overwrite: false, exact: false };
+    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.0, end: 4.0, overwrite: false, exact: false, audio_only: false };
     let mut fractions = Vec::new();
     let out = cut(&tools, &options, &Canceller::default(), |f| fractions.push(f)).unwrap();
     assert_eq!(out, dir.join("long clip-00.00.02.000-00.00.04.000.mp4"));
@@ -125,6 +125,16 @@ fn cuts_a_clip_losslessly() {
     assert_eq!(cut(&tools, &options, &Canceller::default(), |_| {}).unwrap(), dir.join("long clip-00.00.02.000-00.00.04.000 (2).mp4"));
     let again = CutOptions { overwrite: true, ..options.clone() };
     assert_eq!(cut(&tools, &again, &Canceller::default(), |_| {}).unwrap(), target);
+
+    // audio only: just the sound, copied into an m4a of the same length
+    assert_eq!((recoder::audio_codec(&tools, &source), recoder::audio_extension("aac", 1)), ("aac".to_string(), ".m4a"));
+    let sound = CutOptions { target: dir.join("sound.m4a"), audio_only: true, ..options.clone() };
+    let sound = cut(&tools, &sound, &Canceller::default(), |_| {}).unwrap();
+    let kept = count_tracks(&tools, &sound);
+    assert_eq!((kept.video, kept.audio), (0, 1));
+    let probe = Command::new(tools.ffprobe.as_ref().unwrap()).args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(&sound).output().unwrap();
+    let seconds: f64 = String::from_utf8(probe.stdout).unwrap().trim().parse().unwrap();
+    assert!((seconds - 2.0).abs() < 0.05, "audio is {seconds}s");
 
     // the source itself is never a valid target
     let onto_source = CutOptions { target: source.clone(), overwrite: true, ..options };
@@ -255,7 +265,7 @@ fn cuts_exactly_with_smart_cut() {
         let kf = recoder::keyframes(&tools, &source);
         assert_eq!((kf.codec.as_str(), kf.lossless_start(3.0)), (name, 2.0), "{:?}", kf.times);
 
-        let options = CutOptions { source: source.clone(), target: dir.join(format!("{name} exact.mp4")), start: 3.0, end: 6.0, overwrite: true, exact: true };
+        let options = CutOptions { source: source.clone(), target: dir.join(format!("{name} exact.mp4")), start: 3.0, end: 6.0, overwrite: true, exact: true, audio_only: false };
         let out = cut(&tools, &options, &Canceller::default(), |_| {}).unwrap();
         let cut_frames = frame_hashes(&tools, &out);
         let source_frames = frame_hashes(&tools, &source);

@@ -46,7 +46,7 @@ impl Container {
     }
 }
 
-const MP4_LIKE: [&str; 3] = [".mp4", ".mov", ".m4v"];
+const MP4_LIKE: [&str; 4] = [".mp4", ".mov", ".m4v", ".m4a"];
 
 /// ffmpeg's name for the muxer, where the extension alone could be ambiguous.
 fn muxer(ext: &str) -> Option<&'static str> {
@@ -105,6 +105,26 @@ pub fn count_tracks(tools: &Tools, path: &Path) -> Tracks {
         Ok(ran) => parse_tracks(&ran.stdout),
         Err(_) => Tracks::default(),
     }
+}
+
+/// The file type that holds a copy of this audio as it is: m4a for AAC, mp3 for MP3 and so on.
+/// Formats that take one track only become mka when there are several.
+pub fn audio_extension(codec: &str, tracks: usize) -> &'static str {
+    let single = match codec {
+        "aac" | "alac" => return ".m4a",
+        "mp3" => ".mp3",
+        "opus" => ".opus",
+        "vorbis" => ".ogg",
+        "flac" => ".flac",
+        c if c.starts_with("pcm_") => ".wav",
+        _ => return ".mka",
+    };
+    if tracks > 1 { ".mka" } else { single }
+}
+
+/// The codec of the file's first audio track, e.g. "aac"; empty when it has none.
+pub fn audio_codec(tools: &Tools, path: &Path) -> String {
+    probe_source(tools, path).audio_codec
 }
 
 /// e.g. "00.00.09.853", the time format LosslessCut puts in file names.
@@ -189,9 +209,11 @@ pub struct CutOptions {
     pub overwrite: bool,
     /// start on the very frame asked for, re-encoding up to the next keyframe; otherwise start at the keyframe before
     pub exact: bool,
+    /// copy only the sound, into an audio file (see `audio_extension`)
+    pub audio_only: bool,
 }
 
-fn cut_arguments(source: &Path, target: &Path, start: f64, end: f64) -> Vec<OsString> {
+fn cut_arguments(source: &Path, target: &Path, start: f64, end: f64, audio_only: bool) -> Vec<OsString> {
     let ext = ext_of(target);
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
@@ -203,9 +225,14 @@ fn cut_arguments(source: &Path, target: &Path, start: f64, end: f64) -> Vec<OsSt
     a.push(source.into());
     let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
     push(&["-t", &format!("{:.3}", (end - start).max(0.0))]);
-    push(&["-avoid_negative_ts", "make_zero", "-map", "0:v?", "-map", "0:a?"]);
-    if keeps_subtitles(&ext) {
-        push(&["-map", "0:s?"]);
+    if audio_only {
+        // -copypriorss 0: never start before the marker, even if seeking lands on an earlier video keyframe
+        push(&["-avoid_negative_ts", "make_zero", "-map", "0:a", "-vn", "-sn", "-dn", "-copypriorss", "0"]);
+    } else {
+        push(&["-avoid_negative_ts", "make_zero", "-map", "0:v?", "-map", "0:a?"]);
+        if keeps_subtitles(&ext) {
+            push(&["-map", "0:s?"]);
+        }
     }
     push(&["-c", "copy", "-map_metadata", "0"]);
     if MP4_LIKE.contains(&ext.as_str()) {
@@ -317,7 +344,7 @@ pub fn cut(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut on_fract
     let stem = final_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let working = final_path.with_file_name(format!(".{stem}.cut-temp{ext}"));
 
-    let kf = if options.exact { keyframes(tools, &options.source) } else { Keyframes::default() };
+    let kf = if options.exact && !options.audio_only { keyframes(tools, &options.source) } else { Keyframes::default() };
     let done = if kf.exact_possible() && kf.lossless_start(options.start) < options.start - EPS {
         let key = kf.next(options.start).filter(|k| *k < options.end - EPS);
         let temp = |part: &str| working.with_file_name(format!(".{stem}.cut-temp-{part}"));
@@ -344,7 +371,7 @@ pub fn cut(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut on_fract
         }
         done
     } else {
-        let args = cut_arguments(&options.source, &working, options.start, options.end);
+        let args = cut_arguments(&options.source, &working, options.start, options.end, options.audio_only);
         step(ffmpeg, &args, length, &working, cancel, &mut on_fraction, (0.0, 1.0))
     };
     if let Err(e) = done {
@@ -377,7 +404,7 @@ mod tests {
 
     #[test]
     fn cut_copies_from_the_start_point() {
-        let s = args_string(&cut_arguments(Path::new("in.mp4"), Path::new("out.mp4"), 9.853, 15.9));
+        let s = args_string(&cut_arguments(Path::new("in.mp4"), Path::new("out.mp4"), 9.853, 15.9, false));
         assert!(s.starts_with("-hide_banner -nostdin -y -ss 9.853 -i in.mp4 -t 6.047 -avoid_negative_ts make_zero"));
         assert!(s.contains("-map 0:v? -map 0:a? -c copy -map_metadata 0 -movflags +faststart -ignore_unknown -f mp4"));
         assert!(!s.contains("0:s?"));
@@ -386,7 +413,7 @@ mod tests {
 
     #[test]
     fn matroska_keeps_subtitles_and_no_seek_at_zero() {
-        let s = args_string(&cut_arguments(Path::new("in.mkv"), Path::new("out.mkv"), 0.0, 5.0));
+        let s = args_string(&cut_arguments(Path::new("in.mkv"), Path::new("out.mkv"), 0.0, 5.0, false));
         assert!(!s.contains("-ss"));
         assert!(s.contains("-map 0:s?"));
         assert!(s.contains("-f matroska"));
@@ -420,6 +447,18 @@ mod tests {
         // no keyframe inside: one encode of the whole stretch, then the join
         assert_eq!(smart_arguments(Path::new("in.mp4"), Path::new("out.mp4"), [head, rest, list], 3.0, 3.5, None, &info).len(), 2);
         assert_eq!(concat_line(Path::new("C:/it's.ts")), "file 'C:/it'\\''s.ts'\n");
+    }
+
+    #[test]
+    fn audio_only_copies_just_the_sound() {
+        let s = args_string(&cut_arguments(Path::new("in.mp4"), Path::new("out.m4a"), 2.0, 5.0, true));
+        assert!(s.contains("-map 0:a -vn -sn -dn -copypriorss 0 -c copy"), "{s}");
+        assert!(!s.contains("0:v") && s.contains("faststart"));
+        assert_eq!(audio_extension("aac", 2), ".m4a");
+        assert_eq!(audio_extension("mp3", 1), ".mp3");
+        assert_eq!(audio_extension("mp3", 2), ".mka");
+        assert_eq!(audio_extension("pcm_s16le", 1), ".wav");
+        assert_eq!(audio_extension("eac3", 1), ".mka");
     }
 
     #[test]

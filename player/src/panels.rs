@@ -43,13 +43,21 @@ pub struct ExportForm {
     pub name: String,
     /// once the name is typed by hand, changing the format only swaps its extension
     pub name_edited: bool,
+    /// export just the sound, copied into `audio_ext`
+    pub audio_only: bool,
+    /// e.g. ".m4a": what the source's audio fits in as it is
+    pub audio_ext: &'static str,
 }
 
 impl ExportForm {
-    pub fn new(source: PathBuf, start: f64, end: f64, tracks: Tracks, settings: &Settings) -> Self {
+    pub fn new(source: PathBuf, start: f64, end: f64, tracks: Tracks, audio_ext: &'static str, settings: &Settings) -> Self {
         let ext = settings.container.extension(&source);
         let name = recoder::cut_file_name(&source, start, end, &ext);
-        ExportForm { source, start, end, tracks, name, name_edited: false }
+        ExportForm { source, start, end, tracks, name, name_edited: false, audio_only: false, audio_ext }
+    }
+
+    fn extension(&self, settings: &Settings) -> String {
+        if self.audio_only { self.audio_ext.into() } else { settings.container.extension(&self.source) }
     }
 
     pub fn folder(&self, settings: &Settings) -> PathBuf {
@@ -57,7 +65,11 @@ impl ExportForm {
     }
 
     fn apply_container(&mut self, container: Container) {
-        let ext = container.extension(&self.source);
+        self.rename(&container.extension(&self.source));
+    }
+
+    /// Give the name a new extension, or the whole default name when it wasn't typed by hand.
+    fn rename(&mut self, ext: &str) {
         if self.name_edited {
             let stem = Path::new(&self.name).file_stem().unwrap_or_default().to_string_lossy().into_owned();
             self.name = format!("{stem}{ext}");
@@ -87,29 +99,48 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
     let mut action = None;
     ui.set_width(560.0);
     theme::title(ui, "Export");
-    let kind = if settings.exact_cut { "exact start, rest lossless" } else { "lossless" };
+    let kind = match (form.audio_only, settings.exact_cut) {
+        (true, _) => "audio only, lossless",
+        (false, true) => "exact start, rest lossless",
+        (false, false) => "lossless",
+    };
     theme::muted(ui, format!("{} – {} · {} · {kind}", precise_time(form.start), precise_time(form.end), length_text(form.end - form.start)));
     ui.add_space(6.0);
 
     grid("export").show(ui, |ui| {
-        ui.label("Format");
-        let before = settings.container;
-        egui::ComboBox::from_id_salt("container").selected_text(settings.container.label(&form.source)).width(270.0).show_ui(ui, |ui| {
-            for c in Container::ALL {
-                ui.selectable_value(&mut settings.container, c, c.label(&form.source));
-            }
-        });
-        if settings.container != before {
-            form.apply_container(settings.container);
+        ui.label("Audio only");
+        let has_audio = form.tracks.audio > 0;
+        let what = format!("Just the sound, as {}", form.audio_ext.trim_start_matches('.'));
+        let toggled = ui.add_enabled_ui(has_audio, |ui| theme::check(ui, &mut form.audio_only, what)).inner.changed();
+        if toggled {
+            form.rename(&form.extension(settings));
         }
         ui.end_row();
 
-        let ext = settings.container.extension(&form.source);
-        ui.label("Tracks");
-        let kept = form.tracks.kept(&ext);
-        let note = if kept < form.tracks.total() { "Subtitle and data tracks need mkv" } else { "All tracks copied" };
-        ui.label(format!("{kept} of {}", form.tracks.total())).on_hover_text(note);
-        ui.end_row();
+        if form.audio_only {
+            ui.label("Tracks");
+            ui.label(format!("{} audio of {}", form.tracks.audio, form.tracks.total())).on_hover_text("Copied as they are, without re-encoding");
+            ui.end_row();
+        } else {
+            ui.label("Format");
+            let before = settings.container;
+            egui::ComboBox::from_id_salt("container").selected_text(settings.container.label(&form.source)).width(270.0).show_ui(ui, |ui| {
+                for c in Container::ALL {
+                    ui.selectable_value(&mut settings.container, c, c.label(&form.source));
+                }
+            });
+            if settings.container != before {
+                form.apply_container(settings.container);
+            }
+            ui.end_row();
+
+            let ext = settings.container.extension(&form.source);
+            ui.label("Tracks");
+            let kept = form.tracks.kept(&ext);
+            let note = if kept < form.tracks.total() { "Subtitle and data tracks need mkv" } else { "All tracks copied" };
+            ui.label(format!("{kept} of {}", form.tracks.total())).on_hover_text(note);
+            ui.end_row();
+        }
 
         ui.label("Folder");
         ui.horizontal(|ui| {
@@ -134,10 +165,12 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
         }
         ui.end_row();
 
-        ui.label("Start");
-        theme::check(ui, &mut settings.exact_cut, "Exact frame")
-            .on_hover_text("Re-encodes the second or so up to the next keyframe; the rest is still copied losslessly. H.264 and H.265 only: other videos start at the keyframe before.");
-        ui.end_row();
+        if !form.audio_only {
+            ui.label("Start");
+            theme::check(ui, &mut settings.exact_cut, "Exact frame")
+                .on_hover_text("Re-encodes the second or so up to the next keyframe; the rest is still copied losslessly. H.264 and H.265 only: other videos start at the keyframe before.");
+            ui.end_row();
+        }
 
         ui.label("Overwrite");
         theme::check(ui, &mut settings.overwrite, "");
@@ -161,6 +194,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, settings: &mut Setting
                 end: form.end,
                 overwrite: settings.overwrite,
                 exact: settings.exact_cut,
+                audio_only: form.audio_only,
             }));
         }
         if theme::secondary(ui, "Cancel").clicked() {
@@ -181,6 +215,7 @@ pub fn quick_cut(source: &Path, start: f64, end: f64, settings: &Settings) -> Cu
         end,
         overwrite: settings.overwrite,
         exact: settings.exact_cut,
+        audio_only: false,
     }
 }
 
@@ -213,16 +248,20 @@ pub fn after_export(ui: &mut Ui, form: &AfterExport, settings: &mut Settings) ->
     ui.indent("delete", |ui| {
         ui.add_enabled_ui(settings.trash_original, |ui| theme::check(ui, &mut settings.delete_if_trash_fails, "Delete permanently if recycling fails"));
     });
-    ui.add_space(4.0);
-    theme::check(ui, &mut settings.convert_after_export, "Re-encode clip");
-    ui.indent("convert", |ui| {
-        ui.add_enabled_ui(settings.convert_after_export, |ui| {
-            codec_combo(ui, "after-codec", &mut settings.codec);
-            theme::muted(ui, format!("{} · {}", recoder::quality_word(settings.quality), if settings.hardware { "GPU" } else { "CPU" }));
+    // an audio-only export has no picture to re-encode
+    let video = recoder::is_video_path(&form.exported);
+    if video {
+        ui.add_space(4.0);
+        theme::check(ui, &mut settings.convert_after_export, "Re-encode clip");
+        ui.indent("convert", |ui| {
+            ui.add_enabled_ui(settings.convert_after_export, |ui| {
+                codec_combo(ui, "after-codec", &mut settings.codec);
+                theme::muted(ui, format!("{} · {}", recoder::quality_word(settings.quality), if settings.hardware { "GPU" } else { "CPU" }));
+            });
         });
-    });
+    }
 
-    let chosen = settings.trash_original || settings.convert_after_export;
+    let chosen = settings.trash_original || (video && settings.convert_after_export);
     buttons_right(ui, |ui| {
         if theme::primary(ui, "Continue", chosen).clicked() {
             action = Some(AfterAction::Continue);
@@ -996,7 +1035,7 @@ mod tests {
     fn export_names_follow_the_format() {
         let settings = Settings::default();
         let tracks = Tracks { video: 1, audio: 1, ..Tracks::default() };
-        let mut form = ExportForm::new(PathBuf::from("C:/v/clip.mp4"), 1.0, 2.5, tracks, &settings);
+        let mut form = ExportForm::new(PathBuf::from("C:/v/clip.mp4"), 1.0, 2.5, tracks, ".m4a", &settings);
         assert_eq!(form.name, "clip-00.00.01.000-00.00.02.500.mp4");
         form.apply_container(Container::Mkv);
         assert_eq!(form.name, "clip-00.00.01.000-00.00.02.500.mkv");
@@ -1004,6 +1043,9 @@ mod tests {
         form.name_edited = true;
         form.apply_container(Container::Mov);
         assert_eq!(form.name, "my cut.mov");
+        form.audio_only = true;
+        form.rename(&form.extension(&settings));
+        assert_eq!(form.name, "my cut.m4a");
         form.name = "bad:name.mov".into();
         assert!(form.name_problem().is_some());
     }

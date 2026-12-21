@@ -52,14 +52,14 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Mpv")
+            .with_title("Mvp")
             .with_inner_size([960.0, 540.0])
             .with_min_inner_size([360.0, 220.0])
             .with_decorations(false)
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("Mpv", options, Box::new(|cc| Ok(Box::new(Player::new(cc, file, listener)?))))
+    eframe::run_native("Mvp", options, Box::new(|cc| Ok(Box::new(Player::new(cc, file, listener)?))))
 }
 
 /// The stretch picked for a lossless trim, in seconds.
@@ -145,7 +145,6 @@ enum MenuChoice {
     Share,
     SharedList,
     Open,
-    Settings,
 }
 
 struct Player {
@@ -204,7 +203,7 @@ impl Player {
         theme::apply(&cc.egui_ctx, settings.glass);
         let mut player = Player {
             mpv: mpv::Mpv::new(&cc.egui_ctx)?,
-            title: "Mpv".into(),
+            title: "Mvp".into(),
             loaded: false,
             error: None,
             last_activity: 0.0,
@@ -372,7 +371,8 @@ impl Player {
     fn open_export(&mut self) {
         let (Some(trim), Some(source)) = (self.trim, self.current_path()) else { return };
         let tracks = recoder::count_tracks(&self.tools, &source);
-        self.panel = Some(Panel::Export(ExportForm::new(source, trim.start, trim.end, tracks, &self.settings)));
+        let audio_ext = recoder::audio_extension(&recoder::audio_codec(&self.tools, &source), tracks.audio);
+        self.panel = Some(Panel::Export(ExportForm::new(source, trim.start, trim.end, tracks, audio_ext, &self.settings)));
     }
 
     fn open_recode(&mut self, ctx: &egui::Context) {
@@ -562,7 +562,7 @@ impl Player {
                 let Some(Panel::AfterExport(a)) = self.panel.take() else { return };
                 let s = &self.settings;
                 let mut steps = Vec::new();
-                if s.convert_after_export {
+                if s.convert_after_export && recoder::is_video_path(&a.exported) {
                     steps.push(Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, replace: true });
                 }
                 let mut reload = None;
@@ -860,7 +860,7 @@ impl eframe::App for Player {
 
         self.take_launches(&ctx);
 
-        let title = self.mpv.get_string("media-title").filter(|_| self.loaded).unwrap_or_else(|| "Mpv".into());
+        let title = self.mpv.get_string("media-title").filter(|_| self.loaded).unwrap_or_else(|| "Mvp".into());
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1077,10 +1077,6 @@ impl Player {
             }
             loop_changed = theme::menu_check(ui, looping, loop_label).changed();
             level_changed = theme::menu_check(ui, on_top, "Always on top").changed();
-            theme::menu_separator(ui);
-            if ui.add(theme::menu_item("Settings…")).clicked() {
-                choice = Some(MenuChoice::Settings);
-            }
         });
         if level_changed {
             let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1096,11 +1092,6 @@ impl Player {
             Some(MenuChoice::Share) => self.open_share(ctx),
             Some(MenuChoice::SharedList) => self.panel = Some(Panel::Shared),
             Some(MenuChoice::Open) => self.open_dialog(),
-            Some(MenuChoice::Settings) => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("--settings").spawn();
-                }
-            }
             None => {}
         }
     }

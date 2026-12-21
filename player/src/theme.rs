@@ -56,6 +56,16 @@ pub fn apply(ctx: &egui::Context, glass: bool) {
     });
 }
 
+/// The right-click menu's frame in either look, as `apply` sets it up; Mvp Settings draws its preview with it.
+pub fn menu_frame(glass: bool) -> Frame {
+    Frame::new()
+        .fill(if glass { GLASS } else { PANEL })
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(if glass { 42 } else { 18 })))
+        .corner_radius(CornerRadius::same(if glass { 10 } else { 8 }))
+        .inner_margin(Margin::same(6))
+        .shadow(Shadow { offset: [0, 8], blur: if glass { 26 } else { 18 }, spread: 0, color: Color32::from_black_alpha(120) })
+}
+
 /// The frame of a dialog: the control pill's colour, a hairline edge, soft shadow.
 pub fn panel_frame(ctx: &egui::Context) -> Frame {
     let style = ctx.global_style();

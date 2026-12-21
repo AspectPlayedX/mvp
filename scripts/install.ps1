@@ -1,5 +1,5 @@
 # Installs the release build for the current user and registers it with Windows as a video player.
-# Windows does not let an app make itself the default: this lists mvp under Settings > Apps > Default apps
+# Windows does not let an app make itself the default: this lists Mvp under Settings > Apps > Default apps
 # and opens that page, where "Set default" finishes the job. -Update only refreshes the files and shortcuts.
 param([string]$Source = (Join-Path $PSScriptRoot '..\target\release'), [switch]$Update)
 $ErrorActionPreference = 'Stop'
@@ -23,11 +23,11 @@ $classes = 'HKCU:\Software\Classes'
 Write-RegValue "$classes\mvp.video" '(default)' 'Video file'
 Write-RegValue "$classes\mvp.video\DefaultIcon" '(default)' ('"' + $exe + '",0')
 Write-RegValue "$classes\mvp.video\shell\open\command" '(default)' $open
-Write-RegValue "$classes\Applications\mpv-player.exe" 'FriendlyAppName' 'mvp'
+Write-RegValue "$classes\Applications\mpv-player.exe" 'FriendlyAppName' 'Mvp'
 Write-RegValue "$classes\Applications\mpv-player.exe\shell\open\command" '(default)' $open
 
 $capabilities = 'HKCU:\Software\mvp\Capabilities'
-Write-RegValue $capabilities 'ApplicationName' 'mvp'
+Write-RegValue $capabilities 'ApplicationName' 'Mvp'
 Write-RegValue $capabilities 'ApplicationDescription' 'Minimal, lightweight video player'
 foreach ($ext in $extensions) {
     Write-RegValue "$classes\$ext\OpenWithProgids" 'mvp.video' ''
@@ -43,13 +43,16 @@ Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll
 # Start menu: the player, and its settings window (the same exe with --settings)
 $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $shell = New-Object -ComObject WScript.Shell
-foreach ($entry in @(@('mvp', ''), @('mvp Settings', '--settings'))) {
-    $link = $shell.CreateShortcut((Join-Path $programs ($entry[0] + '.lnk')))
+foreach ($entry in @(@('Mvp', ''), @('Mvp Settings', '--settings'))) {
+    $path = Join-Path $programs ($entry[0] + '.lnk')
+    # Windows keeps a file name's old capitals when it is overwritten, so drop the lowercase shortcut first
+    Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    $link = $shell.CreateShortcut($path)
     $link.TargetPath = $exe
     $link.Arguments = $entry[1]
     $link.WorkingDirectory = $dest
     $link.Save()
 }
 
-Write-Host "Installed to $dest, registered $($extensions.Count) video types, added mvp and mvp Settings to the Start menu."
+Write-Host "Installed to $dest, registered $($extensions.Count) video types, added Mvp and Mvp Settings to the Start menu."
 if (-not $Update) { Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp' }
