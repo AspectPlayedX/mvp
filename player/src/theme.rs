@@ -133,8 +133,9 @@ fn gutter(on: bool) -> egui::Atom<'static> {
     })
 }
 
-/// Tighter rows than the dialogs: a menu is scanned, not read.
+/// Tighter rows than the dialogs: a menu is scanned, not read. A little wider than its longest label.
 pub fn menu_spacing(ui: &mut Ui) {
+    ui.set_min_width(150.0);
     let s = ui.spacing_mut();
     s.item_spacing = Vec2::new(6.0, 0.0);
     s.button_padding = Vec2::new(6.0, 3.0);

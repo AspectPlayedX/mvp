@@ -2,6 +2,7 @@
 //! Right-click for lossless trimming and re-encoding.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod instance;
 mod mpv;
 mod panels;
 mod settings;
@@ -11,6 +12,8 @@ mod upload;
 mod work;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +21,7 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Id, Key, Pos2, Rect, ResizeDirection, Response, Sense, Shape, Stroke,
     StrokeKind, Ui, Vec2, ViewportCommand,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use recoder::{Canceller, Tools};
 
 use panels::{
@@ -37,6 +41,11 @@ const MIN_TRIM: f64 = 0.1;
 
 fn main() -> eframe::Result {
     let file = std::env::args_os().nth(1).map(PathBuf::from);
+    let listener = match instance::start(file.as_deref()) {
+        instance::Launch::First(listener) => Some(listener),
+        instance::Launch::HandedOver => return Ok(()),
+        instance::Launch::Alone => None,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Mpv")
@@ -46,7 +55,7 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("Mpv", options, Box::new(|cc| Ok(Box::new(Player::new(cc, file)?))))
+    eframe::run_native("Mpv", options, Box::new(|cc| Ok(Box::new(Player::new(cc, file, listener)?))))
 }
 
 /// The stretch picked for a lossless trim, in seconds.
@@ -166,11 +175,19 @@ struct Player {
     toast: Option<Toast>,
     /// clips uploaded from here, oldest first
     shared: Vec<upload::Shared>,
+
+    /// files from later launches; None when one was started without a file
+    launches: Receiver<Option<PathBuf>>,
+    /// a file that came in while a job was running, opened once its dialogs are closed
+    next_file: Option<PathBuf>,
+    closing: Arc<AtomicBool>,
 }
 
 impl Player {
-    fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Result<Self, String> {
+    fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, listener: Option<instance::Listener>) -> Result<Self, String> {
         theme::apply(&cc.egui_ctx);
+        let (launched, launches) = mpsc::channel();
+        let closing = Arc::new(AtomicBool::new(false));
         let settings = Settings::load();
         let mut player = Player {
             mpv: mpv::Mpv::new(&cc.egui_ctx)?,
@@ -195,7 +212,22 @@ impl Player {
             panel: None,
             toast: None,
             shared: upload::load_history(),
+            launches,
+            next_file: None,
+            closing: Arc::clone(&closing),
         };
+        if let Some(listener) = listener {
+            let window = match cc.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+                _ => 0,
+            };
+            let ctx = cc.egui_ctx.clone();
+            listener.listen(window, move |file| {
+                let taken = !closing.load(Ordering::Acquire) && launched.send(file).is_ok();
+                ctx.request_repaint();
+                taken
+            });
+        }
         player.apply_loop();
         if let Some(file) = file {
             player.open(&file);
@@ -210,6 +242,24 @@ impl Player {
 
     fn open(&mut self, path: &Path) {
         self.load(path, None, true);
+    }
+
+    /// Open the file a later launch was given. A running job may be about to replace what's playing, so then it waits.
+    fn take_launches(&mut self, ctx: &egui::Context) {
+        if let Some(file) = self.launches.try_iter().flatten().last() {
+            self.next_file = Some(file);
+            if let Some(Panel::Working(_)) = self.panel {
+                let now = ctx.input(|i| i.time);
+                self.toast("Opens when finished".into(), None, now);
+            } else {
+                self.panel = None;
+            }
+        }
+        if self.panel.is_none() {
+            if let Some(file) = self.next_file.take() {
+                self.open(&file);
+            }
+        }
     }
 
     fn load(&mut self, path: &Path, start: Option<f64>, play: bool) {
@@ -585,7 +635,7 @@ impl Player {
         }
         ctx.request_repaint_after(Duration::from_secs_f64(toast.until - now));
         let mut show = None;
-        egui::Area::new(Id::unique("toast")).anchor(Align2::CENTER_TOP, [0.0, TOP_BAR + 12.0]).show(ctx, |ui| {
+        egui::Area::new(Id::unique("toast")).order(egui::Order::Tooltip).anchor(Align2::CENTER_TOP, [0.0, TOP_BAR + 12.0]).show(ctx, |ui| {
             egui::Frame::new().fill(theme::strip_fill(1.0)).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(&toast.text);
@@ -723,6 +773,7 @@ impl eframe::App for Player {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.closing.store(true, Ordering::Release);
         self.mpv.free_renderer();
         if let Some(Panel::Working(w)) = &self.panel {
             w.cancel.cancel();
@@ -748,6 +799,8 @@ impl eframe::App for Player {
                 self.open(&path);
             }
         }
+
+        self.take_launches(&ctx);
 
         let title = self.mpv.get_string("media-title").filter(|_| self.loaded).unwrap_or_else(|| "Mpv".into());
         if title != self.title {

@@ -14,7 +14,7 @@ The player needs `libmpv-2.dll` next to the exe. Get it from an mpv dev build
 cargo run -p player -- "C:\path\to\video.mp4"
 ```
 
-Shortcuts: Space/K play-pause, ←/→ seek 5 s, ↑/↓ or mouse wheel volume, M mute, F/Enter/double-click fullscreen, Esc leave fullscreen, O open a file. Drag a file onto the window to play it.
+Shortcuts: Space/K play-pause, ←/→ seek 5 s, ↑/↓ or mouse wheel volume, M mute, F/Enter/double-click fullscreen, Esc leave fullscreen, O open a file. Drag a file onto the window to play it. One window at a time: opening another file plays it there.
 
 ## Tests
 
