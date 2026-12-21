@@ -54,6 +54,46 @@ fn main() -> eframe::Result {
 struct Trim {
     start: f64,
     end: f64,
+    /// Where T was pressed, while waiting for the second T: until then the stretch runs from here to the playhead.
+    anchor: Option<f64>,
+}
+
+impl Trim {
+    /// T pressed: mark from here, and follow the playhead until T is pressed again.
+    fn marking(at: f64, duration: f64) -> Trim {
+        let mut trim = Trim { start: at, end: at, anchor: Some(at) };
+        trim.follow(at, duration);
+        trim
+    }
+
+    /// While marking, the stretch is whatever lies between the first mark and the playhead, either way round.
+    fn follow(&mut self, position: f64, duration: f64) {
+        let Some(anchor) = self.anchor else { return };
+        let (a, b) = if position < anchor { (position, anchor) } else { (anchor, position) };
+        self.end = b.max(a + MIN_TRIM).min(duration);
+        self.start = a.min(self.end - MIN_TRIM).max(0.0);
+    }
+
+    /// The second T: the stretch from the first mark to here. False when the two are too close to cut.
+    fn finish(&mut self, position: f64, duration: f64) -> bool {
+        let Some(anchor) = self.anchor else { return true };
+        if (position - anchor).abs() < MIN_TRIM {
+            return false;
+        }
+        self.follow(position, duration);
+        self.anchor = None;
+        true
+    }
+
+    fn set_start(&mut self, position: f64) {
+        self.anchor = None;
+        self.start = position.min(self.end - MIN_TRIM).max(0.0);
+    }
+
+    fn set_end(&mut self, position: f64, duration: f64) {
+        self.anchor = None;
+        self.end = position.max(self.start + MIN_TRIM).min(duration);
+    }
 }
 
 enum Panel {
@@ -110,6 +150,12 @@ struct Player {
     on_top: bool,
     /// where a drag on the seek bar or a trim marker wants the picture; sent once mpv finishes the seek before
     pending_seek: Option<f64>,
+    /// when the video was clicked once: it pauses only if no second click makes it a double-click
+    pending_click: Option<f64>,
+    /// the window's size when last neither fullscreen nor maximized, to put it back under the pointer
+    windowed_size: Vec2,
+    /// whether leaving fullscreen goes back to maximized
+    was_maximized: bool,
 
     tools: Tools,
     encoders: Encoders,
@@ -138,6 +184,9 @@ impl Player {
             scrub_moved: false,
             on_top: false,
             pending_seek: None,
+            pending_click: None,
+            windowed_size: Vec2::new(960.0, 540.0),
+            was_maximized: false,
             tools: recoder::find_tools(),
             encoders: Encoders::default(),
             saved_settings: settings.clone(),
@@ -147,10 +196,16 @@ impl Player {
             toast: None,
             shared: upload::load_history(),
         };
+        player.apply_loop();
         if let Some(file) = file {
             player.open(&file);
         }
         Ok(player)
+    }
+
+    /// Loop on: mpv starts the file over at its end instead of stopping on the last frame.
+    fn apply_loop(&self) {
+        self.mpv.command(&["set", "loop-file", if self.settings.loop_playback { "inf" } else { "no" }]);
     }
 
     fn open(&mut self, path: &Path) {
@@ -180,13 +235,31 @@ impl Player {
         }
     }
 
+    /// From the menu: everything from the playhead to the end, ready to adjust with the mouse.
     fn start_trim(&mut self, ctx: &egui::Context, position: f64, duration: f64) {
         if !self.loaded || duration <= MIN_TRIM {
             return;
         }
         let start = if position > 0.5 && position < duration - 1.0 { position } else { 0.0 };
-        self.trim = Some(Trim { start, end: duration });
+        self.trim = Some(Trim { start, end: duration, anchor: None });
         work::warm_up(ctx, &self.tools, &self.encoders);
+    }
+
+    /// T: mark the start here; the second T marks the end.
+    fn start_marking(&mut self, ctx: &egui::Context, position: f64, duration: f64) {
+        if !self.loaded || duration <= MIN_TRIM {
+            return;
+        }
+        let at = if position < 0.5 { 0.0 } else { position };
+        self.trim = Some(Trim::marking(at, duration));
+        work::warm_up(ctx, &self.tools, &self.encoders);
+    }
+
+    /// Enter: cut the stretch right away with the export settings last used, no dialog.
+    fn quick_cut(&mut self, ctx: &egui::Context, position: f64, now: f64) {
+        let (Some(trim), Some(source)) = (self.trim, self.current_path()) else { return };
+        let options = panels::quick_cut(&source, trim.start, trim.end, &self.settings);
+        self.act(ctx, Chosen::Export(ExportAction::Export(options)), position, now);
     }
 
     fn open_export(&mut self) {
@@ -219,8 +292,8 @@ impl Player {
 
     fn copy_file(&mut self, path: &Path, now: f64) {
         match shell::copy_file(path) {
-            Ok(()) => self.toast(format!("Copied {}. Press Ctrl+V in Discord to attach it", work::file_name(path)), None, now),
-            Err(e) => self.toast(format!("Couldn't copy the file: {e}"), None, now),
+            Ok(()) => self.toast(format!("Copied {}", work::file_name(path)), None, now),
+            Err(e) => self.toast(format!("Copy failed: {e}"), None, now),
         }
     }
 
@@ -287,7 +360,7 @@ impl Player {
         match w.then {
             _ if cancelled && w.notes.is_empty() && !matches!(w.then, Then::Summary { .. }) => self.toast("Cancelled".into(), None, now),
             Then::Fitted => {
-                let title = if w.error.is_some() { "Couldn't fit it" } else { "Ready for Discord" };
+                let title = if w.error.is_some() { "Fit failed" } else { "Fitted" };
                 let ok = w.error.is_none();
                 self.panel = Some(Panel::Done(Done { copy_file: ok, ..done(title, w, result.filter(|_| ok)) }));
             }
@@ -299,7 +372,7 @@ impl Player {
                     upload::save_history(&self.shared);
                     self.panel = Some(Panel::Done(Done { link, ..done("Shared", w, None) }));
                 }
-                None => self.panel = Some(Panel::Done(done("Couldn't share it", w, None))),
+                None => self.panel = Some(Panel::Done(done("Upload failed", w, None))),
             },
             Then::Deleted { ref url } => {
                 if w.error.is_none() {
@@ -309,19 +382,18 @@ impl Player {
                     self.toast("Deleted from Catbox".into(), None, now);
                     self.panel = Some(Panel::Shared);
                 } else {
-                    self.panel = Some(Panel::Done(done("Couldn't delete it", w, None)));
+                    self.panel = Some(Panel::Done(done("Delete failed", w, None)));
                 }
             }
             Then::AfterCut { source } => match result.filter(|_| w.error.is_none()) {
-                Some(exported) if self.settings.ask_after_export => {
+                Some(exported) => {
                     let size = std::fs::metadata(&exported).map(|m| recoder::human_size(m.len())).unwrap_or_default();
                     self.panel = Some(Panel::AfterExport(AfterExport { source, exported, size }));
                 }
-                Some(exported) => self.toast(format!("Exported {}", work::file_name(&exported)), Some(exported), now),
                 None if cancelled => self.toast("Export cancelled".into(), None, now),
                 None => {
                     self.panel = Some(Panel::Done(Done {
-                        title: "Export didn't work".into(),
+                        title: "Export failed".into(),
                         notes: w.notes,
                         error: w.error,
                         result: None,
@@ -354,8 +426,8 @@ impl Player {
                 }
                 let title = match (&w.error, w.notes.is_empty()) {
                     (None, _) => title,
-                    (Some(_), true) => "That didn't work".into(),
-                    (Some(_), false) => "Partly done".into(),
+                    (Some(_), true) => "Failed".into(),
+                    (Some(_), false) => "Completed with errors".into(),
                 };
                 self.panel = Some(Panel::Done(Done { title, notes: w.notes, error: w.error, result, playing_result, link: None, copy_file: false }));
             }
@@ -394,7 +466,7 @@ impl Player {
                         reload = Some(Reload { original: a.source.clone(), resume: 0.0, prefer_result: true });
                     }
                 }
-                self.run_job(ctx, Some(a.exported), steps, Then::Summary { title: "All done".into(), reload }, now);
+                self.run_job(ctx, Some(a.exported), steps, Then::Summary { title: "Done".into(), reload }, now);
             }
             Chosen::Recode(RecodeAction::Cancel) => self.panel = None,
             Chosen::Recode(RecodeAction::Convert) => {
@@ -424,7 +496,7 @@ impl Player {
             }
             Chosen::Fit(FitChoice::Fit) => {
                 let Some(Panel::Fit(form)) = self.panel.take() else { return };
-                let step = Step::Fit { target_bytes: self.settings.fit_mb * 1_000_000, prefs: self.settings.fit_prefs() };
+                let step = Step::Fit { target_bytes: self.settings.fit_mb * 1_000_000, prefs: form.prefs(&self.settings) };
                 self.run_job(ctx, Some(form.source), vec![step], Then::Fitted, now);
             }
             Chosen::Share(ShareChoice::Upload) => {
@@ -530,10 +602,44 @@ impl Player {
         }
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context, p: &Playback) {
+    /// Play or pause; at the end, play it again from the start.
+    fn play_pause(&self, p: &Playback) {
+        if !self.loaded {
+            return;
+        }
+        if p.ended {
+            self.mpv.command(&["seek", "0", "absolute+exact"]);
+            self.mpv.set_flag("pause", false);
+        } else {
+            self.mpv.set_flag("pause", !p.paused);
+        }
+    }
+
+    /// Leave fullscreen or maximized and carry on as an ordinary drag, with the window put back under the pointer
+    /// at the same place across it, like dragging a maximized window's title bar in Windows.
+    fn drag_out(&self, ctx: &egui::Context, rect: Rect, grab: Pos2, fullscreen: bool) {
+        let Some(screen) = ctx.input(|i| i.viewport().inner_rect) else { return };
+        let cursor = screen.min + grab.to_vec2();
+        if fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        if self.was_maximized {
+            // Maximized (or back to it): Windows' own title-bar drag restores it under the pointer as it moves.
+            // Restoring it first played the restore animation toward its old spot, then jumped to the pointer.
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            return;
+        }
+        let size = self.windowed_size;
+        let across = ((grab.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let down = (grab.y - rect.top()).clamp(4.0, TOP_BAR - 4.0);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(cursor.x - across * size.x, cursor.y - down)));
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, p: &Playback, now: f64) {
         let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if pressed(Key::Space) || pressed(Key::K) {
-            self.mpv.set_flag("pause", !p.paused);
+            self.play_pause(p);
         }
         if pressed(Key::ArrowRight) {
             self.mpv.command(&["seek", "5"]);
@@ -550,7 +656,8 @@ impl Player {
         if pressed(Key::M) {
             self.mpv.set_flag("mute", !p.muted);
         }
-        if pressed(Key::F) || pressed(Key::Enter) {
+        // Enter cuts while trimming, and toggles fullscreen otherwise
+        if pressed(Key::F) || (self.trim.is_none() && pressed(Key::Enter)) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!p.fullscreen));
         }
         if pressed(Key::Escape) {
@@ -560,15 +667,43 @@ impl Player {
                 self.trim = None;
             }
         }
-        if let Some(trim) = &mut self.trim {
-            // the same keys as LosslessCut: I and O mark the start and the end
+        if let Some(mut trim) = self.trim {
+            // T marks the start, T again marks the end, and from then on T starts over from here.
+            // I and O do the same as in LosslessCut.
+            let mut too_short = false;
+            if pressed(Key::T) {
+                if trim.anchor.is_some() {
+                    too_short = !trim.finish(p.position, p.duration);
+                } else {
+                    trim = Trim::marking(p.position, p.duration);
+                }
+            }
             if pressed(Key::I) {
-                trim.start = p.position.min(trim.end - MIN_TRIM).max(0.0);
+                if trim.anchor.is_some() {
+                    trim = Trim::marking(p.position, p.duration);
+                } else {
+                    trim.set_start(p.position);
+                }
             }
             if pressed(Key::O) {
-                trim.end = p.position.max(trim.start + MIN_TRIM).min(p.duration);
+                if trim.anchor.is_some() {
+                    too_short = !trim.finish(p.position, p.duration);
+                } else {
+                    trim.set_end(p.position, p.duration);
+                }
             }
-            if pressed(Key::E) {
+            let cut = pressed(Key::Enter);
+            let options = pressed(Key::E);
+            if (cut || options) && !too_short {
+                // the end not marked yet: it is here
+                too_short = !trim.finish(p.position, p.duration);
+            }
+            self.trim = Some(trim);
+            if too_short {
+                self.toast("Selection too short".into(), None, now);
+            } else if cut {
+                self.quick_cut(ctx, p.position, now);
+            } else if options {
                 self.open_export();
             }
         } else {
@@ -576,7 +711,7 @@ impl Player {
                 self.open_dialog();
             }
             if pressed(Key::T) {
-                self.start_trim(ctx, p.position, p.duration);
+                self.start_marking(ctx, p.position, p.duration);
             }
         }
     }
@@ -622,8 +757,17 @@ impl eframe::App for Player {
 
         let (fullscreen, maximized) =
             ctx.input(|i| (i.viewport().fullscreen.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
+        if !fullscreen {
+            self.was_maximized = maximized;
+            if !maximized {
+                if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                    self.windowed_size = outer.size();
+                }
+            }
+        }
         let p = Playback {
             paused: self.mpv.get_flag("pause"),
+            ended: self.loaded && self.mpv.get_flag("eof-reached"),
             position: self.mpv.get_f64("time-pos").unwrap_or(0.0),
             duration: self.mpv.get_f64("duration").unwrap_or(0.0),
             volume: self.mpv.get_f64("volume").unwrap_or(100.0),
@@ -645,7 +789,7 @@ impl eframe::App for Player {
         }
         // while a dialog is open, keys belong to it (typing a file name must not pause the video)
         if self.panel.is_none() {
-            self.shortcuts(&ctx, &p);
+            self.shortcuts(&ctx, &p, now);
             let wheel: f32 = ctx.input(|i| i.raw.events.iter().filter_map(|e| match e { egui::Event::MouseWheel { delta, .. } => Some(delta.y), _ => None }).sum());
             if wheel != 0.0 {
                 self.mpv.set_f64("volume", (p.volume + 5.0 * wheel.signum() as f64).clamp(0.0, 100.0));
@@ -654,6 +798,9 @@ impl eframe::App for Player {
         }
         if !self.loaded {
             self.trim = None;
+        }
+        if let Some(trim) = &mut self.trim {
+            trim.follow(p.position, p.duration);
         }
 
         let pointer = ctx.input(|i| i.pointer.hover_pos());
@@ -691,17 +838,30 @@ impl eframe::App for Player {
             if ctx.input(|i| i.pointer.primary_pressed()) {
                 ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
             }
-        } else if background.drag_started() && !fullscreen {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        if background.double_clicked() {
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
-            // the first click of the pair already toggled pause; undo it
-            if self.loaded {
-                self.mpv.set_flag("pause", !p.paused);
+        } else if background.drag_started() {
+            let grab = ctx.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+            let on_top_bar = grab.y < rect.top() + TOP_BAR;
+            if maximized || (fullscreen && on_top_bar) {
+                self.drag_out(&ctx, rect, grab, fullscreen);
+            } else if !fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
+        }
+        // a click pauses only once it's clear no second click is coming: a double-click is for fullscreen alone
+        if background.double_clicked() {
+            self.pending_click = None;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
         } else if background.clicked() && self.loaded {
-            self.mpv.set_flag("pause", !p.paused);
+            self.pending_click = Some(now);
+        }
+        if let Some(at) = self.pending_click {
+            let wait = ctx.options(|o| o.input_options.max_double_click_delay) + 0.02;
+            if now - at < wait || ctx.input(|i| i.pointer.primary_down()) {
+                ctx.request_repaint_after(Duration::from_secs_f64((wait - (now - at)).max(0.01)));
+            } else {
+                self.pending_click = None;
+                self.play_pause(&p);
+            }
         }
         self.context_menu(&ctx, &background, &p);
 
@@ -710,7 +870,7 @@ impl eframe::App for Player {
             painter.text(rect.center(), Align2::CENTER_CENTER, "Drop a video or press O", FontId::proportional(16.0), Color32::from_gray(150));
             if let Some(error) = &self.error {
                 let at = rect.center() + Vec2::new(0.0, 26.0);
-                painter.text(at, Align2::CENTER_CENTER, format!("Couldn't play that file: {error}"), FontId::proportional(13.0), theme::ERROR);
+                painter.text(at, Align2::CENTER_CENTER, format!("Playback failed: {error}"), FontId::proportional(13.0), theme::ERROR);
             }
         }
 
@@ -724,7 +884,11 @@ impl eframe::App for Player {
         }
 
         if alpha <= 0.0 {
-            ctx.set_cursor_icon(CursorIcon::None);
+            // Hide the pointer only while the player is the window in use. Kept on top of another app, it would
+            // vanish every time it came to rest over the video.
+            if ctx.input(|i| i.focused) {
+                ctx.set_cursor_icon(CursorIcon::None);
+            }
             self.over_controls = false;
             return;
         }
@@ -744,6 +908,8 @@ impl eframe::App for Player {
 
 struct Playback {
     paused: bool,
+    /// played to the end and stopped on the last frame
+    ended: bool,
     position: f64,
     duration: f64,
     volume: f64,
@@ -755,37 +921,41 @@ impl Player {
     fn context_menu(&mut self, ctx: &egui::Context, background: &Response, p: &Playback) {
         let loaded = self.loaded;
         let mut choice = None;
-        let ask = &mut self.settings.ask_after_export;
         let on_top = &mut self.on_top;
+        let looping = &mut self.settings.loop_playback;
         let mut level_changed = false;
+        let mut loop_changed = false;
         background.context_menu(|ui| {
-            ui.set_min_width(230.0);
-            if ui.add_enabled(loaded, theme::menu_item("Trim clip…").shortcut_text("T")).on_hover_text("Cut out a part without re-encoding").clicked() {
+            theme::menu_spacing(ui);
+            if ui.add_enabled(loaded, theme::menu_item("Trim…").shortcut_text("T")).on_hover_text("Lossless cut").clicked() {
                 choice = Some(MenuChoice::Trim);
             }
-            if ui.add_enabled(loaded, theme::menu_item("Re-encode…")).on_hover_text("Convert to H.265, H.264, AV1 or VP9").clicked() {
+            if ui.add_enabled(loaded, theme::menu_item("Re-encode…")).on_hover_text("H.265, H.264, AV1, VP9").clicked() {
                 choice = Some(MenuChoice::Recode);
             }
-            ui.separator();
-            if ui.add_enabled(loaded, theme::menu_item("Fit for Discord…")).on_hover_text("Make an H.264 copy under 10, 50 or 100 MB").clicked() {
+            theme::menu_separator(ui);
+            if ui.add_enabled(loaded, theme::menu_item("Fit for Discord…")).on_hover_text("H.264 under 10, 50 or 100 MB").clicked() {
                 choice = Some(MenuChoice::Fit);
             }
-            if ui.add_enabled(loaded, theme::menu_item("Share…")).on_hover_text("Upload to Catbox or Litterbox and copy a link").clicked() {
+            if ui.add_enabled(loaded, theme::menu_item("Share…")).on_hover_text("Upload to Catbox or Litterbox").clicked() {
                 choice = Some(MenuChoice::Share);
             }
-            if ui.add(theme::menu_item("Shared clips…")).clicked() {
+            if ui.add(theme::menu_item("Uploads…")).clicked() {
                 choice = Some(MenuChoice::SharedList);
             }
-            ui.separator();
-            if ui.add(theme::menu_item("Open file…").shortcut_text("O")).clicked() {
+            theme::menu_separator(ui);
+            if ui.add(theme::menu_item("Open…").shortcut_text("O")).clicked() {
                 choice = Some(MenuChoice::Open);
             }
+            loop_changed = theme::menu_check(ui, looping, "Loop").changed();
             level_changed = theme::menu_check(ui, on_top, "Always on top").changed();
-            theme::menu_check(ui, ask, "Ask what to do after exporting");
         });
         if level_changed {
             let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        }
+        if loop_changed {
+            self.apply_loop();
         }
         match choice {
             Some(MenuChoice::Trim) => self.start_trim(ctx, p.position, p.duration),
@@ -808,22 +978,37 @@ impl Player {
         child.set_opacity(alpha);
         let mut export = false;
         let mut cancel = false;
+        let mut cut = false;
+        let marking = trim.anchor.is_some();
         child.label(egui::RichText::new("Trim").strong().color(theme::TEXT));
         child.add_space(4.0);
-        if child.button(format!("Start  {}", panels::precise_time(trim.start))).on_hover_text("Set the start to here (I)").clicked() {
-            trim.start = p.position.min(trim.end - MIN_TRIM).max(0.0);
+        if child.button(format!("Start  {}", panels::precise_time(trim.start))).on_hover_text("Set to playhead (I)").clicked() {
+            trim.set_start(p.position);
         }
-        if child.button(format!("End  {}", panels::precise_time(trim.end))).on_hover_text("Set the end to here (O)").clicked() {
-            trim.end = p.position.max(trim.start + MIN_TRIM).min(p.duration);
+        if child.button(format!("End  {}", panels::precise_time(trim.end))).on_hover_text("Set to playhead (O)").clicked() {
+            trim.set_end(p.position, p.duration);
         }
-        theme::muted(&mut child, panels::length_text(trim.end - trim.start));
+        if marking {
+            theme::muted(&mut child, "T to set end");
+        } else {
+            theme::muted(&mut child, panels::length_text(trim.end - trim.start));
+        }
         child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            export = theme::primary(ui, "Export…", true).on_hover_text("E").clicked();
+            cut = theme::primary(ui, "Cut", true).on_hover_text("Enter").clicked();
+            export = theme::secondary(ui, "Export…").on_hover_text("E").clicked();
             cancel = theme::secondary(ui, "Cancel").on_hover_text("Esc").clicked();
         });
+        if (cut || export) && !trim.finish(p.position, p.duration) {
+            // the end was never marked and the playhead is still on the start
+            cut = false;
+            export = false;
+        }
         self.trim = Some(trim);
         if cancel {
             self.trim = None;
+        } else if cut {
+            let now = ui.input(|i| i.time);
+            self.quick_cut(&ui.ctx().clone(), p.position, now);
         } else if export {
             self.open_export();
         }
@@ -893,9 +1078,15 @@ impl Player {
 
         // play / pause
         let play = Rect::from_center_size(Pos2::new(area.left() + 22.0, y), size);
-        let play_label = if p.paused { "Play (Space)" } else { "Pause (Space)" };
+        let play_label = if p.ended {
+            "Replay (Space)"
+        } else if p.paused {
+            "Play (Space)"
+        } else {
+            "Pause (Space)"
+        };
         if icon_button(ui, play, "play", play_label, alpha, 6.0).clicked() {
-            self.mpv.set_flag("pause", !p.paused);
+            self.play_pause(p);
         }
         let c = play.center();
         if p.paused {
@@ -1037,9 +1228,9 @@ impl Player {
             if let Some(at) = handle.interact_pointer_pos().filter(|_| handle.dragged()) {
                 let t = fraction_at(at.x) * p.duration;
                 if is_start {
-                    trim.start = t.min(trim.end - MIN_TRIM).max(0.0);
+                    trim.set_start(t);
                 } else {
-                    trim.end = t.max(trim.start + MIN_TRIM).min(p.duration);
+                    trim.set_end(t, p.duration);
                 }
                 let now = if is_start { trim.start } else { trim.end };
                 if now != seconds {
@@ -1177,5 +1368,47 @@ mod tests {
     fn same_file_ignores_case_and_relative_parts() {
         assert!(same_file(Path::new("C:/Videos/Clip.mp4"), Path::new("c:/videos/clip.MP4")));
         assert!(!same_file(Path::new("C:/Videos/a.mp4"), Path::new("C:/Videos/b.mp4")));
+    }
+
+    #[test]
+    fn t_marks_the_start_then_the_end() {
+        // first T at 10 s: the stretch follows the playhead while the video plays
+        let mut trim = Trim::marking(10.0, 60.0);
+        trim.follow(14.5, 60.0);
+        assert_eq!((trim.start, trim.end, trim.anchor), (10.0, 14.5, Some(10.0)));
+        // second T at 17 s: done
+        assert!(trim.finish(17.0, 60.0));
+        assert_eq!((trim.start, trim.end, trim.anchor), (10.0, 17.0, None));
+        // once done, the playhead no longer moves it
+        trim.follow(30.0, 60.0);
+        assert_eq!((trim.start, trim.end), (10.0, 17.0));
+    }
+
+    #[test]
+    fn marking_backwards_works_too() {
+        let mut trim = Trim::marking(20.0, 60.0);
+        trim.follow(12.0, 60.0);
+        assert_eq!((trim.start, trim.end), (12.0, 20.0));
+        assert!(trim.finish(5.0, 60.0));
+        assert_eq!((trim.start, trim.end), (5.0, 20.0));
+    }
+
+    #[test]
+    fn marking_the_same_spot_twice_is_refused() {
+        let mut trim = Trim::marking(20.0, 60.0);
+        assert!(!trim.finish(20.05, 60.0));
+        assert_eq!(trim.anchor, Some(20.0));
+        // and it stays a valid stretch meanwhile, even at the very end of the clip
+        let mut trim = Trim::marking(60.0, 60.0);
+        trim.follow(60.0, 60.0);
+        assert!(trim.end - trim.start >= MIN_TRIM - 1e-9 && trim.end <= 60.0, "{trim:?}");
+    }
+
+    #[test]
+    fn moving_a_mark_by_hand_stops_following() {
+        let mut trim = Trim::marking(10.0, 60.0);
+        trim.set_end(25.0, 60.0);
+        trim.follow(40.0, 60.0);
+        assert_eq!((trim.start, trim.end, trim.anchor), (10.0, 25.0, None));
     }
 }

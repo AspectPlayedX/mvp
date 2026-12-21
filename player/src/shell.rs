@@ -47,7 +47,7 @@ mod imp {
         };
         let code = unsafe { SHFileOperationW(&mut op) };
         if code != 0 || op.any_aborted != 0 {
-            return Err(format!("Windows refused (code {code:#x}); the file may still be open somewhere"));
+            return Err(format!("Windows error {code:#x}; file may be in use"));
         }
         if full.exists() {
             return Err("the file is still there".into());
@@ -118,7 +118,7 @@ mod clip {
             GlobalUnlock(memory);
             if OpenClipboard(std::ptr::null_mut()) == 0 {
                 GlobalFree(memory);
-                return Err("another program is using the clipboard".into());
+                return Err("Clipboard in use".into());
             }
             EmptyClipboard();
             // once the clipboard takes the memory it owns it; only free it if it didn't

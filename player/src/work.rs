@@ -132,11 +132,11 @@ fn run(tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<St
                         current = Some(result);
                     }
                     Some((false, message, _)) => {
-                        send(Msg::Failed(format!("Converting didn't work: {message}")));
+                        send(Msg::Failed(format!("Conversion failed: {message}")));
                         return current;
                     }
                     _ => {
-                        send(Msg::Failed(if summary.cancelled { "Cancelled".into() } else { "Converting didn't finish".into() }));
+                        send(Msg::Failed(if summary.cancelled { "Cancelled".into() } else { "Conversion incomplete".into() }));
                         return current;
                     }
                 }
@@ -179,7 +179,7 @@ fn run(tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<St
                 }
             }
             Step::DeleteUpload { url, userhash } => {
-                send(Msg::Stage { title: "Taking it down from Catbox".into(), file: url.clone() });
+                send(Msg::Stage { title: "Deleting from Catbox".into(), file: url.clone() });
                 match upload::delete(&url, &userhash) {
                     Ok(()) => send(Msg::Note(format!("Deleted {url}"))),
                     Err(e) => {
@@ -189,7 +189,7 @@ fn run(tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<St
                 }
             }
             Step::Trash { path, delete_if_fails } => {
-                send(Msg::Stage { title: "Moving the original to the Recycle Bin".into(), file: file_name(&path) });
+                send(Msg::Stage { title: "Recycling original".into(), file: file_name(&path) });
                 // the player has only just let go of the file; give Windows a moment
                 let mut outcome = Err(String::new());
                 for _ in 0..20 {
@@ -200,12 +200,12 @@ fn run(tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<St
                     thread::sleep(Duration::from_millis(150));
                 }
                 match outcome {
-                    Ok(()) => send(Msg::Note(format!("Moved {} to the Recycle Bin", file_name(&path)))),
+                    Ok(()) => send(Msg::Note(format!("Recycled {}", file_name(&path)))),
                     Err(_) if delete_if_fails && fs::remove_file(&path).is_ok() => {
-                        send(Msg::Note(format!("Deleted {} permanently (the Recycle Bin couldn't take it)", file_name(&path))));
+                        send(Msg::Note(format!("Deleted {} permanently (recycling failed)", file_name(&path))));
                     }
                     Err(e) => {
-                        send(Msg::Failed(format!("Couldn't move {} to the Recycle Bin: {e}", file_name(&path))));
+                        send(Msg::Failed(format!("Recycling {} failed: {e}", file_name(&path))));
                         return current;
                     }
                 }

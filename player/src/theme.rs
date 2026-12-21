@@ -133,6 +133,18 @@ fn gutter(on: bool) -> egui::Atom<'static> {
     })
 }
 
+/// Tighter rows than the dialogs: a menu is scanned, not read.
+pub fn menu_spacing(ui: &mut Ui) {
+    let s = ui.spacing_mut();
+    s.item_spacing = Vec2::new(6.0, 0.0);
+    s.button_padding = Vec2::new(6.0, 3.0);
+    s.interact_size.y = 22.0;
+}
+
+pub fn menu_separator(ui: &mut Ui) {
+    ui.add(egui::Separator::default().spacing(7.0));
+}
+
 /// A right-click menu item, with the tick column kept empty.
 pub fn menu_item(text: &str) -> egui::Button<'_> {
     egui::Button::new((gutter(false), text))

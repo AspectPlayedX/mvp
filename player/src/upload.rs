@@ -160,7 +160,7 @@ pub fn upload(path: &Path, host: Host, userhash: Option<&str>, cancel: &Cancelle
     let file = fs::File::open(path).map_err(|e| format!("can't read the file: {e}"))?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     if size > host.max_bytes() {
-        return Err(format!("{} takes files up to {}, this one is {}", host.name(), recoder::human_size(host.max_bytes()), recoder::human_size(size)));
+        return Err(format!("{} limit is {}; file is {}", host.name(), recoder::human_size(host.max_bytes()), recoder::human_size(size)));
     }
     let (api, fields): (&str, Vec<(&str, &str)>) = match host {
         Host::Catbox => {
@@ -204,11 +204,11 @@ pub fn upload(path: &Path, host: Host, userhash: Option<&str>, cancel: &Cancelle
 pub fn delete(url: &str, userhash: &str) -> Result<(), String> {
     let name = url.rsplit('/').next().unwrap_or_default();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
-        return Err(format!("that doesn't look like a Catbox link: {url}"));
+        return Err(format!("Not a Catbox link: {url}"));
     }
     let hash = userhash.trim();
     if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("a Catbox userhash is needed to delete files".into());
+        return Err("Userhash required".into());
     }
     let mut response = agent(Some(Duration::from_secs(30)))
         .post(CATBOX_API)
@@ -342,7 +342,7 @@ mod tests {
         f.set_len(Host::Catbox.max_bytes() + 1).unwrap();
         drop(f);
         let err = upload(&file, Host::Catbox, None, &Canceller::default(), &mut |_| {}).unwrap_err();
-        assert!(err.contains("up to"), "{err}");
+        assert!(err.contains("limit is"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

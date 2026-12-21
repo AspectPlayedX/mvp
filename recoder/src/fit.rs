@@ -419,12 +419,12 @@ pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event
     let plan = plan_for(&info, file_size(source), &ext_of(source), options.target_bytes, options.prefs);
     let mut encoding = match plan.action {
         FitAction::AlreadyFits => {
-            let note = format!("{} · already fits, nothing was changed", human_size(plan.source_size));
+            let note = format!("{} · unchanged", human_size(plan.source_size));
             return Ok(Fitted { path: source.clone(), size: plan.source_size, note });
         }
         FitAction::TooLong { needed_mb } => {
             return Err(format!(
-                "{:.0} seconds is too long for {} MB, it would be unwatchable. Trim it first, or pick {needed_mb} MB or more.",
+                "{:.0} s is too long for {} MB. Trim or choose {needed_mb} MB+",
                 plan.duration,
                 options.target_bytes / 1_000_000
             ))
@@ -451,7 +451,7 @@ pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event
         }
         fs::rename(&working, &final_path).map_err(|e| format!("could not save the file: {e}"))?;
         let size = file_size(&final_path);
-        return Ok(Fitted { path: final_path, size, note: format!("{} · repackaged as mp4, not re-encoded", human_size(size)) });
+        return Ok(Fitted { path: final_path, size, note: format!("{} · remuxed to mp4", human_size(size)) });
     };
 
     let mut encoder = pick_encoder(CodecKey::H264.codec(), options.prefs.fast, &options.encoders);

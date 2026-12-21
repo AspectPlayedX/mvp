@@ -1,4 +1,4 @@
-//! What the player remembers between runs: re-encode choices, export choices and what to do after an export.
+//! What the player remembers between runs: playback, re-encode, export and after-export choices.
 //! A plain `key=value` file in %APPDATA%\Mpv, so it can be read and fixed by hand.
 
 use std::fs;
@@ -21,7 +21,6 @@ pub struct Settings {
     /// empty: next to the source
     pub export_folder: Option<PathBuf>,
 
-    pub ask_after_export: bool,
     pub trash_original: bool,
     pub delete_if_trash_fails: bool,
     pub convert_after_export: bool,
@@ -38,6 +37,8 @@ pub struct Settings {
     pub share_fit_first: bool,
     /// lets Catbox uploads be deleted later; empty for anonymous uploads
     pub catbox_userhash: String,
+    /// start over at the end instead of stopping on the last frame
+    pub loop_playback: bool,
 }
 
 impl Default for Settings {
@@ -50,7 +51,6 @@ impl Default for Settings {
             container: Container::Same,
             overwrite: false,
             export_folder: None,
-            ask_after_export: true,
             trash_original: false,
             delete_if_trash_fails: false,
             convert_after_export: false,
@@ -61,6 +61,7 @@ impl Default for Settings {
             share_host: Host::Catbox,
             share_fit_first: true,
             catbox_userhash: String::new(),
+            loop_playback: false,
         }
     }
 }
@@ -108,10 +109,6 @@ fn file() -> Option<PathBuf> {
 }
 
 impl Settings {
-    pub fn fit_prefs(&self) -> recoder::FitPrefs {
-        recoder::FitPrefs { height: self.fit_height, fps: self.fit_fps, fast: self.fit_fast }
-    }
-
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) {
@@ -124,7 +121,6 @@ impl Settings {
                 "container" => s.container = container_key(value).unwrap_or(s.container),
                 "overwrite" => s.overwrite = flag,
                 "export_folder" => s.export_folder = (!value.is_empty()).then(|| PathBuf::from(value)),
-                "ask_after_export" => s.ask_after_export = flag,
                 "trash_original" => s.trash_original = flag,
                 "delete_if_trash_fails" => s.delete_if_trash_fails = flag,
                 "convert_after_export" => s.convert_after_export = flag,
@@ -139,6 +135,7 @@ impl Settings {
                 "fit_height" => s.fit_height = value.parse::<u32>().ok().filter(|h| recoder::FIT_HEIGHTS.contains(h)),
                 "fit_fps" => s.fit_fps = value.parse::<u32>().ok().filter(|f| recoder::FIT_FPS.contains(f)),
                 "fit_fast" => s.fit_fast = flag,
+                "loop" => s.loop_playback = flag,
                 "catbox_userhash" => s.catbox_userhash = value.chars().filter(char::is_ascii_alphanumeric).collect(),
                 _ => {}
             }
@@ -156,7 +153,6 @@ impl Settings {
             format!("container={}", container_text(self.container)),
             format!("overwrite={}", self.overwrite),
             format!("export_folder={folder}"),
-            format!("ask_after_export={}", self.ask_after_export),
             format!("trash_original={}", self.trash_original),
             format!("delete_if_trash_fails={}", self.delete_if_trash_fails),
             format!("convert_after_export={}", self.convert_after_export),
@@ -173,6 +169,7 @@ impl Settings {
             format!("fit_fps={}", self.fit_fps.map(|f| f.to_string()).unwrap_or_default()),
             format!("fit_fast={}", self.fit_fast),
             format!("catbox_userhash={}", self.catbox_userhash),
+            format!("loop={}", self.loop_playback),
         ]
         .join("\n")
             + "\n"
@@ -212,6 +209,7 @@ mod tests {
             share_host: Host::Litterbox(Expiry::Day),
             share_fit_first: false,
             catbox_userhash: "abc123".into(),
+            loop_playback: true,
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);

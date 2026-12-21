@@ -24,10 +24,10 @@ impl Container {
 
     pub fn label(self, source: &Path) -> String {
         match self {
-            Container::Same => format!("Same as input ({})", Self::Same.extension(source).trim_start_matches('.')),
-            Container::Mp4 => "mp4 - MP4 (MPEG-4 Part 14)".into(),
-            Container::Mkv => "mkv - Matroska".into(),
-            Container::Mov => "mov - QuickTime".into(),
+            Container::Same => format!("Same as source ({})", Self::Same.extension(source).trim_start_matches('.')),
+            Container::Mp4 => "mp4".into(),
+            Container::Mkv => "mkv".into(),
+            Container::Mov => "mov".into(),
         }
     }
 
@@ -164,10 +164,10 @@ pub fn cut(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut on_fract
     let Some(ffmpeg) = &tools.ffmpeg else { return Err("ffmpeg was not found".into()) };
     let length = options.end - options.start;
     if length < 0.05 {
-        return Err("The selection is too short".into());
+        return Err("Selection too short".into());
     }
     if same_path(&options.target, &options.source) {
-        return Err("That name is the file you're cutting. Pick another name or folder.".into());
+        return Err("Output would replace the source. Choose another name or folder".into());
     }
     let final_path = if options.overwrite { options.target.clone() } else { unique_path(options.target.clone()) };
     if let Some(dir) = final_path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -247,7 +247,7 @@ mod tests {
         let src = Path::new("a/clip.MOV");
         assert_eq!(Container::Same.extension(src), ".mov");
         assert_eq!(Container::Mkv.extension(src), ".mkv");
-        assert_eq!(Container::Same.label(src), "Same as input (mov)");
+        assert_eq!(Container::Same.label(src), "Same as source (mov)");
         assert_eq!(Container::Same.extension(Path::new("noext")), ".mp4");
     }
 }

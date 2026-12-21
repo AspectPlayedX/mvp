@@ -46,7 +46,7 @@ pub static CODECS: [Codec; 4] = [
     Codec {
         key: CodecKey::H265,
         name: "H.265 (HEVC)",
-        description: "High efficiency video coding",
+        description: "Efficient",
         software: "libx265",
         hardware: &["hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_vaapi"],
         soft_range: (34, 18),
@@ -68,7 +68,7 @@ pub static CODECS: [Codec; 4] = [
     Codec {
         key: CodecKey::Av1,
         name: "AV1",
-        description: "Smallest files, slowest to encode",
+        description: "Smallest, slowest",
         software: "libsvtav1",
         hardware: &["av1_nvenc", "av1_qsv", "av1_amf"],
         soft_range: (45, 24),
@@ -79,7 +79,7 @@ pub static CODECS: [Codec; 4] = [
     Codec {
         key: CodecKey::Vp9,
         name: "VP9",
-        description: "For the web",
+        description: "Web",
         software: "libvpx-vp9",
         hardware: &["vp9_qsv"],
         soft_range: (42, 24),
