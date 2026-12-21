@@ -161,6 +161,8 @@ struct Player {
     scrub_moved: bool,
     /// keep the window above other windows (right-click menu)
     on_top: bool,
+    /// how far the dialogs have been dragged from the centre
+    panel_offset: Vec2,
     /// where a drag on the seek bar or a trim marker wants the picture; sent once mpv finishes the seek before
     pending_seek: Option<f64>,
     /// keyframes of the open file, read in the background once trimming starts
@@ -212,6 +214,7 @@ impl Player {
             scrub: None,
             scrub_moved: false,
             on_top: false,
+            panel_offset: Vec2::ZERO,
             pending_seek: None,
             keyframes: None,
             keyframes_rx: None,
@@ -387,7 +390,7 @@ impl Player {
         let Some(source) = self.current_path() else { return };
         work::warm_up(ctx, &self.tools, &self.encoders);
         let probe = recoder::probe_fit(&self.tools, &source);
-        self.panel = Some(Panel::Fit(FitForm { source, probe }));
+        self.panel = Some(Panel::Fit(FitForm::new(source, probe, &self.settings)));
     }
 
     fn open_share(&mut self, ctx: &egui::Context) {
@@ -640,7 +643,7 @@ impl Player {
 
     /// Draw the open dialog, if any, and report what was chosen.
     fn draw_panel(&mut self, ctx: &egui::Context, now: f64) -> Option<Chosen> {
-        let Player { panel, settings, encoders, tools, shared, .. } = self;
+        let Player { panel, settings, encoders, tools, shared, panel_offset, .. } = self;
         let panel = panel.as_mut()?;
         // each kind of dialog keeps its own size; sharing one id would carry the last dialog's height over
         let kind = match panel {
@@ -654,17 +657,33 @@ impl Player {
             Panel::Shared => "shared",
         };
         let seconds = upload::now();
-        let modal = egui::Modal::new(Id::unique(("panel", kind))).frame(theme::panel_frame(ctx)).backdrop_color(Color32::from_black_alpha(130));
-        let shown = modal.show(ctx, |ui| match panel {
-            Panel::Export(form) => panels::export_options(ui, form, settings).map(Chosen::Export),
-            Panel::AfterExport(form) => panels::after_export(ui, form, settings).map(Chosen::After),
-            Panel::Recode(form) => panels::recode(ui, form, settings, encoders.get(), tools, now).map(Chosen::Recode),
-            Panel::Working(w) => panels::working(ui, w, now).then_some(Chosen::CancelJob),
-            Panel::Done(d) => panels::done(ui, d).map(Chosen::Done),
-            Panel::Fit(form) => panels::fit(ui, form, settings).map(Chosen::Fit),
-            Panel::Share(form) => panels::share(ui, form, settings).map(Chosen::Share),
-            Panel::Shared => panels::shared(ui, shared, &settings.catbox_userhash, seconds).map(Chosen::Shared),
+        // dialogs sit centred, shifted by however far they've been dragged (egui's modal can't be moved on its own)
+        let id = Id::unique(("panel", kind));
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, *panel_offset);
+        let modal = egui::Modal::new(id).area(area).frame(theme::panel_frame(ctx)).backdrop_color(Color32::from_black_alpha(130));
+        let mut dragged = Vec2::ZERO;
+        let shown = modal.show(ctx, |ui| {
+            // sensed before the dialog's own widgets, so only a drag on an empty spot or on text moves it
+            let scope = ui.scope_builder(egui::UiBuilder::new().sense(Sense::drag()), |ui| match panel {
+                Panel::Export(form) => panels::export_options(ui, form, settings).map(Chosen::Export),
+                Panel::AfterExport(form) => panels::after_export(ui, form, settings).map(Chosen::After),
+                Panel::Recode(form) => panels::recode(ui, form, settings, encoders.get(), tools, now).map(Chosen::Recode),
+                Panel::Working(w) => panels::working(ui, w, now).then_some(Chosen::CancelJob),
+                Panel::Done(d) => panels::done(ui, d).map(Chosen::Done),
+                Panel::Fit(form) => panels::fit(ui, form, settings).map(Chosen::Fit),
+                Panel::Share(form) => panels::share(ui, form, settings).map(Chosen::Share),
+                Panel::Shared => panels::shared(ui, shared, &settings.catbox_userhash, seconds).map(Chosen::Shared),
+            });
+            if scope.response.dragged() {
+                dragged = scope.response.drag_delta();
+            }
+            scope.inner
         });
+        if dragged != Vec2::ZERO {
+            // keep at least part of it on screen
+            let room = ctx.content_rect().size() / 2.0 - Vec2::splat(80.0);
+            *panel_offset = (*panel_offset + dragged).clamp(-room.max(Vec2::ZERO), room.max(Vec2::ZERO));
+        }
         if let Panel::Working(_) = panel {
             ctx.request_repaint_after(Duration::from_millis(500));
         }

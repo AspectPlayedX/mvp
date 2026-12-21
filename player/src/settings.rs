@@ -139,8 +139,9 @@ impl Settings {
                     }
                 }
                 "share_fit_first" => s.share_fit_first = flag,
-                "fit_height" => s.fit_height = value.parse::<u32>().ok().filter(|h| recoder::FIT_HEIGHTS.contains(h)),
-                "fit_fps" => s.fit_fps = value.parse::<u32>().ok().filter(|f| recoder::FIT_FPS.contains(f)),
+                // any even height and any frame rate in reason: Fit's Custom choice takes more than the listed ones
+                "fit_height" => s.fit_height = value.parse::<u32>().ok().filter(|h| (144..=4320).contains(h) && h % 2 == 0),
+                "fit_fps" => s.fit_fps = value.parse::<u32>().ok().filter(|f| (1..=240).contains(f)),
                 "fit_fast" => s.fit_fast = flag,
                 "loop" => s.loop_playback = flag,
                 "exact_cut" => s.exact_cut = flag,
@@ -219,8 +220,8 @@ mod tests {
             export_folder: Some(PathBuf::from("C:\\Users\\me\\Videos")),
             trash_original: true,
             fit_mb: 50,
-            fit_height: Some(1080),
-            fit_fps: Some(24),
+            fit_height: Some(1000),
+            fit_fps: Some(45),
             fit_fast: true,
             share_host: Host::Litterbox(Expiry::Day),
             share_fit_first: false,
@@ -239,5 +240,7 @@ mod tests {
         assert_eq!(s.codec, CodecKey::H265);
         assert_eq!(s.quality, 100);
         assert_eq!(s.export_folder, None);
+        let odd = Settings::parse("fit_height=721\nfit_fps=999\n");
+        assert_eq!((odd.fit_height, odd.fit_fps), (None, None));
     }
 }

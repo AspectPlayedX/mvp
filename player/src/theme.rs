@@ -47,6 +47,9 @@ pub fn apply(ctx: &egui::Context, glass: bool) {
             state.expansion = 0.0;
         }
 
+        // dragging over a label moves the dialog instead of selecting its text
+        style.interaction.selectable_labels = false;
+
         let s = &mut style.spacing;
         s.item_spacing = Vec2::new(8.0, 8.0);
         s.button_padding = Vec2::new(12.0, 5.0);

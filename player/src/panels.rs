@@ -600,9 +600,18 @@ pub const FIT_SIZES: [(u64, &str); 3] = [
 pub struct FitForm {
     pub source: PathBuf,
     pub probe: recoder::FitSource,
+    /// "Custom" picked for the resolution or frame rate, which shows a number to set
+    custom_height: bool,
+    custom_fps: bool,
 }
 
 impl FitForm {
+    pub fn new(source: PathBuf, probe: recoder::FitSource, settings: &Settings) -> Self {
+        let custom_height = settings.fit_height.is_some_and(|h| !recoder::FIT_HEIGHTS.contains(&h));
+        let custom_fps = settings.fit_fps.is_some_and(|f| !recoder::FIT_FPS.contains(&f));
+        FitForm { source, probe, custom_height, custom_fps }
+    }
+
     /// The saved choices this clip can take. A 1440p choice on a 1080p clip is Auto here, and stays saved for the next clip.
     pub fn prefs(&self, settings: &Settings) -> recoder::FitPrefs {
         let height = settings.fit_height.filter(|h| *h <= self.probe.height());
@@ -658,7 +667,7 @@ fn plan_line(ui: &mut Ui, plan: &recoder::FitPlan, mb: u64) {
     }
 }
 
-pub fn fit(ui: &mut Ui, form: &FitForm, settings: &mut Settings) -> Option<FitChoice> {
+pub fn fit(ui: &mut Ui, form: &mut FitForm, settings: &mut Settings) -> Option<FitChoice> {
     let mut action = None;
     ui.set_width(600.0);
     theme::title(ui, "Fit for Discord");
@@ -699,41 +708,77 @@ pub fn fit(ui: &mut Ui, form: &FitForm, settings: &mut Settings) -> Option<FitCh
 
         if encoding.is_some() {
             ui.label("Resolution");
-            let auto = option_text(&form.probe.plan(target, recoder::FitPrefs { height: None, ..prefs }), |e| format!("{}p", e.height));
-            let shown = match prefs.height {
-                None => format!("Auto ({auto})"),
-                Some(h) => option_text(&plan, |_| format!("{h}p")),
-            };
-            let mut chosen = prefs.height;
-            egui::ComboBox::from_id_salt("fit-height").selected_text(shown).width(220.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut chosen, None, format!("Auto ({auto})"));
-                for h in &heights {
-                    let text = option_text(&form.probe.plan(target, recoder::FitPrefs { height: Some(*h), ..prefs }), |_| format!("{h}p"));
-                    ui.selectable_value(&mut chosen, Some(*h), text);
+            ui.horizontal(|ui| {
+                let auto = option_text(&form.probe.plan(target, recoder::FitPrefs { height: None, ..prefs }), |e| format!("{}p", e.height));
+                let shown = match (form.custom_height, prefs.height) {
+                    (true, _) => option_text(&plan, |_| "Custom".into()),
+                    (false, None) => format!("Auto ({auto})"),
+                    (false, Some(h)) => option_text(&plan, |_| format!("{h}p")),
+                };
+                let (mut chosen, mut custom) = (prefs.height, form.custom_height);
+                egui::ComboBox::from_id_salt("fit-height").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(!custom && chosen.is_none(), format!("Auto ({auto})")).clicked() {
+                        (chosen, custom) = (None, false);
+                    }
+                    for h in &heights {
+                        let text = option_text(&form.probe.plan(target, recoder::FitPrefs { height: Some(*h), ..prefs }), |_| format!("{h}p"));
+                        if ui.selectable_label(!custom && chosen == Some(*h), text).clicked() {
+                            (chosen, custom) = (Some(*h), false);
+                        }
+                    }
+                    if ui.selectable_label(custom, "Custom").clicked() {
+                        // start from what it would use now
+                        (chosen, custom) = (chosen.or(encoding.map(|e| e.height)), true);
+                    }
+                });
+                if custom {
+                    let mut h = chosen.unwrap_or(source_height);
+                    ui.add(egui::DragValue::new(&mut h).range(144.min(source_height)..=source_height).speed(4).suffix("p"))
+                        .on_hover_text("Drag or type a height; the width follows the video's shape");
+                    // encoders need even sizes
+                    chosen = Some(h - h % 2);
+                }
+                form.custom_height = custom;
+                if chosen != prefs.height {
+                    settings.fit_height = chosen;
                 }
             });
-            if chosen != prefs.height {
-                settings.fit_height = chosen;
-            }
             ui.end_row();
 
             ui.label("Frame rate");
-            let auto = option_text(&form.probe.plan(target, recoder::FitPrefs { fps: None, ..prefs }), |e| format!("{} fps", e.fps.round()));
-            let shown = match prefs.fps {
-                None => format!("Auto ({auto})"),
-                Some(f) => option_text(&plan, |_| format!("{f} fps")),
-            };
-            let mut chosen = prefs.fps;
-            egui::ComboBox::from_id_salt("fit-fps").selected_text(shown).width(220.0).show_ui(ui, |ui| {
-                ui.selectable_value(&mut chosen, None, format!("Auto ({auto})"));
-                for f in &rates {
-                    let text = option_text(&form.probe.plan(target, recoder::FitPrefs { fps: Some(*f), ..prefs }), |_| format!("{f} fps"));
-                    ui.selectable_value(&mut chosen, Some(*f), text);
+            ui.horizontal(|ui| {
+                let auto = option_text(&form.probe.plan(target, recoder::FitPrefs { fps: None, ..prefs }), |e| format!("{} fps", e.fps.round()));
+                let shown = match (form.custom_fps, prefs.fps) {
+                    (true, _) => option_text(&plan, |_| "Custom".into()),
+                    (false, None) => format!("Auto ({auto})"),
+                    (false, Some(f)) => option_text(&plan, |_| format!("{f} fps")),
+                };
+                let (mut chosen, mut custom) = (prefs.fps, form.custom_fps);
+                egui::ComboBox::from_id_salt("fit-fps").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(!custom && chosen.is_none(), format!("Auto ({auto})")).clicked() {
+                        (chosen, custom) = (None, false);
+                    }
+                    for f in &rates {
+                        let text = option_text(&form.probe.plan(target, recoder::FitPrefs { fps: Some(*f), ..prefs }), |_| format!("{f} fps"));
+                        if ui.selectable_label(!custom && chosen == Some(*f), text).clicked() {
+                            (chosen, custom) = (Some(*f), false);
+                        }
+                    }
+                    if ui.selectable_label(custom, "Custom").clicked() {
+                        (chosen, custom) = (chosen.or(encoding.map(|e| e.fps.round() as u32)), true);
+                    }
+                });
+                if custom {
+                    let most = (source_fps.round() as u32).max(1);
+                    let mut f = chosen.unwrap_or(most);
+                    ui.add(egui::DragValue::new(&mut f).range(1..=most).speed(0.5).suffix(" fps")).on_hover_text("Drag or type a frame rate");
+                    chosen = Some(f);
+                }
+                form.custom_fps = custom;
+                if chosen != prefs.fps {
+                    settings.fit_fps = chosen;
                 }
             });
-            if chosen != prefs.fps {
-                settings.fit_fps = chosen;
-            }
             ui.end_row();
         }
 
