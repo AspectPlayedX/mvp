@@ -19,7 +19,7 @@ fn grid(id: &str) -> Grid {
     Grid::new(id).num_columns(2).spacing([24.0, 12.0]).min_col_width(COLUMN)
 }
 
-fn codec_combo(ui: &mut Ui, id: &str, codec: &mut CodecKey) {
+pub fn codec_combo(ui: &mut Ui, id: &str, codec: &mut CodecKey) {
     let current = codec.codec();
     egui::ComboBox::from_id_salt(id).selected_text(format!("{} · {}", current.name, current.description)).width(270.0).show_ui(ui, |ui| {
         for c in &CODECS {

@@ -6,6 +6,7 @@ mod instance;
 mod mpv;
 mod panels;
 mod settings;
+mod settings_app;
 mod shell;
 mod theme;
 mod upload;
@@ -40,6 +41,9 @@ const TOP_BAR: f32 = 36.0;
 const MIN_TRIM: f64 = 0.1;
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--settings") {
+        return settings_app::run();
+    }
     let file = std::env::args_os().nth(1).map(PathBuf::from);
     let listener = match instance::start(file.as_deref()) {
         instance::Launch::First(listener) => Some(listener),
@@ -141,6 +145,7 @@ enum MenuChoice {
     Share,
     SharedList,
     Open,
+    Settings,
 }
 
 struct Player {
@@ -175,6 +180,9 @@ struct Player {
     encoders: Encoders,
     settings: Settings,
     saved_settings: Settings,
+    /// when the settings file was last written, to pick up changes made in mvp Settings
+    settings_seen: Option<std::time::SystemTime>,
+    settings_checked: f64,
     trim: Option<Trim>,
     panel: Option<Panel>,
     toast: Option<Toast>,
@@ -215,6 +223,8 @@ impl Player {
             tools: recoder::find_tools(),
             encoders: Encoders::default(),
             saved_settings: settings.clone(),
+            settings_seen: Settings::modified(),
+            settings_checked: 0.0,
             settings,
             trim: None,
             panel: None,
@@ -987,6 +997,17 @@ impl eframe::App for Player {
         if self.settings != self.saved_settings {
             self.settings.save();
             self.saved_settings = self.settings.clone();
+            self.settings_seen = Settings::modified();
+        } else if now - self.settings_checked > 0.5 {
+            self.settings_checked = now;
+            if Settings::modified() != self.settings_seen {
+                // changed in mvp Settings
+                self.settings = Settings::load();
+                self.saved_settings = self.settings.clone();
+                self.settings_seen = Settings::modified();
+                theme::apply(&ctx, self.settings.glass);
+                self.apply_loop();
+            }
         }
 
         if alpha <= 0.0 {
@@ -1030,9 +1051,7 @@ impl Player {
         let on_top = &mut self.on_top;
         let loop_label = if self.trim.is_some() { "Loop selection" } else { "Loop" };
         let looping = &mut self.settings.loop_playback;
-        let glass = &mut self.settings.glass;
         let mut level_changed = false;
-        let mut glass_changed = false;
         let mut loop_changed = false;
         background.context_menu(|ui| {
             theme::menu_spacing(ui);
@@ -1058,7 +1077,10 @@ impl Player {
             }
             loop_changed = theme::menu_check(ui, looping, loop_label).changed();
             level_changed = theme::menu_check(ui, on_top, "Always on top").changed();
-            glass_changed = theme::menu_check(ui, glass, "Glass look").changed();
+            theme::menu_separator(ui);
+            if ui.add(theme::menu_item("Settings…")).clicked() {
+                choice = Some(MenuChoice::Settings);
+            }
         });
         if level_changed {
             let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1067,9 +1089,6 @@ impl Player {
         if loop_changed {
             self.apply_loop();
         }
-        if glass_changed {
-            theme::apply(ctx, self.settings.glass);
-        }
         match choice {
             Some(MenuChoice::Trim) => self.start_trim(ctx, p.position, p.duration),
             Some(MenuChoice::Recode) => self.open_recode(ctx),
@@ -1077,6 +1096,11 @@ impl Player {
             Some(MenuChoice::Share) => self.open_share(ctx),
             Some(MenuChoice::SharedList) => self.panel = Some(Panel::Shared),
             Some(MenuChoice::Open) => self.open_dialog(),
+            Some(MenuChoice::Settings) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--settings").spawn();
+                }
+            }
             None => {}
         }
     }

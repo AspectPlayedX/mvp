@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use recoder::{CodecKey, Container};
 
@@ -183,6 +184,11 @@ impl Settings {
         ]
         .join("\n")
             + "\n"
+    }
+
+    /// When the file was last written, by this process or another (the settings window and the player share it).
+    pub fn modified() -> Option<SystemTime> {
+        file().and_then(|f| fs::metadata(f).ok()).and_then(|m| m.modified().ok())
     }
 
     pub fn load() -> Settings {

@@ -1,7 +1,7 @@
 # Installs the release build for the current user and registers it with Windows as a video player.
 # Windows does not let an app make itself the default: this lists mvp under Settings > Apps > Default apps
-# and opens that page, where "Set default" finishes the job.
-param([string]$Source = (Join-Path $PSScriptRoot '..\target\release'))
+# and opens that page, where "Set default" finishes the job. -Update only refreshes the files and shortcuts.
+param([string]$Source = (Join-Path $PSScriptRoot '..\target\release'), [switch]$Update)
 $ErrorActionPreference = 'Stop'
 
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp'
@@ -40,5 +40,16 @@ Write-RegValue 'HKCU:\Software\RegisteredApplications' 'mvp' 'Software\mvp\Capab
 Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, int f, System.IntPtr a, System.IntPtr b);'
 [Win32.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
 
-Write-Host "Installed to $dest and registered $($extensions.Count) video types."
-Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp'
+# Start menu: the player, and its settings window (the same exe with --settings)
+$programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+$shell = New-Object -ComObject WScript.Shell
+foreach ($entry in @(@('mvp', ''), @('mvp Settings', '--settings'))) {
+    $link = $shell.CreateShortcut((Join-Path $programs ($entry[0] + '.lnk')))
+    $link.TargetPath = $exe
+    $link.Arguments = $entry[1]
+    $link.WorkingDirectory = $dest
+    $link.Save()
+}
+
+Write-Host "Installed to $dest, registered $($extensions.Count) video types, added mvp and mvp Settings to the Start menu."
+if (-not $Update) { Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp' }
