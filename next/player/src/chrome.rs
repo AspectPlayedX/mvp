@@ -1,0 +1,554 @@
+//! The controls over the picture: the title strip, the control row, the trim row and the volume. They only draw and say
+//! what was pressed; the player does it.
+
+use eframe::egui::{lerp, pos2, vec2, Align2, Color32, Id, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo};
+
+use crate::clock::{clock, length, Detail};
+use crate::input::GROUND;
+use crate::theme::{self, tip, Fill, MARKER, T1, T2};
+use crate::transport::Now;
+use crate::trim::Trim;
+use crate::{icons, motion, timeline};
+
+pub const TITLE: f32 = 36.0;
+pub const ROW: f32 = 48.0;
+/// Room for the filmstrip above the row, and its distance to the window's sides.
+const STRIP: f32 = 56.0;
+const STRIP_GAP: f32 = 8.0;
+/// The same with a long clip, whose line has its place between the two.
+const LINE_GAP: f32 = 20.0;
+const SIDE: f32 = 16.0;
+const CAPTION: f32 = 46.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Press {
+    PlayPause,
+    Mute,
+    Volume(f64),
+    NormalSpeed,
+    Fullscreen,
+    Minimise,
+    Maximise,
+    Close,
+    SetStart,
+    SetEnd,
+    Cancel,
+    Export,
+    Copy,
+    Cut,
+}
+
+/// How much detail the running time has: tenths when it stands still, which is when they can be read.
+fn detail(now: &Now, still: bool) -> Detail {
+    if still && now.duration < 600.0 {
+        Detail::Tenths
+    } else {
+        Detail::Seconds
+    }
+}
+
+/// Where everything in the control row goes.
+#[derive(Debug, PartialEq)]
+pub struct Layout {
+    play: Rect,
+    elapsed: Pos2,
+    total: Pos2,
+    speed: Option<Rect>,
+    speaker: Rect,
+    ramp: Option<Rect>,
+    fullscreen: Rect,
+    /// the timeline at rest; its lower edge is what the ridge stands on
+    pub rest: Rect,
+    /// the timeline as a filmstrip
+    pub strip: Rect,
+    /// where the line below that is caught, with a clip that is too long for it
+    pub whole: Rect,
+}
+
+impl Layout {
+    fn new(window: Rect, long: bool, elapsed: f32, total: f32, speed: f32) -> Layout {
+        let y = window.bottom() - ROW / 2.0;
+        let button = |x: f32| Rect::from_center_size(pos2(x, y), Vec2::splat(32.0));
+        let wide = window.width() >= 440.0;
+        let speaker = button(window.right() - if wide { 114.0 } else { 64.0 });
+        let mut right = speaker.left() - 8.0;
+        let speed = (speed > 0.0).then(|| {
+            let rect = Rect::from_min_max(pos2(right - speed - 12.0, y - 14.0), pos2(right, y + 14.0));
+            right = rect.left() - 6.0;
+            rect
+        });
+        let left = window.left() + 48.0;
+        let foot = window.bottom() - 19.0;
+        let strip_tall = if window.height() < 300.0 { 40.0 } else { STRIP };
+        let strip_foot = window.bottom() - ROW - if long { LINE_GAP } else { STRIP_GAP };
+        Layout {
+            play: button(window.left() + 24.0),
+            elapsed: pos2(left, y),
+            total: pos2(right - total, y),
+            speed,
+            speaker,
+            ramp: wide.then(|| Rect::from_min_max(pos2(window.right() - 96.0, foot - 12.0), pos2(window.right() - 48.0, foot))),
+            fullscreen: button(window.right() - 24.0),
+            rest: Rect::from_min_max(pos2(left + elapsed + 14.0, foot - 26.0), pos2(right - total - 14.0, foot)),
+            strip: Rect::from_min_max(pos2(window.left() + SIDE, strip_foot - strip_tall), pos2(window.right() - SIDE, strip_foot)),
+            // down to the buttons
+            whole: Rect::from_min_max(pos2(window.left() + SIDE, window.bottom() - ROW - LINE_GAP + 6.0), pos2(window.right() - SIDE, y - 14.0)),
+        }
+    }
+}
+
+/// Measure the row for this window and clip.
+pub fn layout(p: &Painter, window: Rect, now: &Now) -> Layout {
+    let font = theme::text(13.0);
+    // nobody knows how long some recordings are
+    let longest = if now.duration > 0.0 { now.duration } else { 35_999.0 };
+    let slot = |detail| theme::figures_width(p, &clock(longest, detail), &font);
+    let speed = if is_normal(now.speed) { 0.0 } else { p.layout_no_wrap(speed_text(now.speed), font.clone(), T1).size().x };
+    // as wide as this clip's time ever gets, so that the timeline never moves
+    Layout::new(window, now.duration > timeline::LONG, slot(detail(now, true)), slot(Detail::Seconds), speed)
+}
+
+fn is_normal(speed: f64) -> bool {
+    (speed - 1.0).abs() < 0.001
+}
+
+pub fn speed_text(speed: f64) -> String {
+    format!("{speed}×")
+}
+
+/// The control row up to its timeline.
+pub fn row(ui: &mut Ui, at: &Layout, now: &Now, scrubbing: bool) -> Option<Press> {
+    let mut press = play_button(ui, at.play, now);
+    let font = theme::text(13.0);
+    let still = now.paused || now.ended || scrubbing;
+    theme::figures(ui.painter(), at.elapsed, &clock(now.position, detail(now, still)), &font, T1);
+    if now.duration > 0.0 {
+        theme::figures(ui.painter(), at.total, &clock(now.duration, Detail::Seconds), &font, T2);
+    }
+    if let Some(rect) = at.speed {
+        if tip(flat(ui, rect, Id::unique("speed"), "Normal speed"), "Normal speed", "").clicked() {
+            press = Some(Press::NormalSpeed);
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, speed_text(now.speed), font, T1);
+    }
+    press
+}
+
+/// Its last button. Drawn after the volume: Tab goes through them in the order in which they are drawn.
+pub fn fullscreen(ui: &mut Ui, at: &Layout, fullscreen: bool) -> Option<Press> {
+    let name = if fullscreen { "Exit fullscreen" } else { "Fullscreen" };
+    let button = theme::icon_button(ui, at.fullscreen, Id::unique("fullscreen"), name, |p, c, color| icons::fullscreen(p, c, color, fullscreen));
+    tip(button, name, "F").clicked().then_some(Press::Fullscreen)
+}
+
+fn play_button(ui: &mut Ui, rect: Rect, now: &Now) -> Option<Press> {
+    let name = if now.ended {
+        "Replay"
+    } else if now.paused {
+        "Play"
+    } else {
+        "Pause"
+    };
+    let ctx = ui.ctx().clone();
+    let still = motion::fade(&ctx, Id::unique("play-icon"), now.paused || now.ended, 0.10, 0.10);
+    let button = theme::icon_button(ui, rect, Id::unique("play"), name, |p, c, color| {
+        if still < 1.0 {
+            icons::pause(p, c, color.gamma_multiply(1.0 - still));
+        }
+        if still > 0.0 {
+            let icon = if now.ended { icons::replay } else { icons::play };
+            icon(p, c, color.gamma_multiply(still));
+        }
+    });
+    tip(button, name, "Space").clicked().then_some(Press::PlayPause)
+}
+
+/// The speaker and its ramp. `alone`: nothing else is up, so it has a pane of its own, with its number beside it.
+/// `changing`: show the number.
+pub fn volume(ui: &mut Ui, at: &Layout, now: &Now, alone: bool, changing: f32, glass: bool) -> Option<Press> {
+    let mut press = None;
+    let level = if now.muted { 0.0 } else { (now.volume / 100.0).clamp(0.0, 1.0) as f32 };
+    let text = if now.muted { "Muted".to_owned() } else { format!("{:.0}", now.volume) };
+    if alone {
+        // as wide as its widest number, so that it holds still while that changes
+        let number = theme::figures_width(ui.painter(), if now.muted { "Muted" } else { "100" }, &theme::text(13.0));
+        let right = at.ramp.map_or(at.speaker.right() + 4.0, |ramp| ramp.right() + 14.0);
+        let x = at.speaker.left() - 4.0 - number - 14.0..=right;
+        let pane = Rect::from_x_y_ranges(x, at.speaker.center().y - 15.0..=at.speaker.center().y + 15.0);
+        ui.painter().add(theme::pane(glass, theme::Pane::Raised).corner_radius(15).paint(pane));
+    }
+    let name = if now.muted { "Unmute" } else { "Mute" };
+    let icon = |p: &Painter, c: Pos2, color: Color32| icons::speaker(p, c, color, level, now.muted);
+    if tip(theme::icon_button(ui, at.speaker, Id::unique("mute"), name, icon), name, "M").clicked() {
+        press = Some(Press::Mute);
+    }
+
+    let mut above = at.speaker.center_top();
+    if let Some(ramp) = at.ramp {
+        above = pos2(ramp.center().x, ramp.top());
+        let response = ui.interact(ramp.expand2(vec2(4.0, 10.0)), Id::unique("volume"), GROUND);
+        response.widget_info(|| WidgetInfo::slider(true, now.volume, "Volume"));
+        let held = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        if let Some(at) = response.interact_pointer_pos().filter(|_| held || response.clicked()) {
+            let to = f64::from(((at.x - ramp.left()) / ramp.width()).clamp(0.0, 1.0)) * 100.0;
+            if (to - now.volume).abs() > 0.4 || now.muted {
+                press = Some(Press::Volume(to.round()));
+            }
+        }
+        // 3 high at the left and 12 at the right: louder is higher, as on the timeline
+        let shown = if held { level } else { motion::spring(ui.ctx(), Id::unique("volume-level"), level, 0.15) };
+        let height = |x: f32| lerp(3.0..=12.0, x);
+        let part = |from: f32, to: f32, color: Color32| {
+            if to > from {
+                let x = |t: f32| lerp(ramp.left()..=ramp.right(), t);
+                let foot = ramp.bottom();
+                let points = vec![pos2(x(from), foot - height(from)), pos2(x(to), foot - height(to)), pos2(x(to), foot), pos2(x(from), foot)];
+                ui.painter().add(Shape::convex_polygon(points, color, Stroke::NONE));
+            }
+        };
+        part(0.0, 1.0, theme::veil(42.0));
+        part(0.0, shown, T1);
+    }
+
+    if changing > 0.0 || alone {
+        let font = theme::text(13.0);
+        let mut p = ui.painter().clone();
+        if alone {
+            let width = theme::figures_width(&p, &text, &font);
+            theme::figures(&p, pos2(at.speaker.left() - 4.0 - width, at.speaker.center().y), &text, &font, T1);
+        } else {
+            p.multiply_opacity(changing);
+            let half = theme::figures_width(&p, &text, &theme::text(12.0)) / 2.0 + 6.0;
+            let plate = Rect::from_center_size(pos2(above.x, above.y - 18.0), vec2(2.0 * half, 20.0));
+            p.rect_filled(plate, 4.0, theme::shade(62.0));
+            theme::figures(&p, pos2(plate.left() + 6.0, plate.center().y), &text, &theme::text(12.0), T1);
+        }
+    }
+    press
+}
+
+/// What the row says while trimming.
+pub struct Marks<'a> {
+    pub trim: &'a Trim,
+    /// where a lossless cut would really start
+    pub lead_in: Option<f64>,
+    /// the two marks were too close together
+    pub too_short: bool,
+    /// a cut is running: what it is doing, and how far it is
+    pub cutting: Option<(&'static str, f32)>,
+    pub can_copy: bool,
+    /// the playhead is being dragged
+    pub scrubbing: bool,
+}
+
+/// The control row while trimming. What doesn't fit goes, least important first.
+pub fn trim_row(ui: &mut Ui, window: Rect, now: &Now, marks: &Marks) -> Option<Press> {
+    let y = window.bottom() - ROW / 2.0;
+    let mut press = play_button(ui, Rect::from_center_size(pos2(window.left() + 24.0, y), Vec2::splat(32.0)), now);
+    let (plain, bold) = (theme::text(13.0), theme::strong(13.0));
+    let wide = |s: &str, font| ui.painter().layout_no_wrap(s.to_owned(), font, T1).size().x;
+    let figures = |s: &str| theme::figures_width(ui.painter(), s, &plain);
+
+    let marking = marks.trim.anchor;
+    let long = if marks.too_short { "Too short".to_owned() } else { length(marks.trim.length()) };
+    let note = match marks.lead_in {
+        _ if marking.is_some() => Some(("T to set end".to_owned(), T1)),
+        Some(at) => Some((format!("Starts at {}", clock(at, Detail::Exact)), MARKER)),
+        None => None,
+    };
+
+    let words = ["Start", "End"].map(|word| wide(word, plain.clone()) + 6.0);
+    let long_wide = theme::figures_width(ui.painter(), &long, &bold);
+    // as wide as in the row without marks, where it stands in the same place
+    let elapsed = figures(&clock(now.duration, detail(now, true)));
+    let note_wide = note.as_ref().map_or(0.0, |(s, _)| wide(s, plain.clone()) + 20.0);
+    let times = |detail| [marks.trim.start, marks.trim.end].map(|t| clock(t, detail));
+    let time_wide = |times: &[String; 2]| figures(&times[0]).max(figures(&times[1]));
+    // in the order they go: the note, the running time, the words, Cancel's word, Export, Copy, the length, the thousandths
+    let has = |gone: usize, what: usize| gone <= what;
+    let fits = |gone: &usize| {
+        let when = |what: usize, width: f32| if has(*gone, what) { width } else { 0.0 };
+        // 12 of padding around each time, which is a button
+        let time = time_wide(&times(if has(*gone, 7) { Detail::Exact } else { Detail::Tenths })) + 12.0;
+        let words = if has(*gone, 2) { words[0] + words[1] } else { 8.0 };
+        let left = 48.0 + when(1, elapsed + 10.0) + 2.0 * time + words + when(6, 16.0 + long_wide) + when(0, note_wide);
+        let right = SIDE + 64.0 + if marks.can_copy { when(5, 80.0) } else { 0.0 } + when(4, 80.0) + if has(*gone, 3) { 80.0 } else { 36.0 };
+        left + right + 12.0 <= window.width()
+    };
+    let gone = (0..8).find(fits).unwrap_or(8);
+    let [note_too, elapsed_too, words_too, cancel_word, export, copy, length_too, exact] = std::array::from_fn(|what| has(gone, what));
+    let shown = times(if exact { Detail::Exact } else { Detail::Tenths });
+    let time_wide = time_wide(&shown);
+
+    // where there is no room for the length, it takes the place of the times
+    let refused = marks.too_short && !length_too;
+    if refused {
+        ui.painter().text(pos2(window.left() + 52.0, y), Align2::LEFT_CENTER, &long, bold.clone(), T1);
+    }
+    let mut x = window.left() + 46.0;
+    if elapsed_too {
+        let still = now.paused || now.ended || marks.scrubbing;
+        theme::figures(ui.painter(), pos2(window.left() + 48.0, y), &clock(now.position, detail(now, still)), &plain, T1);
+        x += elapsed + 10.0;
+    }
+    for (i, (word, key, id, what)) in [("Start", "I", "mark-start", Press::SetStart), ("End", "O", "mark-end", Press::SetEnd)].into_iter().enumerate() {
+        let width = 12.0 + time_wide + if words_too { words[i] } else { 0.0 };
+        let rect = Rect::from_min_size(pos2(x, y - 14.0), vec2(width, 28.0));
+        let response = flat(ui, rect, Id::unique(id), &format!("{word} {}", shown[i]));
+        if tip(response, if i == 0 { "Set start" } else { "Set end" }, key).clicked() {
+            press = Some(what);
+        }
+        let mut at = rect.left() + 6.0;
+        if refused {
+            x = rect.right() + 8.0;
+            continue;
+        }
+        if words_too {
+            ui.painter().text(pos2(at, y), Align2::LEFT_CENTER, word, plain.clone(), T2);
+            at += words[i];
+        }
+        // the one that still runs along with the playhead isn't set yet
+        let open = marking.is_some_and(|anchor| (marks.trim.start < anchor) == (i == 0));
+        theme::figures(ui.painter(), pos2(at, y), &shown[i], &plain, if open { T2 } else { T1 });
+        x = rect.right();
+        if i == 0 && !words_too {
+            ui.painter().text(pos2(x + 4.0, y), Align2::CENTER_CENTER, "–", plain.clone(), T2);
+            x += 8.0;
+        }
+    }
+    x += 10.0;
+    if length_too {
+        theme::figures(ui.painter(), pos2(x, y), &long, &bold, T1);
+    }
+    x += long_wide;
+    if let Some((text, color)) = note.filter(|_| note_too) {
+        ui.painter().text(pos2(x + 20.0, y), Align2::LEFT_CENTER, text, plain.clone(), color);
+    }
+
+    let idle = marks.cutting.is_none();
+    let copy = copy && marks.can_copy;
+    let widths = [if cancel_word { 72.0 } else { 28.0 }, if export { 72.0 } else { 0.0 }, if copy { 72.0 } else { 0.0 }, 64.0];
+    let gaps = 8.0 * (widths.iter().filter(|w| **w > 0.0).count() - 1) as f32;
+    let mut left = window.right() - SIDE - gaps - widths.iter().sum::<f32>();
+    let mut place = |width: f32| {
+        let rect = Rect::from_min_size(pos2(left, y - 14.0), vec2(width, 28.0));
+        left += width + 8.0;
+        rect
+    };
+    let button = |ui: &mut Ui, rect: Rect, name: &str, fill: Fill, enabled: bool| theme::button_at(ui, rect, Id::unique(("trim", name)), name, fill, enabled);
+    let rect = place(widths[0]);
+    let cancel = if cancel_word {
+        button(ui, rect, "Cancel", Fill::Quiet, true)
+    } else {
+        theme::icon_button(ui, rect, Id::unique("trim-cancel"), "Cancel", icons::close)
+    };
+    if tip(cancel, "Cancel", "Esc").clicked() {
+        press = Some(Press::Cancel);
+    }
+    if export && tip(button(ui, place(widths[1]), "Export", Fill::Quiet, idle), "Export", "E").clicked() {
+        press = Some(Press::Export);
+    }
+    if copy && tip(button(ui, place(widths[2]), "Copy", Fill::Quiet, idle), "Cut and copy", "Ctrl+C").clicked() {
+        press = Some(Press::Copy);
+    }
+    let rect = place(widths[3]);
+    if let Some((does, share)) = marks.cutting {
+        progress_button(ui.painter(), rect, does, share);
+    } else if tip(button(ui, rect, "Cut", Fill::Marker, true), "Cut", "Enter").clicked() {
+        press = Some(Press::Cut);
+    }
+    press
+}
+
+/// A button that has become its own progress bar.
+fn progress_button(p: &Painter, rect: Rect, name: &str, share: f32) {
+    p.rect_filled(rect, 6.0, theme::veil(14.0));
+    let done = rect.with_max_x(lerp(rect.left()..=rect.right(), share.clamp(0.0, 1.0)));
+    p.with_clip_rect(done.intersect(p.clip_rect())).rect_filled(rect, 6.0, MARKER);
+    let text = |clip: Rect, color: Color32| {
+        p.with_clip_rect(clip.intersect(p.clip_rect())).text(rect.center(), Align2::CENTER_CENTER, name, theme::strong(13.0), color);
+    };
+    text(done, theme::INK);
+    text(rect.with_min_x(done.right()), T1);
+}
+
+pub struct Title<'a> {
+    pub name: &'a str,
+    /// which clip of its folder it is
+    pub place: Option<(usize, usize)>,
+    pub active: bool,
+    pub maximised: bool,
+    /// not in fullscreen, nor when a dialog lies over them: the player's X would pass for the dialog's
+    pub buttons: bool,
+    /// a dialog begins here, and the name ends
+    pub until: f32,
+}
+
+/// The window's own buttons, counted from the right: close, maximise, minimise.
+fn caption(strip: Rect, i: usize) -> Rect {
+    Rect::from_min_size(pos2(strip.right() - CAPTION * (i + 1) as f32, strip.top()), vec2(CAPTION, TITLE))
+}
+
+/// All three of them.
+pub fn captions(strip: Rect) -> Rect {
+    caption(strip, 2).union(caption(strip, 0))
+}
+
+/// Where the maximise button is: Windows wants to know, for its snap layouts.
+pub fn maximise_button(strip: Rect) -> Rect {
+    caption(strip, 1)
+}
+
+/// The name, and the window's own buttons.
+pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
+    let buttons = if title.buttons { 3.0 * CAPTION } else { 0.0 };
+    let room = Rect::from_min_max(pos2(strip.left() + SIDE, strip.top()), pos2(title.until.min(strip.right() - buttons) - 12.0, strip.bottom()));
+    if !title.name.is_empty() && room.width() > 24.0 {
+        let place = title.place.map(|(n, of)| format!("{n} / {of}"));
+        let small = theme::text(12.0);
+        let taken = place.as_ref().map_or(0.0, |s| theme::figures_width(ui.painter(), s, &small) + 10.0);
+        let place = place.filter(|_| room.width() > taken + 120.0);
+        let name = if place.is_some() { room.with_max_x(room.right() - taken) } else { room };
+        // a hair of shadow, for a name that has to stand on snow; not dimmed with the window's buttons, for the same reason
+        theme::fading_text(ui.painter(), name.translate(vec2(0.0, 1.0)), title.name, theme::text(13.0), theme::shade(35.0));
+        let width = theme::fading_text(ui.painter(), name, title.name, theme::text(13.0), T1);
+        if let Some(place) = place {
+            theme::figures(ui.painter(), pos2(name.left() + width + 10.0, theme::beside(ui.painter(), strip.center().y)), &place, &small, T1);
+        }
+    }
+    if !title.buttons {
+        return None;
+    }
+    let mut press = None;
+    let icon = |i: usize, p: &Painter, c: Pos2, color: Color32| match i {
+        0 => icons::close(p, c, color),
+        1 => icons::maximise(p, c, color, title.maximised),
+        _ => icons::minimise(p, c, color),
+    };
+    let maximise = if title.maximised { "Restore" } else { "Maximise" };
+    let rest = if title.active { T1 } else { T2 };
+    for (i, name, what) in [(2, "Minimise", Press::Minimise), (1, maximise, Press::Maximise), (0, "Close", Press::Close)] {
+        let rect = caption(strip, i);
+        let response = ui.interact(rect, Id::unique(("caption", i)), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+        let (down, over) = (response.is_pointer_button_down_on(), response.hovered());
+        let back = match (i, down, over) {
+            (0, true, _) => theme::CLOSE.lerp_to_gamma(Color32::BLACK, 0.17),
+            (0, _, true) => theme::CLOSE,
+            _ => theme::veiled(ui, &response, 0.0, 12.0, 18.0),
+        };
+        ui.painter().rect_filled(rect, 0.0, back);
+        icon(i, ui.painter(), rect.center(), if over || down { T1 } else { rest });
+        theme::focus_ring(ui, &response, rect.shrink(5.0), 4.0);
+        if response.clicked() {
+            press = Some(what);
+        }
+    }
+    press
+}
+
+/// Something to press that is only text, until the pointer is on it.
+fn flat(ui: &mut Ui, rect: Rect, id: Id, name: &str) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    ui.painter().rect_filled(rect, 6.0, theme::veiled(ui, &response, 0.0, 12.0, 18.0));
+    theme::focus_ring(ui, &response, rect, 6.0);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+
+    fn window(w: f32, h: f32) -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(w, h))
+    }
+
+    #[test]
+    fn the_row_stands_where_it_was_drawn() {
+        let l = Layout::new(window(960.0, 540.0), false, 41.0, 28.0, 0.0);
+        assert_eq!((l.play.left(), l.play.right()), (8.0, 40.0));
+        assert_eq!(l.elapsed.x, 48.0);
+        assert_eq!(l.speaker.center().x, 846.0);
+        assert_eq!(l.ramp.unwrap().x_range(), eframe::egui::Rangef::new(864.0, 912.0));
+        assert_eq!(l.rest.x_range(), eframe::egui::Rangef::new(103.0, 780.0));
+        assert_eq!(l.rest.bottom(), 521.0);
+        assert_eq!(l.strip, Rect::from_min_max(pos2(16.0, 428.0), pos2(944.0, 484.0)));
+        // with a long clip there is a line between strip and buttons, tall enough to be hit
+        let l = Layout::new(window(960.0, 540.0), true, 41.0, 28.0, 0.0);
+        assert_eq!(l.strip.y_range(), eframe::egui::Rangef::new(416.0, 472.0));
+        assert_eq!(l.whole.y_range(), eframe::egui::Rangef::new(478.0, 502.0));
+    }
+
+    #[test]
+    fn the_smallest_window_still_has_a_timeline() {
+        let l = Layout::new(window(360.0, 220.0), true, 60.0, 48.0, 0.0);
+        assert!(l.ramp.is_none());
+        assert!(l.rest.width() > 40.0, "{}", l.rest.width());
+        assert!(l.strip.top() > TITLE);
+        // with another speed there may be no room, but nothing overlaps
+        let l = Layout::new(window(360.0, 220.0), true, 60.0, 48.0, 30.0);
+        assert!(l.total.x + 48.0 <= l.speed.unwrap().left());
+    }
+
+    /// What is written in the trim row and what can be pressed there, in a window this wide.
+    fn trim_row_in(ctx: &egui::Context, width: f32, marks: &Marks, duration: f64) -> [Vec<(String, Rect)>; 2] {
+        let now = Now { loaded: true, paused: true, position: marks.trim.end, duration, ..Now::default() };
+        let input = egui::RawInput { screen_rect: Some(window(width, 220.0)), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = trim_row(ui, window(width, 220.0), &now, marks);
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                texts.push((text.galley.text().to_owned(), text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+            }
+        }
+        let nodes = out.platform_output.accesskit_update.expect("switched on").nodes;
+        let buttons = nodes.iter().filter(|(_, n)| n.role() == Role::Button).map(|(_, n)| {
+            let b = n.bounds().unwrap();
+            (n.label().unwrap_or_default().to_owned(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+        });
+        [texts, buttons.collect()]
+    }
+
+    #[test]
+    fn nothing_in_the_trim_row_touches_anything_else() {
+        const HOUR: f64 = 3600.0;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        // the typeface is there from the second frame on
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for (start, end) in [(1.15, 11.15), (725.5, 801.25), (4321.15, 4331.15), (43081.15, 43151.15), (4321.15, 40321.15), (43189.999, 43199.999)] {
+            for width in (360..960).step_by(4) {
+                for (anchor, lead_in, too_short) in [(None, None, false), (None, Some(start - 0.9), false), (Some(start), None, false), (Some(start), None, true)] {
+                    let trim = Trim { start, end, anchor };
+                    let marks = Marks { trim: &trim, lead_in, too_short, cutting: None, can_copy: true, scrubbing: false };
+                    let [texts, buttons] = trim_row_in(&ctx, width as f32, &marks, 12.0 * HOUR);
+                    let case = format!("{start} to {end} at {width}, {anchor:?}, {lead_in:?}, {too_short}");
+                    assert!(buttons.iter().any(|(name, _)| name == "Cut") && buttons.iter().any(|(name, _)| name == "Cancel"), "{case}");
+                    for (i, (text, at)) in texts.iter().enumerate() {
+                        assert!(at.left() >= 0.0 && at.right() <= width as f32, "{text} out of the window: {case}");
+                        for (name, button) in &buttons {
+                            // said in place of the times where there is no other room for it
+                            let instead = text == "Too short" && (name.starts_with("Start") || name.starts_with("End"));
+                            assert!(instead || button.contains_rect(*at) || !button.shrink(0.5).intersects(*at), "{text} on {name}: {case}");
+                        }
+                        for (other, near) in &texts[..i] {
+                            assert!(!near.shrink(0.5).intersects(at.shrink(0.5)), "{text} on {other}: {case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_speed_reads_plainly() {
+        assert_eq!(speed_text(0.5), "0.5×");
+        assert_eq!(speed_text(2.0), "2×");
+    }
+}

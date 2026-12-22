@@ -1,0 +1,988 @@
+//! The player itself: the open clip, what the person at the screen is doing with it, and what one frame of the window is
+//! made of. What only draws or only decides has a module of its own; here it is put together.
+
+mod dialogs;
+mod files;
+mod jobs;
+mod keys;
+mod menu;
+#[cfg(feature = "robot")]
+mod robot;
+mod sound;
+mod start;
+mod window;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Context, CursorIcon, Id, PointerButton, Pos2, Rect, Response, Ui, UiBuilder, Vec2, ViewportCommand};
+use recoder::{Canceller, Keyframes, Tools};
+
+use crate::chrome::{self, Layout, Marks, Press};
+use crate::folder::Folder;
+use crate::input::{self, Clicks, Does};
+use crate::later::Later;
+use crate::mpv::{self, Mpv, Started};
+use crate::native::{self, Native};
+use crate::peek::Peek;
+use crate::pick::Picker;
+use crate::scan::Scan;
+use crate::scene::{Scene, Wants};
+use crate::settings::{self, Settings};
+use crate::shell::Trashed;
+use crate::timeline::{self, Timeline};
+use crate::transport::{Now, Transport};
+use crate::trim::Trim;
+use crate::wake::{Reasons, Up, Wake};
+use crate::work::Encoders;
+use crate::{folder, instance, motion, panels, theme, upload};
+
+pub use sound::Hearing;
+pub use window::go_first;
+
+pub const NAME: &str = "Mvp Next";
+
+/// Seconds the controls take to come and to go.
+const COME: f32 = 0.12;
+const GO: f32 = 0.24;
+/// The loudness is read this long after the first picture, so that it doesn't slow down the start.
+const SCAN_AFTER: Duration = Duration::from_millis(300);
+
+/// The window comes up with the first picture in it, unless that takes longer than this.
+const FIRST_PICTURE: Duration = Duration::from_millis(250);
+
+/// What `main` has set going before there is a window.
+pub struct Begun {
+    pub file: Option<PathBuf>,
+    pub listener: Option<instance::Listener>,
+    pub settings: Settings,
+    /// mpv, with `file` already on its way
+    pub mpv: JoinHandle<Result<Started, String>>,
+    pub hearing: Hearing,
+    pub tools: JoinHandle<Tools>,
+}
+
+/// The open clip, and what is being found out about it. Replaced as a whole when another one opens, so that no late
+/// answer can end up with the wrong clip.
+struct Clip {
+    path: PathBuf,
+    name: String,
+    /// stops whatever is reading its file
+    reading: Canceller,
+    /// added by hand
+    subtitles: Option<PathBuf>,
+    asked: Instant,
+    /// its first picture is up since then
+    shown: Option<Instant>,
+    keyframes: Later<Keyframes>,
+    /// what the dialogs want to know about it
+    facts: Later<Result<panels::Facts, String>>,
+    scan: Option<Scan>,
+    /// the audio tracks that are heard, by mpv's numbers; empty until it has opened
+    heard: Vec<i64>,
+    /// its audio tracks are parts of one recording
+    recorded: bool,
+    /// what is heard was chosen by hand
+    picked: bool,
+}
+
+impl Clip {
+    fn new(path: &Path) -> Clip {
+        Clip {
+            path: path.to_path_buf(),
+            name: folder::name(path),
+            reading: Canceller::default(),
+            subtitles: None,
+            asked: Instant::now(),
+            shown: None,
+            keyframes: Later::default(),
+            facts: Later::default(),
+            scan: None,
+            heard: Vec::new(),
+            recorded: false,
+            picked: false,
+        }
+    }
+
+    /// Its file is about to be moved or replaced, which it can't be while an ffmpeg or ffprobe has it open.
+    fn let_go(&mut self) {
+        self.reading.cancel();
+        self.reading = Canceller::default();
+        (self.keyframes, self.facts, self.scan) = (Later::default(), Later::default(), None);
+    }
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        self.reading.cancel();
+    }
+}
+
+/// The window and the pointer in this frame.
+#[derive(Clone, Copy)]
+struct Facts {
+    now: f64,
+    window: Rect,
+    pointer: Option<Pos2>,
+    down: bool,
+    /// since the last click on anything, one of this very frame left out: it may belong to a press of this frame
+    since_click: f64,
+    fullscreen: bool,
+    maximised: bool,
+    /// it is the window in use
+    active: bool,
+    /// A menu or a list was open when this frame began. The keys are its own then, and so is the click that closes it.
+    menu: bool,
+}
+
+pub struct Player {
+    native: &'static Native,
+    transport: Transport,
+    scene: Arc<Scene>,
+    peek: Peek,
+    folder: Folder,
+    timeline: Timeline,
+    wake: Wake,
+    /// when anything was last clicked, before this frame
+    clicked: f64,
+    /// clicks on the picture, and on the title strip
+    clicks: Clicks,
+    strip: Clicks,
+    place: window::Place,
+
+    clip: Option<Clip>,
+    /// why it can't be played
+    error: Option<String>,
+    trim: Option<Trim>,
+    /// the stretch as it was before each change by hand, for Ctrl+Z
+    past: Vec<Trim>,
+    /// the marks were too close together: said until then
+    too_short: f64,
+    /// how far playback has got since marking began
+    reached: f64,
+    /// Ctrl+C is still held: once is enough
+    copying: bool,
+    /// the stretch mpv is told to repeat, and the lap it is in
+    looping: Option<(f64, f64, f64)>,
+    /// a marker has just been set: if the playhead is outside the stretch, the loop starts at its beginning
+    marked: bool,
+    /// an arrow key is held
+    glide: Option<keys::Glide>,
+
+    hearing: Hearing,
+    tools: Later<Tools>,
+    encoders: Encoders,
+    settings: Settings,
+    saved: Settings,
+    changed: Option<Instant>,
+
+    panel: Option<dialogs::Panel>,
+    /// which dialog came in last, and when
+    came: Option<(&'static str, f64)>,
+    /// the keyboard's ring is around something
+    ringed: bool,
+    /// where the menu was asked for, and whether by a key
+    menu_at: (Pos2, bool),
+    /// how far it has been pulled away from the middle
+    moved: Vec2,
+    /// where it was a frame ago
+    sheet: Option<Rect>,
+    other: dialogs::Other,
+    /// the window may close although something is still running
+    leaving: bool,
+    /// see `go_first`, which `main` has already asked for
+    first: bool,
+    /// it was the window in use a frame ago
+    active: bool,
+    jobs: jobs::Jobs,
+    last_cut: Option<jobs::LastCut>,
+    /// the clip is closed for as long as its file is being replaced
+    stopped: Option<jobs::Stopped>,
+    toast: Option<jobs::Toast>,
+    pill: Option<jobs::Pill>,
+    start: start::Start,
+    /// Windows' own dialog for a file or a folder
+    picker: Picker<files::Purpose>,
+    /// what other threads are finding out or doing
+    asked: Vec<files::Asked>,
+    /// clips recycled since the start and when that was, for Ctrl+Z
+    trashed: Vec<(Instant, Trashed)>,
+    /// Ctrl+Z was pressed before Windows was done with the last one
+    undo_next: bool,
+    /// the file held over the window, and what dropping it would do
+    held: Option<(PathBuf, files::Dropped)>,
+    /// clips uploaded from here, oldest first
+    shared: Vec<upload::Shared>,
+    /// the last change to that list couldn't be written
+    uploads_unsaved: bool,
+    /// keep the window above others
+    on_top: bool,
+    /// the window has yet to be shown
+    fresh: bool,
+    /// mpv's renderer has yet to be made, which can wait until the window is up when there is nothing to play
+    bare: bool,
+
+    /// files from later launches; None when one was started without a file
+    launches: Receiver<Option<PathBuf>>,
+    closing: Arc<AtomicBool>,
+    title: String,
+    #[cfg(feature = "robot")]
+    robot: Option<robot::Robot>,
+}
+
+impl Player {
+    pub fn new(cc: &eframe::CreationContext<'_>, begun: Begun) -> Result<Player, String> {
+        let ctx = &cc.egui_ctx;
+        theme::install(ctx);
+        ctx.options_mut(|o| {
+            // egui's own: Ctrl+Q would close the player, Ctrl and + would blow up its controls
+            o.zoom_with_keyboard = false;
+            o.quit_shortcuts.clear();
+        });
+        let started = begun.mpv.join().map_err(|_| "mpv stopped while starting".to_owned())??;
+        let mpv = Mpv::new(started, ctx);
+        let native = Native::attach(window::handle(cc), ctx);
+        let bare = begun.file.is_none();
+        if !bare {
+            mpv.attach()?;
+        }
+        let place = native::Place::parse(&begun.settings.window);
+        // one under test stays where it was put, and never comes up in the middle of the main screen
+        if !cfg!(feature = "robot") || (place.is_some() && std::env::var_os("MVP_PLACE").is_none()) {
+            let clip = if bare { None } else { mpv.first_size() };
+            native.open(place, clip.map(|[w, h]| (w.round() as u32, h.round() as u32)));
+        }
+        let scene = Scene::new(mpv.renderer());
+        let mut tools = Later::default();
+        tools.ask(ctx, move || begun.tools.join().unwrap_or_else(|_| recoder::find_tools()));
+        let (launched, launches) = mpsc::channel();
+        let closing = Arc::new(AtomicBool::new(false));
+        if let Some(listener) = begun.listener {
+            let (ctx, closing) = (ctx.clone(), Arc::clone(&closing));
+            listener.listen(window::handle(cc), move |file| {
+                let taken = !closing.load(Ordering::Acquire) && launched.send(file).is_ok();
+                ctx.request_repaint();
+                taken
+            });
+        }
+        let mut player = Player {
+            native,
+            transport: Transport::new(mpv, Arc::clone(&scene)),
+            scene,
+            peek: Peek::new(ctx),
+            folder: Folder::default(),
+            timeline: Timeline::default(),
+            wake: Wake::default(),
+            clicked: f64::NEG_INFINITY,
+            clicks: Clicks::default(),
+            strip: Clicks::default(),
+            place: window::Place::default(),
+            clip: None,
+            error: None,
+            trim: None,
+            past: Vec::new(),
+            too_short: 0.0,
+            reached: 0.0,
+            copying: false,
+            looping: None,
+            marked: false,
+            glide: None,
+            hearing: begun.hearing,
+            tools,
+            encoders: Encoders::default(),
+            saved: begun.settings.clone(),
+            settings: begun.settings,
+            changed: None,
+            panel: None,
+            came: None,
+            ringed: false,
+            menu_at: (Pos2::ZERO, false),
+            moved: Vec2::ZERO,
+            sheet: None,
+            other: dialogs::Other::default(),
+            leaving: false,
+            first: true,
+            active: true,
+            jobs: jobs::Jobs::default(),
+            last_cut: None,
+            stopped: None,
+            toast: None,
+            pill: None,
+            start: start::Start::default(),
+            picker: Picker::default(),
+            asked: Vec::new(),
+            trashed: Vec::new(),
+            undo_next: false,
+            held: None,
+            shared: settings::load_uploads(),
+            uploads_unsaved: false,
+            on_top: false,
+            fresh: true,
+            bare,
+            launches,
+            closing,
+            title: NAME.into(),
+            #[cfg(feature = "robot")]
+            robot: robot::Robot::from_environment(),
+        };
+        if let Some(file) = begun.file {
+            player.take_up(ctx, &file);
+            player.transport.expect();
+        }
+        Ok(player)
+    }
+
+    /// Play a file from its beginning.
+    fn open(&mut self, ctx: &Context, path: &Path) {
+        self.load(ctx, path, 0.0, true);
+    }
+
+    fn load(&mut self, ctx: &Context, path: &Path, start: f64, play: bool) {
+        self.take_up(ctx, path);
+        self.transport.open(path, start, play, self.settings.loop_playback);
+    }
+
+    /// From here on it is about this file, and no longer about the one before.
+    fn take_up(&mut self, ctx: &Context, path: &Path) {
+        self.error = None;
+        if self.stopped.take().is_some() {
+            // what was heard of that one was to be heard of it again
+            self.hearing.forget();
+        }
+        self.trim = None;
+        self.past.clear();
+        self.timeline.reset();
+        self.peek.stop_hover();
+        self.peek.row([], [0, 0]);
+        self.clip = Some(Clip::new(path));
+        self.folder.read(ctx, path);
+        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            self.settings.last_folder = folder.to_string_lossy().into_owned();
+        }
+    }
+
+    /// Open the same clip again at the same place: Loop decides how it is queued in mpv.
+    fn reopen(&mut self) {
+        let Some(path) = self.clip.as_ref().filter(|_| self.transport.now().loaded).map(|c| c.path.clone()) else { return };
+        let now = self.transport.now();
+        let at = if now.ended { 0.0 } else { now.position };
+        self.open_again();
+        // subtitles added by hand would show in the first lap only
+        let looped = self.settings.loop_playback && self.clip.as_ref().is_some_and(|c| c.subtitles.is_none());
+        self.transport.open(&path, at, !now.paused || now.ended, looped);
+        self.transport.mpv.set_speed(now.speed);
+    }
+
+    /// The clip is about to be opened once more: it goes on sounding the same, and is asked for from now on.
+    fn open_again(&mut self) {
+        self.keep_sound();
+        if let Some(clip) = &mut self.clip {
+            clip.asked = Instant::now();
+        }
+    }
+
+    /// Nothing is open any more.
+    fn close(&mut self) {
+        self.error = None;
+        self.trim = None;
+        self.past.clear();
+        self.timeline.reset();
+        self.transport.close();
+        self.clip = None;
+        self.start.refresh();
+    }
+
+    /// The stretch is about to change: Ctrl+Z goes back to it as it is now.
+    fn keep_trim(&mut self) {
+        self.past.extend(self.trim.filter(|t| t.anchor.is_none()));
+    }
+
+    /// Give up the marked stretch.
+    fn end_trim(&mut self) {
+        self.keep_trim();
+        self.trim = None;
+    }
+
+    /// Whether there was anything to go back to.
+    fn undo_trim(&mut self) -> bool {
+        while let Some(trim) = self.past.pop() {
+            // a marker was caught and let go again
+            if self.trim != Some(trim) {
+                self.trim = Some(trim);
+                self.marked = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The same clip is about to be opened again: it is to sound as it does now.
+    fn keep_sound(&self) {
+        if let Some(clip) = self.clip.as_ref().filter(|c| !c.heard.is_empty()) {
+            self.hearing.keep(clip.heard.clone());
+        }
+    }
+
+    fn current(&self) -> Option<&Path> {
+        self.clip.as_ref().filter(|_| self.transport.now().loaded).map(|c| c.path.as_path())
+    }
+
+    fn add_subtitles(&mut self, path: &Path) {
+        let Some(clip) = &mut self.clip else { return };
+        clip.subtitles = Some(path.to_path_buf());
+        self.tell("Subtitles added");
+        let now = self.transport.now();
+        if self.transport.mpv.looped() {
+            self.open_plainly(if now.loaded { now.position } else { self.transport.began() });
+        } else if now.loaded {
+            self.show_subtitles();
+        }
+    }
+
+    /// The ones added by hand. mpv forgets them whenever the clip is opened again.
+    fn show_subtitles(&self) {
+        if let Some(path) = self.clip.as_ref().and_then(|c| c.subtitles.as_ref()) {
+            self.transport.mpv.command(&["sub-add", &path.to_string_lossy(), "select"]);
+        }
+    }
+
+    /// What has happened since the last frame. Also runs while the window is minimised, before every frame otherwise.
+    fn listen(&mut self, ctx: &Context) {
+        for event in self.transport.listen() {
+            match event {
+                mpv::Event::Loaded(tracks) => self.loaded(ctx, tracks),
+                mpv::Event::Seeked => {
+                    let state = self.transport.mpv.state();
+                    let first = self.clip.as_mut().is_some_and(|c| c.shown.replace(c.shown.unwrap_or_else(Instant::now)).is_none());
+                    // a recording that broke off: it says how long it is, but there is nothing in it
+                    if first && state.ended && !state.pictured {
+                        self.transport.close();
+                        self.end_trim();
+                        self.error = Some("No readable video".into());
+                    }
+                }
+                // what mpv can't queue as laps, it may still play
+                mpv::Event::Failed(_) if self.transport.mpv.looped() => self.open_plainly(self.transport.began()),
+                mpv::Event::Failed(why) => {
+                    self.error = Some(why);
+                    self.end_trim();
+                }
+            }
+        }
+        self.folder.poll();
+        self.tools.poll();
+        self.answers(ctx);
+        if let Some(file) = self.launches.try_iter().flatten().last() {
+            self.panel = None;
+            self.take_in(ctx, file);
+        }
+        self.work(ctx);
+        self.look_into(ctx);
+        for picture in self.peek.arrived().collect::<Vec<_>>() {
+            if self.start.wants(&picture) {
+                self.start.take(ctx, picture);
+            } else if self.clip.as_ref().is_some_and(|c| c.path == picture.path) {
+                self.timeline.take(ctx, picture);
+            }
+        }
+    }
+
+    fn loaded(&mut self, ctx: &Context, tracks: Vec<i64>) {
+        let state = self.transport.mpv.state();
+        // the length of such a file is unknown, and a lap of it one second
+        if self.transport.mpv.looped() && (state.duration - 1.0).abs() < 1e-6 {
+            return self.open_plainly(self.transport.began());
+        }
+        // one that failed before it may only just have said so
+        self.error = None;
+        // what can't be queued as laps starts over by mpv's own means, after a moment
+        let again = self.settings.loop_playback && !self.transport.mpv.looped();
+        self.transport.mpv.set("loop-file", if again { "inf" } else { "no" });
+        self.heard(tracks);
+        self.show_subtitles();
+        ctx.request_repaint();
+    }
+
+    /// Not as laps, whatever Loop says.
+    fn open_plainly(&mut self, at: f64) {
+        let Some(path) = self.clip.as_ref().map(|c| c.path.clone()) else { return };
+        let now = self.transport.now();
+        self.open_again();
+        self.transport.open(&path, at, !now.paused, false);
+        self.transport.mpv.set_speed(now.speed);
+    }
+
+    /// Find out about the clip what is going to be needed, each thing once and on a thread of its own.
+    fn look_into(&mut self, ctx: &Context) {
+        self.other.poll();
+        let (Some(clip), Some(tools)) = (&mut self.clip, self.tools.get()) else { return };
+        clip.keyframes.poll();
+        clip.facts.poll();
+        let now = self.transport.now();
+        if !now.loaded {
+            return;
+        }
+        if self.trim.is_some() {
+            let (tools, path, cancel) = (tools.clone(), clip.path.clone(), clip.reading.clone());
+            clip.keyframes.ask(ctx, move || recoder::keyframes(&tools, &path, &cancel));
+        }
+        // A recording that broke off doesn't say how long it is, and mpv only tells how far it has read. Most are Matroska
+        let settled = clip.shown.is_some_and(|at| at.elapsed() >= SCAN_AFTER);
+        let doubtful = self.transport.mpv.state().unsure || (settled && folder::is_matroska(&clip.path));
+        if self.trim.is_some() || self.panel.is_some() || doubtful || egui::Popup::is_any_open(ctx) {
+            let (tools, path, cancel) = (tools.clone(), clip.path.clone(), clip.reading.clone());
+            clip.facts.ask(ctx, move || panels::Facts::read(&tools, &path, &cancel));
+        }
+        if let Some(Ok(facts)) = clip.facts.get().filter(|_| doubtful && !self.transport.mpv.looped()) {
+            // ffprobe has read all of it by then
+            if facts.length() > now.duration + 1.0 {
+                self.transport.mpv.set_length(facts.length());
+                // so far only the sound of what was known of it has been read
+                clip.scan = None;
+                return ctx.request_repaint();
+            }
+        }
+        match (&mut clip.scan, clip.shown) {
+            (Some(scan), _) => {
+                if scan.poll() {
+                    self.sound_is_known();
+                    self.timeline.rise(ctx);
+                }
+            }
+            (None, Some(shown)) => {
+                if let Some(wait) = SCAN_AFTER.checked_sub(shown.elapsed()) {
+                    ctx.request_repaint_after(wait);
+                } else if now.duration > 0.0 {
+                    let (tools, path) = (tools.clone(), clip.path.clone());
+                    let scan = Scan::new(ctx, &tools, &path, self.places_to_scan(), now.duration);
+                    if let Some(clip) = &mut self.clip {
+                        clip.scan = Some(scan);
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Where a cut would really start, when that isn't the start marker: a lossless one starts at the keyframe before.
+    fn lead_in(&self) -> Option<f64> {
+        let trim = self.trim?;
+        let keyframes = self.clip.as_ref()?.keyframes.get()?;
+        if keyframes.times.is_empty() || (self.settings.exact_cut && keyframes.exact_possible()) {
+            return None;
+        }
+        Some(keyframes.lossless_start(trim.start)).filter(|at| *at < trim.start - 0.01)
+    }
+
+    /// Where a mark goes: at the playhead. A looped clip that has started over by itself since marking began was marked up
+    /// to its end, not back to its beginning.
+    fn mark_at(&mut self, now: &Now) -> f64 {
+        let marking = self.trim.is_some_and(|t| t.anchor.is_some());
+        if !marking || !self.transport.is_settled() {
+            // moved by hand
+            self.reached = now.position;
+        }
+        self.reached = self.reached.max(now.position);
+        if now.position < self.reached - 0.3 { now.duration } else { now.position }
+    }
+
+    /// Loop while trimming repeats just the stretch, except while something is held, when mpv would jump back under it.
+    fn loop_stretch(&mut self, held: bool) {
+        let state = self.transport.mpv.state();
+        let stretch = self.trim.filter(|t| t.anchor.is_none() && self.settings.loop_playback && !held);
+        let want = stretch.map(|t| {
+            // Stay in the lap it was set in while the playhead is still about there: a stretch up to the very end
+            // touches the next lap for a moment before mpv jumps back.
+            let lap = self.looping.filter(|(a, b, _)| (*a, *b) == (t.start, t.end)).map(|(.., lap)| lap);
+            let lap = lap.filter(|lap| (*lap..lap + t.end + 0.25).contains(&(state.lap + state.position)));
+            (t.start, t.end, lap.unwrap_or(state.lap))
+        });
+        if want != self.looping {
+            let (a, b) = want.map_or(("no".into(), "no".into()), |(a, b, lap)| (format!("{:.3}", lap + a), format!("{:.3}", lap + b)));
+            self.transport.mpv.set("ab-loop-a", &a);
+            self.transport.mpv.set("ab-loop-b", &b);
+            self.looping = want;
+        }
+        // mpv only turns back at the end of a stretch it was in
+        let now = self.transport.now();
+        if let Some((a, b, _)) = self.looping.filter(|_| self.marked && !now.paused && !self.transport.is_opening()) {
+            self.marked = false;
+            if !(a..b - 0.05).contains(&now.position) {
+                self.transport.seek(a);
+            }
+        }
+    }
+
+    fn toggle_loop(&mut self) {
+        self.settings.loop_playback = !self.settings.loop_playback;
+        self.marked = true;
+        self.reopen();
+    }
+
+    fn facts(&self, ctx: &Context, window: Rect) -> Facts {
+        ctx.input(|i| Facts {
+            now: i.time,
+            window,
+            pointer: i.pointer.hover_pos(),
+            down: i.pointer.any_down(),
+            since_click: i.time - self.clicked,
+            fullscreen: i.viewport().fullscreen.unwrap_or(false),
+            maximised: i.viewport().maximized.unwrap_or(false),
+            active: i.focused,
+            menu: false,
+        })
+    }
+
+    /// The left button on the picture. A click pauses, and starts again; the second press of a double-click goes
+    /// fullscreen, and playback doesn't notice.
+    fn click_picture(&mut self, ctx: &Context, picture: &Response, f: &Facts) {
+        let (pressed, at) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos()));
+        let Some(at) = at else { return };
+        if pressed {
+            // a quick one is over again by the time it is seen
+            let ours = (picture.is_pointer_button_down_on() || picture.clicked()) && !f.menu && !self.place.is_busy();
+            let double = input::double_click(self.native.preferences().double_click);
+            if self.clicks.press(f.now, at, ours, f.since_click, double) == Does::Double {
+                self.transport.unclick();
+                self.toggle_fullscreen(ctx, f);
+            }
+        }
+        if picture.clicked() && self.clicks.click(f.now, at) == Does::Click {
+            self.transport.click(f.now);
+        }
+    }
+
+    /// Something in the controls was pressed.
+    fn press(&mut self, ctx: &Context, press: Press, now: &Now, f: &Facts) {
+        match press {
+            Press::PlayPause => self.transport.play_pause(),
+            Press::Mute => self.transport.toggle_mute(),
+            Press::Volume(to) => {
+                self.transport.set_volume(to);
+                if now.muted {
+                    self.transport.toggle_mute();
+                }
+                self.wake.show_volume(f.now);
+            }
+            Press::NormalSpeed => self.transport.mpv.set_speed(1.0),
+            Press::Fullscreen => self.toggle_fullscreen(ctx, f),
+            Press::Minimise => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+            Press::Maximise => self.toggle_maximised(ctx, f),
+            Press::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Press::SetStart => self.mark_start(now, f.now),
+            Press::SetEnd => self.mark_end(now, f.now),
+            Press::Cancel => {
+                if !self.jobs.cancel_cut() {
+                    self.end_trim();
+                }
+            }
+            Press::Export => self.export(ctx, now, f.now),
+            Press::Copy => self.cut_and_copy(ctx, now, f.now),
+            Press::Cut => self.cut(ctx, now, f.now),
+        }
+    }
+
+    /// The timeline, the controls and the title over the picture. Returns whether something in them is held.
+    fn controls(&mut self, ui: &mut Ui, f: &Facts, up: Up, alphas: [f32; 3]) -> bool {
+        let ctx = ui.ctx().clone();
+        let [_, row, volume] = alphas;
+        let mut now = self.transport.now();
+        let at = chrome::layout(ui.painter(), f.window, &now);
+        let open = motion::fade(&ctx, Id::unique("trim-open"), self.trim.is_some(), 0.20, 0.11);
+        let mut press = None;
+
+        if row > 0.0 {
+            let floor = Rect::from_min_max(egui::pos2(f.window.left(), f.window.bottom() - chrome::ROW), f.window.max);
+            // the row's own ground: a click beside a button is no click on the picture
+            ui.interact(floor, Id::unique("row"), input::GROUND);
+            let mut part = faded(ui, f.window, row);
+            self.timeline(&mut part, f, &at, open);
+            now = self.transport.now();
+            let trimming = open > 0.5 && self.trim.is_some();
+            press = if trimming {
+                let trim = self.trim.unwrap_or(Trim::rest_of(0.0, now.duration));
+                if f.now < self.too_short {
+                    ctx.request_repaint_after(Duration::from_secs_f64(self.too_short - f.now + 0.001));
+                }
+                let marks = Marks {
+                    trim: &trim,
+                    lead_in: self.lead_in(),
+                    too_short: f.now < self.too_short,
+                    cutting: self.jobs.cutting(),
+                    can_copy: true,
+                    scrubbing: self.timeline.is_held(),
+                };
+                chrome::trim_row(&mut part, f.window, &now, &marks)
+            } else {
+                chrome::row(&mut part, &at, &now, self.timeline.is_held())
+            };
+        }
+        // the trim row has no room for it
+        let alone = !up.row;
+        if volume > 0.0 && self.trim.is_none() {
+            let changing = motion::fade(&ctx, Id::unique("volume-number"), self.wake.is_volume_shown(f.now), 0.08, 0.20);
+            let mut part = faded(ui, f.window, volume);
+            press = chrome::volume(&mut part, &at, &now, alone, changing, self.glass()).or(press);
+        }
+        if row > 0.0 && self.trim.is_none() && open <= 0.5 {
+            press = chrome::fullscreen(&mut faded(ui, f.window, row), &at, f.fullscreen).or(press);
+        }
+        if let Some(press) = press {
+            self.press(&ctx, press, &now, f);
+        }
+        self.timeline.is_held()
+    }
+
+    fn timeline(&mut self, ui: &mut Ui, f: &Facts, at: &Layout, open: f32) {
+        let Some(clip) = &self.clip else { return };
+        let now = self.transport.now();
+        let size = self.transport.mpv.state().size.unwrap_or([16.0, 9.0]);
+        let lead_in = self.lead_in();
+        let view = timeline::View {
+            path: &clip.path,
+            now,
+            ridge: clip.scan.as_ref().and_then(|s| s.ridge.as_ref()),
+            trim: self.trim,
+            lead_in,
+            // a cut that can start on any frame needs no keyframes to snap to
+            keyframes: clip.keyframes.get().filter(|k| !(self.settings.exact_cut && k.exact_possible())).map_or(&[], |k| &k.times),
+            shape: (size[0] / size[1].max(1.0)).clamp(0.3, 4.0) as f32,
+        };
+        let was_held = self.timeline.is_marker_held();
+        let does = self.timeline.show(ui, &view, &timeline::Place { rest: at.rest, strip: at.strip, whole: at.whole, open, foot: f.window.bottom() }, &self.peek);
+        if !was_held && self.timeline.is_marker_held() {
+            self.keep_trim();
+        }
+        match (does, &mut self.trim) {
+            (timeline::Does::Seek(to), _) => {
+                self.marked = false;
+                self.transport.seek(to);
+            }
+            (timeline::Does::Start(to), Some(trim)) => {
+                trim.set_start(to);
+                let to = trim.start;
+                self.transport.seek(to);
+            }
+            (timeline::Does::End(to), Some(trim)) => {
+                trim.set_end(to, now.duration);
+                let to = trim.end;
+                self.transport.seek(to);
+            }
+            _ => {}
+        }
+        if was_held && !self.timeline.is_marker_held() {
+            self.marked = true;
+        }
+    }
+
+    fn draw_title(&mut self, ui: &mut Ui, f: &Facts, alpha: f32) {
+        let strip = f.window.with_max_y(f.window.top() + chrome::TITLE);
+        let mut part = faded(ui, f.window, alpha);
+        let place = self.clip.as_ref().and_then(|c| self.folder.place(&c.path)).filter(|(_, of)| *of > 1);
+        let title = chrome::Title {
+            name: self.clip.as_ref().map_or("", |c| c.name.as_str()),
+            place,
+            active: f.active,
+            maximised: f.maximised,
+            buttons: self.has_buttons(f),
+            until: self.sheet.filter(|sheet| sheet.top() < strip.bottom()).map_or(f32::INFINITY, |sheet| sheet.left()),
+        };
+        if let Some(press) = chrome::title(&mut part, strip, &title) {
+            let now = self.transport.now();
+            self.press(&ui.ctx().clone(), press, &now, f);
+        }
+    }
+
+    /// Write the settings down a second after the last change, not at every step of a slider.
+    fn remember(&mut self, ctx: &Context) {
+        let volume = self.transport.now().volume.round();
+        if self.settings.volume != volume {
+            self.settings.volume = volume;
+        }
+        if self.settings == self.saved {
+            self.changed = None;
+            return;
+        }
+        let changed = *self.changed.get_or_insert_with(Instant::now);
+        match Duration::from_secs(1).checked_sub(changed.elapsed()) {
+            Some(wait) => ctx.request_repaint_after(wait),
+            None => self.save_settings(),
+        }
+    }
+
+    /// Menus and dialogs are see-through, unless whoever sits here needs more contrast than that.
+    fn glass(&self) -> bool {
+        self.settings.glass && !self.native.preferences().high_contrast
+    }
+
+    fn save_uploads(&mut self) {
+        self.uploads_unsaved = !settings::save_uploads(&self.shared);
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.save();
+        self.saved = self.settings.clone();
+        self.changed = None;
+    }
+}
+
+/// A part of the window's surface that comes and goes as one.
+fn faded(ui: &mut Ui, rect: Rect, alpha: f32) -> Ui {
+    let mut part = ui.new_child(UiBuilder::new().max_rect(rect));
+    part.set_opacity(alpha);
+    part
+}
+
+impl eframe::App for Player {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
+        #[cfg(feature = "robot")]
+        self.play_robot(ctx, raw);
+        self.place.release_after_drag(ctx, raw);
+    }
+
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.listen(ctx);
+        self.may_close(ctx);
+        self.tell_windows(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if std::mem::take(&mut self.fresh) {
+            self.transport.mpv.await_picture(FIRST_PICTURE);
+            self.scene.redraw();
+            ctx.request_repaint();
+        } else if std::mem::take(&mut self.bare) {
+            if let Err(why) = self.transport.mpv.attach() {
+                self.error = Some(why);
+            }
+        }
+        motion::set_reduced(&ctx, !self.native.preferences().animations);
+        let shape = self.transport.mpv.state().size.filter(|_| self.clip.is_some());
+        self.native.clip_shape(shape.map(|[w, h]| w / h));
+        let f = Facts { menu: egui::Popup::is_any_open(&ctx), ..self.facts(&ctx, ui.max_rect()) };
+        self.name_window(&ctx);
+        self.take_drop(&ctx);
+        if !f.menu && self.panel.is_none() {
+            self.keys(&ctx, &f);
+        }
+
+        let picture = ui.interact(f.window, Id::unique("picture"), input::GROUND);
+        ui.painter().add(self.scene.video(f.window));
+        self.click_picture(&ctx, &picture, &f);
+
+        // who is up
+        let now = self.transport.now();
+        let idle = self.clip.is_none() || self.error.is_some();
+        self.wake.pointer(f.now, f.pointer, now.paused || now.ended);
+        self.place.watch(&f, &mut self.wake);
+        let on_controls = [("row", 0.0), ("title-strip", 0.0), ("timeline", 0.0), ("whole-clip", 0.0)].iter().any(|(id, _)| ctx.read_response(Id::unique(*id)).is_some_and(|r| r.contains_pointer()));
+        // nothing but sound: no picture they could cover
+        let blind = self.transport.is_settled() && !self.transport.mpv.state().pictured;
+        let busy = on_controls || self.timeline.is_held() || f.menu || self.panel.is_some() || blind;
+        let up = self.wake.up(f.now, Reasons { busy, trimming: self.trim.is_some() });
+        let up = if idle { Up { title: true, row: false, volume: false } } else { up };
+        if !up.title {
+            // Space must not press a button that nobody can see
+            ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+        }
+        let alpha = |name: &str, on: bool| motion::fade(&ctx, Id::unique(name), on, COME, GO);
+        let alphas = [alpha("title-up", up.title), alpha("row-up", up.row && now.loaded), alpha("volume-up", up.volume && now.loaded)];
+        if let Some(wait) = self.wake.next_change(f.now) {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait + 0.001));
+        }
+        let covered = alphas.iter().any(|a| *a > 0.0) || self.panel.is_some() || f.menu || self.has_notices();
+        let pressed = f.down && ctx.input(|i| i.pointer.button_down(PointerButton::Primary)) && picture.is_pointer_button_down_on();
+        let frozen = self.transport.is_frozen();
+        self.scene.begin(Wants {
+            on: true,
+            keep: covered || pressed || self.transport.is_opening() || frozen || self.stopped.is_some(),
+            hold: frozen || self.stopped.is_some(),
+            blank: idle && !self.transport.is_opening(),
+            ambient: ctx.animate_bool_with_time(Id::unique("ambient"), self.settings.ambient && !idle, 0.4),
+            playing: now.loaded && !now.paused && !now.ended,
+            video: self.transport.mpv.state().size.map(|s| s.map(|v| v.round() as i32)),
+            settled: now.loaded && !self.transport.is_opening(),
+        });
+
+        // over the picture
+        let height = f.window.height();
+        let glass = self.glass();
+        let trimming = motion::fade(&ctx, Id::unique("trim-shade"), self.trim.is_some(), 0.20, 0.11);
+        if !idle && alphas[0] > 0.0 {
+            let shade = f.window.with_max_y(f.window.top() + (0.30 * height).clamp(108.0, 190.0));
+            self.scene.shade(ui.painter(), shade, true, alphas[0], glass);
+        }
+        if !idle && alphas[1] > 0.0 {
+            let tall = egui::lerp((0.30 * height).clamp(120.0, 190.0)..=220f32.min(0.7 * height), trimming);
+            self.scene.shade(ui.painter(), f.window.with_min_y(f.window.bottom() - tall), false, alphas[1], glass);
+        }
+        let mut held = self.glide.is_some_and(|g| g.moving);
+        if blind && now.loaded && !idle {
+            let at = egui::pos2(f.window.center().x, f.window.top() + 0.45 * height);
+            ui.painter().text(at, egui::Align2::CENTER_CENTER, "Audio only", theme::text(14.0), theme::T2);
+        }
+        if idle {
+            self.start_screen(ui, &f);
+        } else if now.loaded {
+            held |= self.controls(ui, &f, up, alphas);
+        }
+        self.dim(ui, &f);
+        self.title_strip(ui, &f, alphas[0]);
+        self.context_menu(&ctx, &picture, &f);
+
+        if let Some(trim) = self.trim.filter(|t| t.anchor.is_some()) {
+            let now = self.transport.now();
+            let at = self.mark_at(&now);
+            let mut trim = trim;
+            trim.follow(at, now.duration);
+            self.trim = Some(trim);
+        }
+        self.loop_stretch(held);
+        self.transport.run(&ctx, held);
+
+        self.dialogs(&ctx, &f);
+        self.notices(&ctx, &f, alphas[0]);
+        self.drop_target(&ctx, &f);
+        self.clicked = ctx.input(|i| i.time - f64::from(i.pointer.time_since_last_click()));
+        // Only while this is the window in use: kept on top of another, the pointer would vanish whenever it rests here.
+        if !idle && !up.title && f.active && f.pointer.is_some() && !self.has_offers() {
+            ctx.set_cursor_icon(CursorIcon::None);
+        }
+        self.remember(&ctx);
+    }
+
+    fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
+        #[cfg(feature = "robot")]
+        if let Some(robot) = &mut self.robot {
+            robot.read(output);
+            robot.look.take().into_iter().for_each(|path| robot::write_look(ctx, output, &path));
+        }
+        self.scene.glaze(ctx, &mut output.shapes);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.closing.store(true, Ordering::Release);
+        self.transport.mpv.set_paused(true);
+        if let Some(place) = self.native.place() {
+            self.settings.window = place.to_string();
+        }
+        self.save_settings();
+        self.finish_jobs();
+        if self.uploads_unsaved {
+            self.save_uploads();
+        }
+        self.transport.mpv.free_renderer();
+        if let Some(gl) = gl {
+            self.scene.destroy(gl);
+        }
+    }
+}

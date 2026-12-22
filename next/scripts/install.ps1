@@ -1,0 +1,109 @@
+# Installs the release build for the current user and registers it with Windows as a video player. Every name is its own, so it
+# lives beside the original Mvp. Windows does not let an app make itself the default: this lists Mvp Next under
+# Settings > Apps > Default apps and opens that page, where "Set default" finishes the job. -Update leaves that page closed.
+# -Uninstall, which Settings > Apps > Installed apps runs, takes everything back except the user's settings.
+param([string]$Source, [switch]$Update, [switch]$Uninstall)
+$ErrorActionPreference = 'Stop'
+
+$name = 'Mvp Next'
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp-next'
+$exe = Join-Path $dest 'mvp-next.exe'
+$script = Join-Path $dest 'install.ps1'
+$shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.lnk"
+$shell = New-Object -ComObject WScript.Shell
+
+$classes = 'HKCU:\Software\Classes'
+$progId = 'mvp-next.video'
+$app = "$classes\Applications\mvp-next.exe"
+$own = 'HKCU:\Software\mvp-next'
+$registered = 'HKCU:\Software\RegisteredApplications'
+$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\mvp-next'
+
+# keep in step with recoder::VIDEO_SUFFIXES
+$extensions = '.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.wmv', '.flv', '.mpg', '.mpeg', '.ts', '.m2ts', '.mts', '.3gp', '.ogv', '.vob'
+
+# Creates the key only when missing: New-Item -Force on an existing registry key would wipe what is under it.
+function Write-RegValue([string]$Key, [string]$Name, $Value, [string]$Type = 'String') {
+    if (-not (Test-Path $Key)) { New-Item -Path $Key -Force | Out-Null }
+    New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+
+# A running player keeps its files from being overwritten, but not from being renamed. The new file is complete before the old
+# one steps aside.
+function Install-File([string]$From, [string]$To) {
+    Copy-Item -LiteralPath $From -Destination "$To.new" -Force
+    if (Test-Path -LiteralPath $To) { Move-Item -LiteralPath $To -Destination "$To.$([DateTime]::Now.Ticks).old" }
+    Move-Item -LiteralPath "$To.new" -Destination $To
+}
+
+# Explorer keeps its own list of what opens what.
+function Send-AssociationsChanged {
+    Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, int f, System.IntPtr a, System.IntPtr b);'
+    [Win32.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+}
+
+if ($Uninstall) {
+    # 0x35: Retry and Cancel with a warning sign, 4: Retry
+    while (Get-Process -Name 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
+        if ($shell.Popup("Close $name first", 0, $name, 0x35) -ne 4) { exit 1 }
+    }
+    # a folder in use can't go, and Windows may have started this in it
+    Set-Location $env:TEMP
+    # one that was deleted by hand is still registered
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match '^(mvp-next\.exe|libmpv-2\.dll)(\.\d+\.old|\.new)?$' | Remove-Item -Force
+    Remove-Item -LiteralPath $shortcut -ErrorAction SilentlyContinue
+    foreach ($ext in $extensions) { Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name $progId -ErrorAction SilentlyContinue }
+    Remove-ItemProperty -Path $registered -Name 'mvp-next' -ErrorAction SilentlyContinue
+    # the entry goes last, so that what failed can be tried again
+    Remove-Item -Path "$classes\$progId", $app, $own, $entry -Recurse -Force -ErrorAction SilentlyContinue
+    Send-AssociationsChanged
+    Get-ChildItem -LiteralPath $dest -File -Filter 'install.ps1*' | Remove-Item -Force
+    # anything the user put there stays
+    if (-not (Get-ChildItem -LiteralPath $dest -Force)) { Remove-Item -LiteralPath $dest }
+    Write-Host "Removed $name. The settings stay in $(Join-Path $env:APPDATA $name)."
+    exit
+}
+
+if (-not $Source) { $Source = Join-Path $PSScriptRoot '..\target\release' }
+# a missing file ends the script here, before anything has changed
+$files = 'mvp-next.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) }
+if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
+foreach ($file in $files) { Install-File $file.FullName (Join-Path $dest $file.Name) }
+Install-File $PSCommandPath $script
+# those of a player that is still running go next time
+Get-ChildItem -LiteralPath $dest -File -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+
+$open = '"' + $exe + '" "%1"'
+Write-RegValue "$classes\$progId" '(default)' 'Video file'
+Write-RegValue "$classes\$progId\DefaultIcon" '(default)' ('"' + $exe + '",0')
+Write-RegValue "$classes\$progId\shell\open\command" '(default)' $open
+Write-RegValue $app 'FriendlyAppName' $name
+Write-RegValue "$app\shell\open\command" '(default)' $open
+Write-RegValue "$own\Capabilities" 'ApplicationName' $name
+Write-RegValue "$own\Capabilities" 'ApplicationDescription' 'Minimal, lightweight video player'
+foreach ($ext in $extensions) {
+    Write-RegValue "$classes\$ext\OpenWithProgids" $progId ''
+    Write-RegValue "$app\SupportedTypes" $ext ''
+    Write-RegValue "$own\Capabilities\FileAssociations" $ext $progId
+}
+# shell::open_default_apps opens the settings page by this name
+Write-RegValue $registered 'mvp-next' 'Software\mvp-next\Capabilities'
+Send-AssociationsChanged
+
+$link = $shell.CreateShortcut($shortcut)
+$link.TargetPath = $exe
+$link.WorkingDirectory = $dest
+$link.Save()
+
+Write-RegValue $entry 'DisplayName' $name
+Write-RegValue $entry 'DisplayIcon' $exe
+Write-RegValue $entry 'DisplayVersion' (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+Write-RegValue $entry 'InstallLocation' $dest
+Write-RegValue $entry 'UninstallString' "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Uninstall"
+Write-RegValue $entry 'EstimatedSize' ([int](($files | Measure-Object -Property Length -Sum).Sum / 1KB)) 'DWord'
+foreach ($no in 'NoModify', 'NoRepair') { Write-RegValue $entry $no 1 'DWord' }
+
+Write-Host "Installed to $dest, registered $($extensions.Count) video types, added $name to the Start menu."
+if (Get-ChildItem -LiteralPath $dest -File -Filter '*.old') { Write-Host "Restart $name to use the new version." }
+if (-not $Update) { Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp-next' }

@@ -1,0 +1,335 @@
+//! Which of a clip's audio tracks are heard.
+//!
+//! A film's tracks are translations: one is heard. A recorder's are parts, the game, the microphone, everyone's voice,
+//! and are meant to be heard together, where other programs only play the first. But some recorders put the finished mix
+//! on that first track, and with it everything would be heard twice. The names say which it is, or the sound itself.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::Player;
+use crate::mpv::{Choose, Kind, Track};
+use crate::scan::Scan;
+
+/// What there is to choose from: a name, and mpv's numbers of the tracks behind it.
+pub struct Choice {
+    pub name: String,
+    pub tracks: Vec<i64>,
+}
+
+/// What is heard of a clip, for whatever is made from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    /// among the audio tracks, counted from 0, as ffmpeg does
+    pub places: Vec<usize>,
+    /// "Game + Mic"; None where there is only one to hear
+    pub names: Option<String>,
+}
+
+impl Default for Heard {
+    /// The first track, which is what anything plays that isn't told otherwise.
+    fn default() -> Heard {
+        Heard { places: vec![0], names: None }
+    }
+}
+
+/// What is heard of a clip unless something else is chosen. mpv's thread asks as it opens a file, so that playback starts
+/// with the right tracks.
+#[derive(Default)]
+struct Taste {
+    /// the parts of a recording together, not just the first
+    together: bool,
+    /// Recorders whose first track turned out to be a mix of the others, or not, by the names of their tracks: the next
+    /// clip is then right from its first moment.
+    mixes: HashMap<String, bool>,
+    /// to be heard once more, as a clip is opened again
+    again: Option<Vec<i64>>,
+}
+
+impl Taste {
+    fn first_is_a_mix(&self, tracks: &[&Track]) -> bool {
+        self.mixes.get(&signature(tracks)).copied().unwrap_or_else(|| {
+            let first = plain(&tracks[0].title).to_lowercase();
+            // OBS calls them Track1 and so on, and by default records everything on each
+            ["all", "mix", "master", "everything"].iter().any(|word| first.split_whitespace().any(|w| w == *word)) || first.starts_with("track")
+        })
+    }
+
+    /// Several tracks to be mixed; or none, when mpv is to choose one.
+    fn usual(&self, audio: &[&Track]) -> Vec<i64> {
+        let together = self.together && is_recorded(audio) && !self.first_is_a_mix(audio);
+        if together { audio.iter().map(|t| t.id).collect() } else { Vec::new() }
+    }
+}
+
+/// The taste, shared by the window's thread and mpv's.
+#[derive(Clone, Default)]
+pub struct Hearing(Arc<Mutex<Taste>>);
+
+impl Hearing {
+    pub fn new(together: bool) -> Hearing {
+        Hearing(Arc::new(Mutex::new(Taste { together, ..Taste::default() })))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Taste> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the tracks of a recording are heard together from now on.
+    pub fn together(&self, on: bool) {
+        self.lock().together = on;
+    }
+
+    /// The clip that is opened next is the one that is open: what is heard of it stays.
+    pub fn keep(&self, heard: Vec<i64>) {
+        self.lock().again = Some(heard);
+    }
+
+    /// It is another clip after all.
+    pub fn forget(&self) {
+        self.lock().again = None;
+    }
+
+    /// The answer for mpv's thread.
+    pub fn choose(&self) -> Choose {
+        let taste = self.clone();
+        Box::new(move |tracks| {
+            let mut taste = taste.lock();
+            let audio = audio(tracks);
+            let known = |again: &Vec<i64>| again.iter().all(|id| audio.iter().any(|t| t.id == *id));
+            taste.again.take().filter(known).unwrap_or_else(|| taste.usual(&audio))
+        })
+    }
+}
+
+fn audio(tracks: &[Track]) -> Vec<&Track> {
+    tracks.iter().filter(|t| t.kind == Kind::Audio).collect()
+}
+
+fn signature(tracks: &[&Track]) -> String {
+    // people come and go between recordings; what they are recorded by stays
+    tracks.iter().map(|t| plain(&t.title)).collect::<Vec<_>>().join("|")
+}
+
+/// "591075204185456641:voice", as Discord calls it, is a voice.
+fn plain(title: &str) -> String {
+    let title = title.trim();
+    let title = title.split_once(':').filter(|(number, _)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).map_or(title, |(_, rest)| rest);
+    title.replace('_', " ").trim().to_owned()
+}
+
+/// Names for tracks of one kind, in their order. Several of the same name are numbered.
+pub fn names<'a>(tracks: impl Iterator<Item = &'a Track>) -> Vec<String> {
+    let name = |(i, track): (usize, &Track)| {
+        let mut name = plain(&track.title);
+        if let Some(first) = name.chars().next().filter(|c| c.is_lowercase()) {
+            name.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        }
+        if let Some(number) = name.strip_prefix("Track").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            name = format!("Track {number}");
+        }
+        match (name.is_empty(), track.language.as_str()) {
+            (true, "") => format!("Track {}", i + 1),
+            (true, language) => language.to_uppercase(),
+            (false, "") => name,
+            (false, language) => format!("{name} ({})", language.to_uppercase()),
+        }
+    };
+    let names: Vec<String> = tracks.enumerate().map(name).collect();
+    let numbered = |(i, name): (usize, &String)| {
+        let same = |names: &[String]| names.iter().filter(|n| *n == name).count();
+        if same(&names) > 1 { format!("{name} {}", same(&names[..i]) + 1) } else { name.clone() }
+    };
+    names.iter().enumerate().map(numbered).collect()
+}
+
+/// Parts of one recording rather than the same film in several languages?
+fn is_recorded(audio: &[&Track]) -> bool {
+    audio.len() > 1 && audio.iter().all(|t| t.language.is_empty())
+}
+
+fn choices(audio: &[&Track], first_is_a_mix: bool) -> Vec<Choice> {
+    let all = Choice { name: "All".into(), tracks: audio.iter().map(|t| t.id).collect() };
+    let single = audio.iter().zip(names(audio.iter().copied())).map(|(t, name)| Choice { name, tracks: vec![t.id] });
+    // Discord adds a copy of the mix under another name
+    let single = single.filter(|choice| !choice.name.ends_with(" copy"));
+    let together = is_recorded(audio) && !first_is_a_mix;
+    together.then_some(all).into_iter().chain(single).collect()
+}
+
+impl Player {
+    /// What of the open clip can be heard, the usual first.
+    pub(super) fn audio_choices(&self) -> Vec<Choice> {
+        let state = self.transport.mpv.state();
+        let audio = audio(&state.tracks);
+        if audio.is_empty() {
+            return Vec::new();
+        }
+        choices(&audio, self.hearing.lock().first_is_a_mix(&audio))
+    }
+
+    /// The clip has opened, and these are the tracks that are heard.
+    pub(super) fn heard(&mut self, tracks: Vec<i64>) {
+        let recorded = is_recorded(&audio(&self.transport.mpv.state().tracks));
+        if let Some(clip) = &mut self.clip {
+            (clip.heard, clip.recorded) = (tracks, recorded);
+        }
+    }
+
+    /// One track, or several mixed together.
+    fn hear(&mut self, tracks: Vec<i64>) {
+        let Some(clip) = self.clip.as_mut().filter(|c| c.heard != tracks) else { return };
+        self.transport.mpv.hear(&tracks);
+        clip.heard = tracks;
+        let heard = self.heard_places();
+        if let Some(clip) = &mut self.clip {
+            // the ridge shows what is heard
+            clip.scan.take_if(|scan| !scan.show(&heard));
+            self.timeline.forget_ridge();
+        }
+    }
+
+    /// The setting has changed. The clip that is open follows it too, unless there is nothing to choose there.
+    pub(super) fn hear_all(&mut self, together: bool) {
+        self.hearing.together(together);
+        // all of them first, then one after another
+        let mut choices = self.audio_choices();
+        if choices.len() > 1 && choices[0].tracks.len() > 1 {
+            self.hear(choices.swap_remove(usize::from(!together)).tracks);
+        }
+    }
+
+    pub(super) fn hear_and_say(&mut self, choice: Choice, now: f64) {
+        if let Some(clip) = &mut self.clip {
+            clip.picked = true;
+        }
+        let several = choice.tracks.len() > 1;
+        if several || self.audio_choices().iter().any(|c| c.tracks.len() > 1) {
+            self.settings.hear_all = several;
+            self.hearing.together(several);
+        }
+        self.hear(choice.tracks);
+        self.say(choice.name, now);
+    }
+
+    /// The next of the choices, by key.
+    pub(super) fn next_audio(&mut self, now: f64) {
+        let mut choices = self.audio_choices();
+        if choices.len() < 2 {
+            return self.say(if choices.is_empty() { "No audio" } else { "One audio track" }.into(), now);
+        }
+        let heard = self.clip.as_ref().map(|c| c.heard.as_slice()).unwrap_or_default();
+        let next = choices.iter().position(|c| c.tracks == heard).map_or(0, |i| (i + 1) % choices.len());
+        self.hear_and_say(choices.swap_remove(next), now);
+    }
+
+    /// The heard tracks as ffmpeg counts them: among the audio tracks, from 0.
+    pub(super) fn heard_places(&self) -> Vec<usize> {
+        let state = self.transport.mpv.state();
+        let heard = self.clip.as_ref().map(|c| c.heard.as_slice()).unwrap_or_default();
+        audio(&state.tracks).iter().enumerate().filter(|(_, t)| heard.contains(&t.id)).map(|(i, _)| i).collect()
+    }
+
+    pub(super) fn heard_now(&self) -> Heard {
+        let places = self.heard_places();
+        let state = self.transport.mpv.state();
+        let names = names(audio(&state.tracks).into_iter());
+        let heard = places.iter().filter_map(|i| names.get(*i).cloned()).collect::<Vec<_>>();
+        let names = match heard.len() {
+            0 => None,
+            _ if names.len() < 2 => None,
+            1..=3 => Some(heard.join(" + ")),
+            n => Some(format!("{n} tracks")),
+        };
+        Heard { places, names }
+    }
+
+    /// The tracks whose sound is worth reading: all of a recording, of a film just the one that is heard.
+    pub(super) fn places_to_scan(&self) -> Vec<usize> {
+        let count = audio(&self.transport.mpv.state().tracks).len();
+        if self.clip.as_ref().is_some_and(|c| c.recorded) && count <= recoder::MOST_TRACKS {
+            (0..count).collect()
+        } else {
+            self.heard_places()
+        }
+    }
+
+    /// The clip's sound has been read: draw it, and correct what was guessed from the names.
+    pub(super) fn sound_is_known(&mut self) {
+        let in_first = self.clip.as_ref().and_then(|c| c.scan.as_ref()).and_then(Scan::in_first);
+        let picked = self.clip.as_ref().is_none_or(|c| c.picked || !c.recorded);
+        if let Some(in_first) = in_first.filter(|_| !picked) {
+            let state = self.transport.mpv.state();
+            let audio = audio(&state.tracks);
+            let usual = {
+                let mut taste = self.hearing.lock();
+                taste.mixes.insert(signature(&audio), in_first > 0.5);
+                taste.usual(&audio)
+            };
+            let one = || audio.iter().find(|t| t.selected).or(audio.first()).map(|t| t.id).into_iter().collect();
+            self.hear(if usual.is_empty() { one() } else { usual });
+        }
+        let heard = self.heard_places();
+        if let Some(scan) = self.clip.as_mut().and_then(|c| c.scan.as_mut()) {
+            scan.show(&heard);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recording(titles: &[&str]) -> Vec<Track> {
+        let track = |(i, title): (usize, &&str)| Track { kind: Kind::Audio, id: i as i64 + 1, title: (*title).into(), language: String::new(), selected: i == 0 };
+        titles.iter().enumerate().map(track).collect()
+    }
+
+    fn offered(tracks: &[Track], taste: &Taste) -> Vec<String> {
+        let tracks = audio(tracks);
+        choices(&tracks, taste.first_is_a_mix(&tracks)).into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn a_discord_clip_starts_with_its_mix() {
+        let clip = recording(&["0:all", "0:application", "0:soundboard", "591075204185456641:voice", "858100775523319839:voice", "0:all_copy"]);
+        assert_eq!(offered(&clip, &Taste::default()), ["All", "Application", "Soundboard", "Voice 1", "Voice 2"]);
+        assert_eq!(choices(&audio(&clip), true)[0].tracks, [1], "the mix alone, not everything twice");
+        assert!(Taste { together: true, ..Taste::default() }.usual(&audio(&clip)).is_empty(), "mpv takes the first by itself");
+    }
+
+    #[test]
+    fn separate_parts_can_be_heard_together() {
+        let mut taste = Taste { together: true, ..Taste::default() };
+        assert_eq!(offered(&recording(&["", ""]), &taste), ["All", "Track 1", "Track 2"]);
+        assert_eq!(offered(&recording(&["Game", "Mic"]), &taste), ["All", "Game", "Mic"]);
+        // OBS: the same on every track, until the sound itself says otherwise
+        let obs = recording(&["Track1", "Track2"]);
+        assert_eq!(offered(&obs, &taste), ["Track 1", "Track 2"]);
+        taste.mixes.insert(signature(&audio(&obs)), false);
+        assert_eq!(offered(&obs, &taste), ["All", "Track 1", "Track 2"]);
+        assert_eq!(taste.usual(&audio(&obs)), [1, 2]);
+        taste.together = false;
+        assert!(taste.usual(&audio(&obs)).is_empty());
+    }
+
+    #[test]
+    fn a_film_has_languages() {
+        let mut film = recording(&["Commentary", "", ""]);
+        (film[0].language, film[1].language, film[2].language) = ("eng".into(), "eng".into(), "deu".into());
+        assert_eq!(offered(&film, &Taste::default()), ["Commentary (ENG)", "ENG", "DEU"]);
+        assert!(Taste { together: true, ..Taste::default() }.usual(&audio(&film)).is_empty(), "never several languages at once");
+    }
+
+    #[test]
+    fn a_clip_opened_again_sounds_as_before() {
+        let hearing = Hearing::new(true);
+        let clip = recording(&["Game", "Mic"]);
+        hearing.keep(vec![2]);
+        let choose = hearing.choose();
+        assert_eq!(choose(&clip), [2]);
+        assert_eq!(choose(&clip), [1, 2], "only that once");
+        hearing.keep(vec![7]);
+        assert_eq!(choose(&clip), [1, 2], "not in a clip without that track");
+    }
+}

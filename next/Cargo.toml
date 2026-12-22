@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["recoder", "player"]
+
+# The player is small next to libmpv; what counts is how quickly it starts and how little it does per frame.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

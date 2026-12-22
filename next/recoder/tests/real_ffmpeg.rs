@@ -1,0 +1,733 @@
+//! Runs the real thing on small clips it makes itself. Uses RECODER_TEST_FFMPEG_DIR (a folder with ffmpeg and ffprobe) if
+//! set, else whatever `find_tools` finds. Skips, with a note, when there is no ffmpeg.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use recoder::{
+    convert, count_tracks, cut, cut_file_name, find_tools, fit, grab_frame, keyframes, keyframes_near, list_encoders, plan_fit, probe, probe_hardware, Canceller, CodecKey, ConvertOptions,
+    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, ToolSource, Tools,
+};
+
+const DAMAGED: &str = "File is damaged or incomplete";
+
+fn tools() -> Option<Tools> {
+    let tools = match std::env::var_os("RECODER_TEST_FFMPEG_DIR") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            let exe = |n: &str| dir.join(if cfg!(windows) { format!("{n}.exe") } else { n.to_string() });
+            Tools { ffmpeg: Some(exe("ffmpeg")), ffprobe: Some(exe("ffprobe")), source: ToolSource::System }
+        }
+        None => find_tools(),
+    };
+    if tools.ffmpeg.is_none() {
+        eprintln!("skipped: no ffmpeg found");
+    }
+    tools.ffmpeg.is_some().then_some(tools)
+}
+
+/// A folder of its own for one test, gone again at the end.
+struct Room {
+    folder: PathBuf,
+    tools: Tools,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// A test picture that carries its own frame number: ten bars at the top, white for 1 and black for 0.
+fn numbered(rate: &str, seconds: u32) -> String {
+    let bars = format!("color=black:s=320x40:r={rate}:d={seconds},format=gray,geq=lum='if(bitand(N,pow(2,floor(X/32))),235,16)'");
+    format!("testsrc2=s=320x180:r={rate}:d={seconds}[picture];{bars}[bars];[picture][bars]overlay")
+}
+
+impl Room {
+    fn new(name: &str) -> Option<Room> {
+        let tools = tools()?;
+        let folder = std::env::temp_dir().join(format!("recoder-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        Some(Room { folder, tools })
+    }
+
+    fn ffmpeg(&self) -> Command {
+        let mut ffmpeg = Command::new(self.tools.ffmpeg.as_ref().unwrap());
+        ffmpeg.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        ffmpeg
+    }
+
+    /// Make a clip from ffmpeg's own pictures and sounds, which are given as `inputs`.
+    fn make(&self, name: &str, inputs: &[&str], arguments: &[&str]) -> PathBuf {
+        let path = self.folder.join(name);
+        let mut ffmpeg = self.ffmpeg();
+        for input in inputs {
+            ffmpeg.args(["-f", "lavfi", "-i", input]);
+        }
+        for n in 0..inputs.len() {
+            ffmpeg.args(["-map", &n.to_string()]);
+        }
+        let made = ffmpeg.args(arguments).arg(&path).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        path
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn probe(&self, path: &Path) -> MediaInfo {
+        probe(&self.tools, path).unwrap()
+    }
+
+    /// Every frame, upright, at this size. The file must decode without a complaint.
+    fn pictures(&self, path: &Path, (width, height): (usize, usize), format: &str, bytes: usize) -> Vec<Vec<u8>> {
+        let size = format!("scale={width}:{height}:flags=area");
+        let out = self.ffmpeg().arg("-i").arg(path).args(["-map", "0:V:0", "-fps_mode", "passthrough", "-vf", &size, "-f", "rawvideo", "-pix_fmt", format, "-"]).output().unwrap();
+        assert!(out.stderr.is_empty(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+        out.stdout.chunks_exact(width * height * bytes).map(<[u8]>::to_vec).collect()
+    }
+
+    /// The same in grey.
+    fn frames(&self, path: &Path, size: (usize, usize)) -> Vec<Vec<u8>> {
+        self.pictures(path, size, "gray", 1)
+    }
+
+    /// The numbers its frames carry.
+    fn numbers(&self, path: &Path) -> Vec<u32> {
+        self.frames(path, (320, 180)).iter().map(|frame| number(|x| frame[320 * 20 + x])).collect()
+    }
+
+    /// The left side of one audio track as it is heard, from the moment the picture starts, at 48 kHz.
+    fn sound(&self, path: &Path, track: usize) -> Vec<f32> {
+        let map = format!("0:a:{track}");
+        let out = self.ffmpeg().arg("-i").arg(path).args(["-map", &map, "-af", "aresample=48000:async=1:first_pts=0,pan=mono|c0=c0", "-f", "f32le", "-"]).output().unwrap();
+        assert!(out.stderr.is_empty(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+        out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+    }
+
+    fn cut(&self, source: &Path, target: &str, (start, end): (f64, f64), exact: bool) -> Result<PathBuf, String> {
+        let (source, target) = (source.to_path_buf(), self.folder.join(target));
+        let options = CutOptions { source, target, start, end, overwrite: true, exact, audio_only: false, keyframes: None };
+        cut(&self.tools, &options, &Canceller::default(), |_| {})
+    }
+
+    /// Fit it on the processor, with the first track heard.
+    fn fit(&self, source: &Path, target_bytes: u64) -> FitOptions {
+        FitOptions { source: source.to_path_buf(), target_bytes, heard: vec![0], ..FitOptions::default() }
+    }
+
+    fn fitted(&self, options: &FitOptions) -> MediaInfo {
+        fit(&self.tools, options, &Canceller::default(), |_| {}).unwrap().info
+    }
+
+    fn converted(&self, source: &Path, codec: CodecKey, heard: Option<Vec<usize>>) -> Result<MediaInfo, String> {
+        let mut result = Err("nothing came".into());
+        convert(&self.tools, &recode(source, codec, heard), &Canceller::default(), |event| {
+            if let Event::Finished { result: finished, .. } = event {
+                result = finished;
+            }
+        });
+        result
+    }
+}
+
+fn recode(source: &Path, codec: CodecKey, heard: Option<Vec<usize>>) -> ConvertOptions {
+    ConvertOptions { sources: vec![source.to_path_buf()], codec, slider: 50, hardware: false, encoders: vec![], heard, destination: None }
+}
+
+/// How far apart two pictures are on average.
+fn apart(a: &[u8], b: &[u8]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64
+}
+
+fn number(grey: impl Fn(usize) -> u8) -> u32 {
+    (0..10).map(|bit| u32::from(grey(bit * 32 + 16) > 126) << bit).sum()
+}
+
+/// How loud this tone is.
+fn tone(sound: &[f32], hertz: f32) -> f32 {
+    let (mut sin, mut cos) = (0.0, 0.0);
+    for (i, sample) in sound.iter().enumerate() {
+        let at = i as f32 % 48_000.0 / 48_000.0 * hertz * std::f32::consts::TAU;
+        sin += sample * at.sin();
+        cos += sample * at.cos();
+    }
+    2.0 * f32::hypot(sin, cos) / sound.len() as f32
+}
+
+/// H.264 with a keyframe every `gop` frames and frames stored out of order in between.
+fn h264(gop: &str) -> Vec<&str> {
+    vec!["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-g", gop, "-keyint_min", gop, "-sc_threshold", "0", "-bf", "3", "-c:a", "aac"]
+}
+
+#[test]
+fn a_clip_is_re_encoded_beside_the_original() {
+    let Some(room) = Room::new("convert") else { return };
+    let listed = list_encoders(&room.tools);
+    assert!(listed.iter().any(|e| e == "libx264"), "this ffmpeg has no libx264");
+    let hw = probe_hardware(&room.tools, &listed);
+    eprintln!("usable encoders: {:?}", hw.usable);
+    eprintln!("refused: {:?}", hw.reasons);
+
+    let source = room.make("sample clip.avi", &["testsrc=d=2:s=320x240:r=15", "sine=d=2"], &["-c:v", "mpeg4", "-c:a", "mp2"]);
+    let options = ConvertOptions { hardware: true, encoders: hw.usable.clone(), ..recode(&source, CodecKey::H264, None) };
+    let mut events = Vec::new();
+    let summary = convert(&room.tools, &options, &Canceller::default(), |e| events.push(e));
+    assert_eq!((summary.succeeded, summary.failed, summary.cancelled), (1, 0, false), "{events:?}");
+    let Some(Event::Finished { result: Ok(made), .. }) = events.last() else { panic!("{events:?}") };
+    assert_eq!(made.path, room.folder.join("sample clip.mp4"));
+    assert!(events.iter().any(|e| matches!(e, Event::Progress { fraction, .. } if *fraction > 0.0 && *fraction < 1.0)));
+    let video = made.video.as_ref().unwrap();
+    assert_eq!((video.codec.as_str(), video.width, video.height, video.fps, made.audio.len()), ("h264", 320, 240, 15.0, 1));
+    assert_eq!(made.size, fs::metadata(&made.path).unwrap().len());
+
+    let encoder = recoder::pick_encoder(CodecKey::H264.codec(), true, &hw.usable);
+    let guess = recoder::estimate_size(&room.tools, &source, CodecKey::H264, 50, encoder, &Canceller::default()).unwrap() as f64;
+    assert!((0.5..2.0).contains(&(guess / made.size as f64)), "estimate {guess} is far from {}", made.size);
+
+    // a second run must not overwrite the first result
+    assert_eq!(convert(&room.tools, &options, &Canceller::default(), |_| {}).succeeded, 1);
+    assert_eq!(room.files(), ["sample clip (2).mp4", "sample clip.avi", "sample clip.mp4"]);
+}
+
+#[test]
+fn a_plain_cut_copies_from_the_keyframe_before_the_mark() {
+    let Some(room) = Room::new("cut") else { return };
+    let source = room.make("long clip.mp4", &[&numbered("25", 6), "sine=d=6"], &h264("25"));
+    let tracks = count_tracks(&room.tools, &source);
+    assert_eq!((tracks.video, tracks.audio, tracks.kept(".mp4")), (1, 1, 2));
+
+    let target = room.folder.join(cut_file_name(&source, 2.4, 4.0, ".mp4"));
+    let kf = keyframes(&room.tools, &source, &Canceller::default());
+    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.4, end: 4.0, overwrite: false, exact: false, audio_only: false, keyframes: Some(kf) };
+    let mut fractions = Vec::new();
+    let out = cut(&room.tools, &options, &Canceller::default(), |f| fractions.push(f)).unwrap();
+    assert_eq!(out, room.folder.join("long clip-00.00.02.400-00.00.04.000.mp4"));
+    assert_eq!(room.numbers(&out), (50..100).collect::<Vec<_>>());
+    assert!(room.frames(&out, (320, 180))[..] == room.frames(&source, (320, 180))[50..100], "must not re-encode");
+
+    // without overwrite a second cut gets its own name; with it, the first is replaced
+    assert_eq!(cut(&room.tools, &options, &Canceller::default(), |_| {}).unwrap(), room.folder.join("long clip-00.00.02.400-00.00.04.000 (2).mp4"));
+    let again = CutOptions { overwrite: true, ..options.clone() };
+    assert_eq!(cut(&room.tools, &again, &Canceller::default(), |_| {}).unwrap(), target);
+
+    // audio only: just the sound, copied into an m4a, from the mark itself
+    assert_eq!((recoder::audio_codec(&room.tools, &source), recoder::audio_extension("aac", 1)), ("aac".to_string(), ".m4a"));
+    let sound = CutOptions { target: room.folder.join("sound.m4a"), audio_only: true, ..options.clone() };
+    let sound = room.probe(&cut(&room.tools, &sound, &Canceller::default(), |_| {}).unwrap());
+    assert!(sound.video.is_none() && sound.audio.len() == 1 && (sound.duration - 1.6).abs() < 0.05, "{sound:?}");
+    // and in a file that is nothing but sound, there are no keyframes to go by
+    let part = room.probe(&room.cut(&sound.path, "part.m4a", (0.5, 1.2), true).unwrap());
+    assert!((part.duration - 0.7).abs() < 0.05, "{part:?}");
+    let silent = room.make("silent.mp4", &[&numbered("25", 1)], &h264("25"));
+    let sound = CutOptions { source: silent, audio_only: true, start: 0.2, end: 0.8, ..options.clone() };
+    assert_eq!(cut(&room.tools, &sound, &Canceller::default(), |_| {}).unwrap_err(), "No sound in this file");
+
+    // the source itself is never a valid target
+    let onto_source = CutOptions { target: source.clone(), overwrite: true, ..options };
+    assert!(cut(&room.tools, &onto_source, &Canceller::default(), |_| {}).is_err());
+    assert_eq!(room.probe(&source).size, fs::metadata(&source).unwrap().len());
+}
+
+/// Reading a whole film for its keyframes takes a while, so a cut that comes earlier than that looks only around its marks.
+#[test]
+fn the_keyframes_near_the_marks_are_enough() {
+    let Some(room) = Room::new("near") else { return };
+    // one every ten seconds, and one every second
+    for (gop, ext) in [("250", "mp4"), ("250", "mkv"), ("25", "ts")] {
+        let source = room.make(&format!("every {gop}.{ext}"), &["testsrc2=s=128x72:r=25:d=22"], &["-c:v", "libx264", "-preset", "ultrafast", "-g", gop]);
+        let (info, all) = (room.probe(&source), keyframes(&room.tools, &source, &Canceller::default()));
+        for (start, end) in [(0.0, 0.5), (1.0, 21.9), (3.2, 6.4), (10.0, 10.2)] {
+            let near = keyframes_near(&room.tools, &info, start, end).unwrap();
+            let what_counts = |k: &Keyframes| (k.lossless_start(start), k.lossless_start(end), k.times.iter().copied().find(|t| *t > start && *t < end));
+            assert_eq!(what_counts(&near), what_counts(&all), "{gop} {ext} {start}..{end}: {near:?}");
+            assert!(near.exact_possible());
+        }
+    }
+}
+
+/// Films have chapters, and some recorders set them too. A part of one is as long as it is, not as the chapters say.
+#[test]
+fn chapters_do_not_make_a_cut_longer() {
+    let Some(room) = Room::new("chapters") else { return };
+    let list = room.folder.join("chapters.txt");
+    let chapter = |from: u32| format!("[CHAPTER]\nTIMEBASE=1/1\nSTART={from}\nEND={}\ntitle=From {from}\n", from + 2);
+    fs::write(&list, format!(";FFMETADATA1\n{}{}{}", chapter(0), chapter(2), chapter(4))).unwrap();
+    let plain = room.make("plain.mp4", &[&numbered("30", 6), "sine=d=6"], &h264("30"));
+    for ext in ["mp4", "mkv"] {
+        let source = room.folder.join(format!("film.{ext}"));
+        let made = room.ffmpeg().arg("-i").arg(&plain).arg("-i").arg(&list).args(["-map_chapters", "1", "-c", "copy"]).arg(&source).status().unwrap();
+        assert!(made.success());
+        for exact in [true, false] {
+            let part = room.probe(&room.cut(&source, &format!("part.{ext}"), (3.0 + 7.0 / 30.0, 5.0), exact).unwrap());
+            let length = if exact { 53.0 / 30.0 } else { 2.0 };
+            assert!((part.duration - length).abs() < 0.05, "{ext} exact {exact}: says {} s", part.duration);
+        }
+        let shared = room.fitted(&room.fit(&source, 5_000_000));
+        assert!((shared.duration - 6.0).abs() < 0.05, "{ext}: says {} s", shared.duration);
+    }
+}
+
+/// The picture begins and ends on the very frames marked, only what has to be is encoded again, and the sound stays with
+/// it. In both formats, for both ways of storing frames out of order, with keyframes that frames before them lean on.
+#[test]
+fn an_exact_cut_holds_the_frames_marked_and_no_others() {
+    let Some(room) = Room::new("exact") else { return };
+    const RATE: f64 = 60_000.0 / 1001.0;
+    let x265 = ["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x265-params", "log-level=error:keyint=60:min-keyint=60:scenecut=0:bframes=3:open-gop=1", "-c:a", "aac"];
+    let svt = ["-c:v", "libsvtav1", "-preset", "10", "-crf", "24", "-pix_fmt", "yuv420p", "-g", "60", "-c:a", "aac"];
+    // a beep two and a half seconds in
+    let beep = "aevalsrc='if(between(t,2.5,2.6),0.5*sin(2*PI*1000*t),0)':d=5";
+    for (codec, arguments) in [("h264", h264("60")), ("hevc", x265.to_vec()), ("av1", svt.to_vec())] {
+        for ext in ["mp4", "mkv"] {
+            let source = room.make(&format!("{codec}.{ext}"), &[&numbered("60000/1001", 5), beep], &arguments);
+            let whole = room.frames(&source, (320, 180));
+            // from the middle, and from the frame right before a keyframe, which once failed
+            for (from, to) in [(67, 203), (119, 190)] {
+                let out = room.cut(&source, &format!("part.{ext}"), (f64::from(from) / RATE, f64::from(to) / RATE), true).unwrap();
+                let context = format!("{codec} {ext} {from}..{to}");
+                let numbers = room.numbers(&out);
+                assert_eq!(numbers, (from..to).collect::<Vec<_>>(), "{context}");
+                // from the keyframe at 120 on the frames are the source's own; Matroska can't hide what the last ones need
+                let same = if ext == "mp4" { 120..to } else { 120..180 };
+                let part = room.frames(&out, (320, 180));
+                assert!(same.clone().all(|n| part[(n - from) as usize] == whole[n as usize]), "{context}: {same:?} should be copies");
+
+                let sound = room.sound(&out, 0);
+                let begins = sound.iter().position(|s| s.abs() > 0.1).unwrap() as f64 / 48_000.0;
+                assert!((begins - (2.5 - f64::from(from) / RATE)).abs() < 0.005, "{context}: the beep comes at {begins}");
+                let length = f64::from(to - from) / RATE;
+                assert!((sound.len() as f64 / 48_000.0 - length).abs() < 0.05, "{context}: {} samples of sound", sound.len());
+                let info = room.probe(&out);
+                assert!((info.duration - length).abs() < 0.05, "{context}: says it is {} s long", info.duration);
+                assert_eq!(info.video.unwrap().tag, label(codec, ext), "{context}");
+            }
+        }
+    }
+}
+
+/// Recorders spend more on some frames than on others. An encoder that smooths over several of them would take that away
+/// from the marked one.
+#[test]
+fn a_cut_begins_as_sharp_as_the_marked_frame() {
+    let Some(room) = Room::new("sharp") else { return };
+    let grainy = "testsrc2=s=320x180:r=30:d=4,noise=alls=15:allf=t:enable='eq(mod(n,6),0)'";
+    let encoders: [(&str, &[&str]); 3] = [
+        ("h264", &["-c:v", "libx264", "-preset", "veryfast", "-bf", "0"]),
+        ("hevc", &["-c:v", "libx265", "-preset", "superfast", "-x265-params", "log-level=error:bframes=0"]),
+        ("av1", &["-c:v", "libsvtav1", "-preset", "10", "-svtav1-params", "enable-tf=0"]),
+    ];
+    for (codec, encoder) in encoders {
+        let source = room.make(&format!("{codec}.mkv"), &[grainy], &[encoder, &["-crf", "10", "-g", "60", "-pix_fmt", "yuv420p"]].concat());
+        let part = room.cut(&source, "part.mkv", (66.0 / 30.0, 110.0 / 30.0), true).unwrap();
+        let (whole, part) = (room.frames(&source, (320, 180)), room.frames(&part, (320, 180)));
+        let [marked, next] = [66, 67].map(|n| apart(&part[0], &whole[n]));
+        assert!(marked < 1.3 && next > 5.0, "{codec}: {marked:.2} from the marked frame, {next:.2} from the next");
+    }
+}
+
+/// Recordings of television have no index, so seeking in them can land anywhere, and their clock starts where it likes.
+#[test]
+fn a_recording_without_an_index_is_cut_as_exactly() {
+    let Some(room) = Room::new("stream") else { return };
+    let source = room.make("stream.ts", &[&numbered("30", 6), "sine=d=6"], &h264("60"));
+    // the sound comes a little earlier than the picture
+    let first = keyframes(&room.tools, &source, &Canceller::default()).times[0];
+    for (from, to) in [(20, 75), (70, 170)] {
+        let part = room.cut(&source, "part.mp4", (first + f64::from(from) / 30.0, first + f64::from(to) / 30.0), true).unwrap();
+        assert_eq!(room.numbers(&part), (from..to).collect::<Vec<_>>());
+    }
+}
+
+/// AVI only holds the order in which frames are stored. Copied as it is into another format, such a clip plays them in
+/// that order, back and forth.
+#[test]
+fn a_clip_that_does_not_tell_when_frames_are_shown_plays_in_order() {
+    let Some(room) = Room::new("avi") else { return };
+    // every player shows such a clip one or two frames late, since it can only go by when they are decoded
+    let (first, last) = (57..=60, 97..=100);
+    for (codec, encoder) in [("h264", ["libx264", "-crf"]), ("mpeg4", ["mpeg4", "-q:v"])] {
+        let arguments = ["-c:v", encoder[0], encoder[1], "5", "-g", "50", "-bf", "2", "-pix_fmt", "yuv420p", "-c:a", "libmp3lame"];
+        let source = room.make(&format!("{codec}.avi"), &[&numbered("25", 6), "sine=d=6"], &arguments);
+        let check = |file: &Path| {
+            let numbers = room.numbers(file);
+            let in_order = numbers.windows(2).all(|pair| pair[1] == pair[0] + 1);
+            assert!(in_order && first.contains(&numbers[0]) && last.contains(numbers.last().unwrap()), "{codec} {}: {numbers:?}", file.display());
+        };
+        for (target, exact) in [("plain.mp4", false), ("exact.mp4", true), ("plain.mkv", false)] {
+            check(&room.cut(&source, target, (2.4, 4.0), exact).unwrap());
+        }
+        // back into an AVI it can be copied, from the keyframe before the mark to a few frames after the other
+        let same = room.probe(&room.cut(&source, "same.avi", (2.4, 4.0), false).unwrap());
+        assert!(same.video.unwrap().codec == codec && (2.0..2.4).contains(&same.duration), "{codec}: {} s", same.duration);
+        let whole = room.fitted(&room.fit(&source, 20_000_000));
+        assert_eq!(room.numbers(&whole.path), (0..150).collect::<Vec<_>>(), "{codec}");
+        check(&room.fitted(&FitOptions { range: Some((2.4, 4.0)), ..room.fit(&source, 20_000_000) }).path);
+        let still = grab_frame(&room.tools, &room.probe(&source), 3.0).unwrap();
+        let shown = number(|x| still.rgba[(320 * 20 + x) * 4]);
+        assert!((73..=75).contains(&shown), "{codec}: {shown}");
+    }
+}
+
+/// The label a picture must have. Apple devices refuse HEVC under its other one; Matroska has none.
+fn label(codec: &str, ext: &str) -> &'static str {
+    match (codec, ext) {
+        ("h264", "mp4") => "avc1",
+        ("hevc", "mp4") => "hvc1",
+        ("av1", "mp4") => "av01",
+        _ => "[0][0][0][0]",
+    }
+}
+
+/// Phones store the picture sideways and say so.
+#[test]
+fn clips_from_phones_come_out_upright_everywhere() {
+    let Some(room) = Room::new("upright") else { return };
+    let sideways = room.make("sideways.mp4", &["testsrc2=s=640x360:r=30:d=3", "sine=d=3"], &h264("30"));
+    let source = room.folder.join("phone.mp4");
+    assert!(room.ffmpeg().args(["-display_rotation:v:0", "90", "-i"]).arg(&sideways).args(["-c", "copy"]).arg(&source).status().unwrap().success());
+    let info = room.probe(&source);
+    let video = info.video.as_ref().unwrap();
+    assert_eq!((video.width, video.height, video.rotation.rem_euclid(180)), (360, 640, 90));
+
+    let small = (36, 64);
+    let whole = room.frames(&source, small);
+    let alike = |path: &Path, first: usize, count: usize, name: &str| {
+        let frames = room.frames(path, small);
+        assert_eq!(frames.len(), count, "{name}");
+        for (i, (made, own)) in frames.iter().zip(&whole[first..]).enumerate() {
+            assert!(apart(made, own) < 8.0, "{name}: frame {i} is turned");
+        }
+    };
+    // the encoded beginning and the copied rest have to agree
+    let part = room.cut(&source, "part.mp4", (0.5, 2.0), true).unwrap();
+    alike(&part, 15, 45, "cut");
+    let fitted = room.fitted(&FitOptions { prefs: FitPrefs { height: Some(180), ..FitPrefs::default() }, ..room.fit(&source, 2_000_000) });
+    alike(&fitted.path, 0, 90, "fit");
+    let recoded = room.converted(&source, CodecKey::H265, None).unwrap();
+    alike(&recoded.path, 0, 90, "re-encode");
+    for (made, size) in [(fitted, (180, 320)), (recoded, (360, 640))] {
+        let video = made.video.unwrap();
+        assert_eq!(((video.width, video.height), video.rotation), (size, 0));
+    }
+    let picture = grab_frame(&room.tools, &info, 1.0).unwrap();
+    assert_eq!((picture.width, picture.height), (360, 640));
+    let far = apart(&picture.rgba, &room.pictures(&source, (360, 640), "rgba", 4)[30]);
+    assert!(far < 8.0, "the still is turned: {far}");
+}
+
+/// White as HDR writes it is a middling grey for everybody who doesn't know.
+#[test]
+fn hdr_is_as_bright_as_it_was_meant() {
+    let Some(room) = Room::new("hdr") else { return };
+    let white = "color=black:s=320x180:r=30:d=2,format=yuv420p10le,geq=lum=572:cb=512:cr=512,\
+        setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    let source = room.make("hdr.mp4", &[white], &["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error"]);
+    let info = room.probe(&source);
+    assert!(info.video.as_ref().unwrap().colour.is_hdr(), "{info:?}");
+    let sdr = |made: &MediaInfo, name: &str| {
+        let video = made.video.as_ref().unwrap();
+        let c = &video.colour;
+        assert_eq!([&c.primaries, &c.transfer, &c.matrix, &c.range, &video.pix_fmt], ["bt709", "bt709", "bt709", "tv", "yuv420p"], "{name}");
+        let brightness = room.frames(&made.path, (32, 18))[20][300];
+        assert!(brightness > 200, "{name}: white has become {brightness}");
+    };
+    sdr(&room.fitted(&room.fit(&source, 1_000_000)), "fit");
+    sdr(&room.converted(&source, CodecKey::H264, None).unwrap(), "H.264");
+    // the newer codecs keep it, labels and all
+    let kept = room.converted(&source, CodecKey::H265, None).unwrap().video.unwrap();
+    assert_eq!((kept.colour, kept.pix_fmt.as_str()), (info.video.as_ref().unwrap().colour.clone(), "yuv420p10le"));
+    let still = grab_frame(&room.tools, &info, 1.0).unwrap();
+    assert!(still.rgba[..3].iter().all(|c| *c > 200), "{:?}", &still.rgba[..4]);
+}
+
+#[test]
+fn what_is_heard_is_what_arrives() {
+    let Some(room) = Room::new("heard") else { return };
+    // two tracks that are loud by themselves
+    let (game, voice) = ("sine=440:d=3,volume=7", "sine=3000:d=3,volume=7");
+    let source = room.make("tracks.mp4", &[&numbered("30", 3), game, voice], &h264("30"));
+    let tones = |made: &MediaInfo| {
+        assert_eq!(made.audio.len(), 1);
+        let sound = room.sound(&made.path, 0);
+        let loudest = sound.iter().fold(0.0_f32, |most, s| most.max(s.abs()));
+        assert!(loudest <= 1.0, "it clips at {loudest}");
+        (tone(&sound, 440.0) > 0.2, tone(&sound, 3000.0) > 0.2)
+    };
+    // small enough as it is, so the picture is copied; and once more where all is encoded
+    for prefs in [FitPrefs::default(), FitPrefs { height: Some(90), ..FitPrefs::default() }] {
+        for (heard, want) in [(vec![0, 1], (true, true)), (vec![0], (true, false)), (vec![1], (false, true))] {
+            let made = room.fitted(&FitOptions { heard: heard.clone(), prefs, ..room.fit(&source, 5_000_000) });
+            assert_eq!(tones(&made), want, "{heard:?} {prefs:?}");
+            assert_eq!(room.numbers(&made.path).len(), 90);
+        }
+        assert!(room.fitted(&FitOptions { heard: vec![], prefs, ..room.fit(&source, 5_000_000) }).audio.is_empty());
+    }
+    assert_eq!(tones(&room.converted(&source, CodecKey::H264, Some(vec![0, 1])).unwrap()), (true, true));
+    // not asked, it keeps every track
+    assert_eq!(room.converted(&source, CodecKey::H264, None).unwrap().audio.len(), 2);
+    assert_eq!(room.probe(&room.cut(&source, "part.mp4", (0.5, 2.0), true).unwrap()).audio.len(), 2);
+}
+
+/// Of a longer film only the stretch that was marked, in one go: the same frames as a cut has, and its sound.
+#[test]
+fn a_stretch_is_fitted_straight_from_the_source() {
+    let Some(room) = Room::new("stretch") else { return };
+    let beep = "aevalsrc='if(between(t,2.5,2.6),0.5*sin(2*PI*1000*t),0)':d=5";
+    let source = room.make("film.mkv", &[&numbered("30", 5), beep, beep], &h264("30"));
+    // from between two keyframes it is encoded, from a keyframe it is copied; one track is copied, two are mixed
+    for (from, heard, limit) in [(37, vec![0], 300_000), (60, vec![0], 5_000_000), (60, vec![0, 1], 5_000_000)] {
+        let made = room.fitted(&FitOptions { range: Some((f64::from(from) / 30.0, 100.0 / 30.0)), heard: heard.clone(), ..room.fit(&source, limit) });
+        assert_eq!(room.numbers(&made.path), (from..100).collect::<Vec<_>>(), "{from} {heard:?}");
+        assert!(made.size <= limit);
+        let sound = room.sound(&made.path, 0);
+        let begins = sound.iter().position(|s| s.abs() > 0.1).unwrap() as f64 / 48_000.0;
+        assert!((begins - (2.5 - f64::from(from) / 30.0)).abs() < 0.005, "{from} {heard:?}: the beep comes at {begins}");
+        let length = f64::from(100 - from) / 30.0;
+        assert!((sound.len() as f64 / 48_000.0 - length).abs() < 0.06, "{from} {heard:?}: {} samples of sound", sound.len());
+        assert!((made.duration - length).abs() < 0.06, "{from} {heard:?}: {} s", made.duration);
+    }
+}
+
+/// A noisy 1080p60 clip far too big for 1.5 MB comes out just under it, as H.264 that plays everywhere; on the processor
+/// (two passes) and, when there is one, on the graphics card.
+#[test]
+fn a_big_clip_comes_out_just_under_the_size() {
+    let Some(room) = Room::new("fit") else { return };
+    // noise is the worst case for an encoder, so the source is huge for its length
+    let noise = "testsrc2=d=4:s=1920x1080:r=60,noise=alls=40:allf=t";
+    let source = room.make("big clip.mkv", &[noise, "sine=d=4"], &["-c:v", "libx264", "-crf", "12", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]);
+    let limit = 1_500_000;
+    assert!(fs::metadata(&source).unwrap().len() > limit * 3);
+    assert!(matches!(plan_fit(&room.tools, &source, limit).action, FitAction::Encode(_)));
+
+    let hw = probe_hardware(&room.tools, &list_encoders(&room.tools));
+    let mut runs = vec![false];
+    if hw.usable.iter().any(|e| e.starts_with("h264_")) {
+        runs.push(true);
+    }
+    for hardware in runs {
+        let prefs = FitPrefs { fast: hardware, ..FitPrefs::default() };
+        let options = FitOptions { prefs, encoders: hw.usable.clone(), ..room.fit(&source, limit) };
+        let mut progressed = false;
+        let fitted = fit(&room.tools, &options, &Canceller::default(), |e| match e {
+            FitEvent::Progress(f) => progressed |= f > 0.0,
+            FitEvent::Started { encoder, attempt, encoding } => eprintln!("  attempt {attempt} with {encoder}: {}", encoding.describe()),
+        });
+        let made = fitted.unwrap_or_else(|e| panic!("hardware={hardware}: {e}")).info;
+        let share = made.size as f64 / limit as f64;
+        eprintln!("hardware={hardware}: {:.1} % of the limit", share * 100.0);
+        assert!((if hardware { 0.6 } else { 0.85 }..=1.0).contains(&share), "hardware={hardware}: {share}");
+        assert!(progressed);
+        assert_eq!(made.video.as_ref().unwrap().codec, "h264");
+        // and once it fits, asking again changes nothing
+        let again = fit(&room.tools, &room.fit(&made.path, limit), &Canceller::default(), |_| {}).unwrap();
+        assert!(again.unchanged && again.info.path == made.path);
+        fs::remove_file(&made.path).unwrap();
+    }
+    assert_eq!(room.files(), ["big clip.mkv"], "temporary files left behind");
+}
+
+/// Discord plays HEVC, but Apple devices only under the right label.
+#[test]
+fn a_small_clip_is_only_repacked() {
+    let Some(room) = Room::new("repack") else { return };
+    let x265 = ["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x265-params", "log-level=error", "-c:a", "aac"];
+    let source = room.make("recording.mkv", &[&numbered("30", 2), "sine=d=2"], &x265);
+    let made = room.fitted(&room.fit(&source, 5_000_000));
+    assert_eq!(made.path, room.folder.join("recording (Discord 5 MB).mp4"));
+    let video = made.video.as_ref().unwrap();
+    assert_eq!((video.codec.as_str(), video.tag.as_str()), ("hevc", "hvc1"));
+    assert!(room.frames(&made.path, (320, 180)) == room.frames(&source, (320, 180)), "must not re-encode");
+    assert_eq!(plan_fit(&room.tools, &made.path, 5_000_000).action, FitAction::AlreadyFits);
+}
+
+#[test]
+fn a_still_is_the_frame_on_screen() {
+    let Some(room) = Room::new("still") else { return };
+    for (name, arguments) in [("still.mp4", h264("45")), ("still.mkv", h264("45"))] {
+        let source = room.make(name, &[&numbered("60000/1001", 3)], &arguments);
+        let info = room.probe(&source);
+        // on a frame, between two, on a keyframe, the first and the last, and past the end
+        for (at, want) in [(50.0, 50), (77.5, 77), (90.0, 90), (0.0, 0), (179.0, 179), (500.0, 179)] {
+            let picture = grab_frame(&room.tools, &info, at * 1001.0 / 60_000.0).unwrap();
+            assert_eq!((picture.width, picture.height, picture.rgba.len()), (320, 180, 320 * 180 * 4));
+            assert_eq!(number(|x| picture.rgba[(320 * 20 + x) * 4 + 1]), want, "{name} at frame {at}");
+        }
+    }
+}
+
+#[test]
+fn stopping_takes_a_moment_and_leaves_nothing_behind() {
+    let Some(room) = Room::new("stop") else { return };
+    let noise = "testsrc2=d=6:s=1920x1080:r=60,noise=alls=40:allf=t";
+    let source = room.make("clip.mp4", &[noise, "sine=d=6"], &["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-g", "300", "-c:a", "aac"]);
+    let before = fs::metadata(&source).unwrap().len();
+    let target = room.folder.join("part.mp4");
+    let part = CutOptions { source: source.clone(), target, start: 0.5, end: 5.5, overwrite: true, exact: true, audio_only: false, keyframes: None };
+    type Job<'a> = (&'a str, Box<dyn Fn(&Canceller, &mut dyn FnMut()) -> String + 'a>);
+    let jobs: [Job; 3] = [
+        ("cut", Box::new(|cancel, stop| cut(&room.tools, &part, cancel, |f| if f > 0.12 { stop() }).unwrap_err())),
+        ("fit", Box::new(|cancel, stop| fit(&room.tools, &room.fit(&source, 3_000_000), cancel, |e| if matches!(e, FitEvent::Progress(f) if f > 0.3) { stop() }).unwrap_err())),
+        ("re-encode", Box::new(|cancel, stop| {
+            let summary = convert(&room.tools, &recode(&source, CodecKey::H265, None), cancel, |e| if matches!(e, Event::Progress { fraction, .. } if fraction > 0.0) { stop() });
+            assert_eq!((summary.succeeded, summary.failed), (0, 0));
+            if summary.cancelled { "Cancelled".into() } else { "went on".into() }
+        })),
+    ];
+    for (name, job) in jobs {
+        let (cancel, mut stopped) = (Canceller::default(), None);
+        let why = job(&cancel, &mut || {
+            // in the middle of an encode, for the fit its second one
+            if stopped.is_none() {
+                assert!(room.files().len() > 1, "{name} has nothing on the way yet");
+                stopped = Some(Instant::now());
+                cancel.cancel();
+            }
+        });
+        assert_eq!(why, "Cancelled", "{name}");
+        // a tenth of a second, unless other programs want every core; finishing would take longest of all
+        assert!(stopped.unwrap().elapsed() < Duration::from_secs(8), "{name} went on for {:?}", stopped.unwrap().elapsed());
+        assert_eq!(room.files(), ["clip.mp4"], "{name}");
+        // and before it has begun
+        assert_eq!(job(&cancel, &mut || {}), "Cancelled", "{name}");
+    }
+    assert_eq!(fs::metadata(&source).unwrap().len(), before);
+}
+
+/// While it is estimated, Windows refuses to rename or delete the clip.
+#[test]
+fn an_estimate_lets_go_of_the_clip_when_nobody_wants_it_any_more() {
+    let Some(room) = Room::new("estimate") else { return };
+    let source = room.make("clip.mp4", &["testsrc2=d=6:s=1920x1080:r=60,noise=alls=40:allf=t"], &["-c:v", "libx264", "-preset", "ultrafast"]);
+    let cancel = Canceller::default();
+    let began = Instant::now();
+    let stopping = std::thread::spawn({
+        let cancel = cancel.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(700));
+            cancel.cancel();
+            Instant::now()
+        }
+    });
+    assert_eq!(recoder::estimate_size(&room.tools, &source, CodecKey::H265, 100, "libx265", &cancel).unwrap_err(), "Cancelled");
+    assert!(stopping.join().unwrap().elapsed() < Duration::from_secs(8), "went on until {:?}", began.elapsed());
+    fs::rename(&source, room.folder.join("other name.mp4")).unwrap();
+}
+
+/// The index of a recording that broke off, or was only half downloaded, promises more than there is.
+#[test]
+fn a_file_that_breaks_off_is_never_passed_off_as_whole() {
+    for name in ["broken.mp4", "broken.mkv"] {
+        let Some(room) = Room::new("broken") else { return };
+        let mut arguments = h264("30");
+        arguments.extend(if name.ends_with("mp4") { &["-movflags", "+faststart"][..] } else { &[] });
+        let source = room.make(name, &[&numbered("30", 10), "sine=d=10"], &arguments);
+        let bytes = fs::read(&source).unwrap();
+        fs::write(&source, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        assert!((room.probe(&source).duration - 10.0).abs() < 0.1, "{name} still promises ten seconds");
+
+        assert_eq!(room.converted(&source, CodecKey::H264, None).unwrap_err(), DAMAGED, "{name}");
+        // copied, and encoded
+        for height in [None, Some(90)] {
+            let options = FitOptions { prefs: FitPrefs { height, ..FitPrefs::default() }, ..room.fit(&source, 5_000_000) };
+            assert_eq!(fit(&room.tools, &options, &Canceller::default(), |_| {}).unwrap_err(), DAMAGED, "{name} {height:?}");
+        }
+        for (exact, range) in [(true, (3.5, 9.5)), (false, (3.5, 9.5)), (true, (8.0, 9.5)), (false, (8.0, 9.5))] {
+            assert_eq!(room.cut(&source, "part.mp4", range, exact).unwrap_err(), DAMAGED, "{name} {range:?} {exact}");
+        }
+        assert_eq!(room.files(), [name]);
+        // the part that is there can still be saved
+        let part = room.cut(&source, "part.mp4", (1.5, 4.0), true).unwrap();
+        assert_eq!(room.numbers(&part), (45..120).collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_says_why() {
+    let Some(room) = Room::new("unreadable") else { return };
+    let clip = room.make("clip.mp4", &[&numbered("30", 1)], &h264("30"));
+    let text = room.folder.join("text.mp4");
+    fs::write(&text, "not a clip").unwrap();
+    let why = |path: &Path| probe(&room.tools, path).unwrap_err();
+    assert_eq!(why(&text), DAMAGED);
+    assert_eq!(why(&room.folder.join("gone.mp4")), "File not found");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // a recorder that lets nobody else in
+        let recorder = fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&clip).unwrap();
+        assert_eq!(why(&clip), "File in use");
+        assert_eq!(room.cut(&clip, "part.mp4", (0.2, 0.8), true).unwrap_err(), "File in use");
+        drop(recorder);
+    }
+    assert!(probe(&room.tools, &clip).is_ok());
+}
+
+/// A recorder that crashes leaves a Matroska file without its length and without an index.
+#[test]
+fn a_recording_that_was_never_finished_is_as_good_as_any() {
+    let Some(room) = Room::new("unfinished") else { return };
+    let whole = room.make("whole.mkv", &[&numbered("30", 5), "sine=d=5"], &h264("30"));
+    // into a pipe, where nothing can be filled in at the end
+    let live = room.ffmpeg().arg("-i").arg(&whole).args(["-c", "copy", "-f", "matroska", "-"]).output().unwrap();
+    let source = room.folder.join("recording.mkv");
+    fs::write(&source, live.stdout).unwrap();
+    assert!((room.probe(&source).duration - 5.0).abs() < 0.05);
+    let part = room.cut(&source, "part.mp4", (37.0 / 30.0, 100.0 / 30.0), true).unwrap();
+    assert_eq!(room.numbers(&part), (37..100).collect::<Vec<_>>());
+    assert_eq!(room.numbers(&room.fitted(&room.fit(&source, 300_000)).path), (0..150).collect::<Vec<_>>());
+}
+
+#[test]
+fn any_name_and_any_folder_will_do() {
+    let Some(room) = Room::new("names") else { return };
+    let made = room.make("plain.mp4", &[&numbered("30", 3), "sine=d=3"], &h264("30"));
+    // longer than Windows used to allow, with everything in it that means something to ffmpeg or a shell
+    let folder = (0..5).fold(room.folder.clone(), |folder, n| folder.join(format!("{n} {}", "long folder name ".repeat(3).trim_end())));
+    fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("50% off – Ünïcode 🎮 & 'quotes' #1;[x]=%d,100%.mp4");
+    assert!(source.as_os_str().len() > 260);
+    fs::rename(made, &source).unwrap();
+    let name = source.file_stem().unwrap().to_string_lossy().into_owned();
+    let options = CutOptions { source: source.clone(), target: folder.join(format!("{name} 2.mp4")), start: 0.5, end: 2.0, overwrite: false, exact: true, audio_only: false, keyframes: None };
+    let part = cut(&room.tools, &options, &Canceller::default(), |_| {}).unwrap();
+    assert_eq!(room.numbers(&part), (15..60).collect::<Vec<_>>());
+    let small = FitOptions { prefs: FitPrefs { height: Some(90), ..FitPrefs::default() }, ..room.fit(&source, 5_000_000) };
+    assert_eq!(room.numbers(&room.fitted(&small).path).len(), 90);
+    assert_eq!(room.numbers(&room.converted(&source, CodecKey::H264, None).unwrap().path).len(), 90);
+    assert!(grab_frame(&room.tools, &room.probe(&source), 1.0).is_ok());
+    let left = fs::read_dir(&folder).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('.')).count();
+    assert_eq!(left, 0, "work files left behind");
+}
+
+/// Fits a real clip, for tuning by hand: RECODER_FIT_SAMPLE=path [RECODER_FIT_MB=10]. Skipped without it.
+#[test]
+fn fits_a_real_sample() {
+    let (Some(tools), Some(sample)) = (tools(), std::env::var_os("RECODER_FIT_SAMPLE")) else {
+        eprintln!("skipped: set RECODER_FIT_SAMPLE to a clip");
+        return;
+    };
+    let mb: u64 = std::env::var("RECODER_FIT_MB").ok().and_then(|m| m.parse().ok()).unwrap_or(10);
+    let source = PathBuf::from(sample);
+    let plan = plan_fit(&tools, &source, mb * 1_000_000);
+    eprintln!("plan: {plan:?}");
+    let encoders = probe_hardware(&tools, &list_encoders(&tools)).usable;
+    let options = FitOptions { source, target_bytes: mb * 1_000_000, heard: vec![0], encoders, ..FitOptions::default() };
+    let started = Instant::now();
+    let fitted = fit(&tools, &options, &Canceller::default(), |e| {
+        if let FitEvent::Started { encoder, attempt, encoding } = e {
+            eprintln!("attempt {attempt} with {encoder}: {}", encoding.describe());
+        }
+    })
+    .unwrap();
+    eprintln!("{} -> {} bytes in {:.0?}", fitted.info.path.display(), fitted.info.size, started.elapsed());
+    assert!(fitted.info.size <= mb * 1_000_000);
+}
