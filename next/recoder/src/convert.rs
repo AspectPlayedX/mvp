@@ -13,7 +13,7 @@ pub(crate) use crate::job::Canceller;
 use crate::job::{run_job, QUIET, REPORT};
 use crate::names::{extended, file_size, same_path, sweep, unique_path, Kind, Scratch, Work};
 use crate::probe::{accept, keeps_subtitles, probe, probe_until, Audio, MediaInfo, Video};
-use crate::sound::Sound;
+use crate::sound::{self, Sound};
 use crate::{ext_of, pick_encoder, quality_value, Codec, CodecKey};
 
 /// Our quality values are on the scale of the software encoder, which most graphics cards share. These two families
@@ -29,7 +29,7 @@ fn on_scale_of(encoder: &str, value: i32) -> i32 {
 }
 
 /// Different encoder families spell 'quality' differently.
-fn quality_arguments(encoder: &str, value: i32) -> Vec<String> {
+pub(crate) fn quality_arguments(encoder: &str, value: i32) -> Vec<String> {
     let v = on_scale_of(encoder, value).to_string();
     let args: Vec<&str> = if encoder.ends_with("_nvenc") {
         vec!["-rc", "vbr", "-cq", &v, "-b:v", "0", "-preset", "p5"]
@@ -58,19 +58,15 @@ fn holds(container: &str, track: &Audio) -> bool {
     }
 }
 
-/// What sound is encoded with where it can't be copied, and at how many kbps.
-fn sound_encoder(container: &str) -> (&'static str, u32) {
-    if container == ".webm" { ("libopus", 160) } else { ("aac", 192) }
-}
-
 /// Every track, untouched when the container allows it and re-encoded when not.
 pub(crate) fn audio_arguments(info: &MediaInfo, container: &str) -> Vec<String> {
     if info.audio.is_empty() {
         return vec!["-an".into()];
     }
     let mut a: Vec<String> = ["-map", "0:a", "-c:a", "copy"].map(String::from).to_vec();
-    let (encoder, kbps) = sound_encoder(container);
-    for (i, _) in info.audio.iter().enumerate().filter(|(_, t)| !holds(container, t)) {
+    let (encoder, kbps) = sound::encoder(container);
+    a.extend(sound::louder(info, container, (0.0, f64::INFINITY)));
+    for (i, _) in info.audio.iter().enumerate().filter(|(_, t)| t.as_recorded() && !holds(container, t)) {
         a.extend([format!("-c:a:{i}"), encoder.into(), format!("-b:a:{i}"), format!("{kbps}k")]);
         if encoder == "libopus" {
             // it refuses surround sound in the order that AC-3 has it
@@ -82,9 +78,9 @@ pub(crate) fn audio_arguments(info: &MediaInfo, container: &str) -> Vec<String> 
 
 /// Bits per second the audio will take in the output.
 fn audio_rate(info: &MediaInfo, container: &str) -> f64 {
-    let encoded = f64::from(sound_encoder(container).1) * 1000.0;
+    let encoded = f64::from(sound::encoder(container).1) * 1000.0;
     // shortcut: copied audio whose file states no bitrate (common in mkv) is taken as 128 kb/s; fine for an estimate
-    info.audio.iter().map(|t| if holds(container, t) { t.bitrate.unwrap_or(128_000.0) } else { encoded }).sum()
+    info.audio.iter().map(|t| if t.as_recorded() && holds(container, t) { t.bitrate.unwrap_or(128_000.0) } else { encoded }).sum()
 }
 
 /// Keep 10-bit video at 10 bits where the target codec can hold it. Forcing everything to 8-bit would quietly degrade
@@ -160,7 +156,7 @@ impl<'a> Recipe<'a> {
         a.extend(self.picture(encoder).into_iter().map(OsString::from));
         match heard {
             Some(tracks) => {
-                let (encoder, kbps) = sound_encoder(&container);
+                let (encoder, kbps) = sound::encoder(&container);
                 a.extend(Sound::choose(self.info, tracks, kbps, |t| holds(&container, t)).arguments(0, (0.0, f64::INFINITY), encoder));
             }
             None => a.extend(audio_arguments(self.info, &container).into_iter().map(OsString::from)),
@@ -199,6 +195,8 @@ pub struct ConvertOptions {
     pub encoders: Vec<String>,
     /// audio tracks to hear in the result, counted from 0 and mixed into one; None keeps every track
     pub heard: Option<Vec<usize>>,
+    /// how loud each track is to be, see `MediaInfo::at_levels`
+    pub levels: Vec<f32>,
     /// output folder, or None for the same folder as each original
     pub destination: Option<PathBuf>,
 }
@@ -254,7 +252,7 @@ type Report<'a> = &'a mut dyn FnMut(Option<&str>, f64);
 fn convert_one(tools: &Tools, options: &ConvertOptions, source: &Path, encoder: &mut &'static str, cancel: &Canceller, report: Report) -> Result<MediaInfo, String> {
     let codec = options.codec.codec();
     let ffmpeg = tools.ffmpeg()?;
-    let info = probe(tools, source)?;
+    let info = probe(tools, source)?.at_levels(&options.levels);
     info.expect_whole()?;
     let recipe = Recipe::new(tools, &info, codec, options.slider)?;
     let target = target_for(source, codec, options.destination.as_deref());

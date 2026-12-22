@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use eframe::egui::{self, pos2, vec2, Align2, Context, Id, Rect, Role, ScrollArea, Sense, TextureOptions, Ui, UiBuilder, WidgetInfo};
+use eframe::egui::{self, pos2, vec2, Align2, Context, Id, Rect, Role, ScrollArea, Sense, Stroke, StrokeKind, TextureOptions, Ui, UiBuilder, WidgetInfo};
 
-use super::start::{age, menu_asked, thumbnail, Does, Thumbnail, MOMENT};
+use super::picked::How;
+use super::start::{age, done, picked_mark, star, thumbnail, Does, Look, Thumbnail, MOMENT, STAR};
 use super::{Facts, Player};
-use crate::folder::{self, Entry};
+use crate::folder::{self, Entry, Folder};
 use crate::later::Later;
 use crate::peek::{For, Picture};
 use crate::theme::{self, T1, T2};
@@ -18,6 +19,8 @@ use crate::{chrome, input, motion};
 const EDGE: f32 = 8.0;
 const HEAD: f32 = 48.0;
 const ROW: f32 = 62.0;
+/// How many are selected, over them.
+const SELECTED: f32 = 22.0;
 const PICTURE: egui::Vec2 = vec2(88.0, 50.0);
 /// Pictures that are kept. Each is some 20 KB.
 const MOST: usize = 300;
@@ -28,6 +31,7 @@ enum Of {
     #[default]
     All,
     Folder,
+    Starred,
 }
 
 #[derive(Default)]
@@ -37,6 +41,11 @@ pub struct Clips {
     /// wherever clips are likely to be, newest first
     found: Later<Vec<Entry>>,
     all: Vec<Entry>,
+    stars: Later<Vec<Entry>>,
+    /// the row that the keyboard is at, once it has been used here
+    pub cursor: Option<PathBuf>,
+    /// so many rows on, with the next frame, and whether the selection goes along
+    pub step: Option<(isize, bool)>,
     pictures: HashMap<PathBuf, Thumbnail>,
     /// what pictures were last asked for
     asked: Vec<PathBuf>,
@@ -70,19 +79,35 @@ impl Clips {
     pub fn toggle(&mut self) {
         self.open = !self.open;
         if self.open {
-            (self.shown, self.view) = (None, [0.0; 2]);
+            (self.shown, self.view, self.cursor) = (None, [0.0; 2], None);
             self.refresh();
         }
     }
 
     /// Look again: there may be new ones.
     pub fn refresh(&mut self) {
-        self.found = Later::default();
+        (self.found, self.stars) = (Later::default(), Later::default());
         self.ask_again();
+    }
+
+    /// The clips that are shown now, in their order.
+    pub fn listed(&self, folder: &Folder) -> Vec<Entry> {
+        let stays = |e: &&Entry| !folder.is_leaving(&e.path);
+        match self.of {
+            Of::All => self.all.iter().filter(stays).cloned().collect(),
+            Of::Folder => folder.entries().to_vec(),
+            Of::Starred => self.stars.get().into_iter().flatten().filter(stays).cloned().collect(),
+        }
+    }
+
+    /// Other clips are favourites now, or other folders hidden.
+    pub fn changed(&mut self) {
+        (self.found, self.stars) = (Later::default(), Later::default());
     }
 
     pub fn renamed(&mut self, old: &Path, new: &Path) {
         self.all.iter_mut().filter(|e| e.path == old).for_each(|e| e.path = new.to_path_buf());
+        self.cursor.iter_mut().filter(|at| *at == old).for_each(|at| *at = new.to_path_buf());
         self.pictures.remove(old).into_iter().for_each(|picture| drop(self.pictures.insert(new.to_path_buf(), picture)));
     }
 
@@ -103,13 +128,19 @@ fn scroll_to(row: usize, [from, tall]: [f32; 2]) -> Option<f32> {
     (!seen).then(|| (top + ROW / 2.0 - tall / 2.0).max(0.0))
 }
 
+/// The same for the keyboard, which goes row by row: no further than it takes.
+fn follow(row: usize, [from, tall]: [f32; 2]) -> Option<f32> {
+    let top = row as f32 * ROW;
+    if top < from { Some(top) } else { (top + ROW > from + tall).then(|| (top + ROW - tall).max(0.0)) }
+}
+
 impl Player {
     /// Between the title and the controls, over the picture, but under the small ones that the timeline shows.
     pub(super) fn clip_list(&mut self, ui: &mut Ui, f: &Facts) {
         let ctx = &ui.ctx().clone();
         let up = motion::fade(ctx, Id::unique("clips"), self.clips.open, 0.20, 0.14);
         if up <= 0.0 {
-            (self.clips.place, self.clips.pictures) = (None, HashMap::new());
+            (self.clips.place, self.clips.pictures, self.clips.step) = (None, HashMap::new(), None);
             return;
         }
         let foot = if self.trim.is_some() { chrome::ROW + 72.0 } else { chrome::ROW };
@@ -131,31 +162,43 @@ impl Player {
 
     fn clip_rows(&mut self, ui: &mut Ui, rect: Rect) -> Option<PathBuf> {
         let ctx = ui.ctx().clone();
-        let dirs = self.clip_folders();
-        self.clips.found.ask(&ctx, move || folder::newest_under(&dirs, usize::MAX));
+        let (dirs, hidden, files) = (self.clip_folders(), self.library.hidden().clone(), self.library.starred());
+        self.clips.found.ask(&ctx, move || folder::newest_under(&dirs, usize::MAX, &hidden));
         if self.clips.found.poll() {
             self.clips.all = self.clips.found.get().cloned().unwrap_or_default();
         }
+        self.clips.stars.ask(&ctx, move || folder::of(&files));
+        self.clips.stars.poll();
 
         let head = rect.with_max_y(rect.top() + HEAD).shrink2(vec2(EDGE, 8.0));
         let mut of = self.clips.of;
-        let picked = ui.scope_builder(UiBuilder::new().max_rect(head), |ui| theme::segmented(ui, &mut of, &[(Of::All, "All clips"), (Of::Folder, "This folder")])).inner;
+        let picked = ui.scope_builder(UiBuilder::new().max_rect(head), |ui| theme::segmented(ui, &mut of, &[(Of::All, "All clips"), (Of::Folder, "This folder"), (Of::Starred, "Favourites")])).inner;
         if picked {
-            (self.clips.of, self.clips.shown, self.clips.view[1]) = (of, None, 0.0);
+            (self.clips.of, self.clips.shown, self.clips.view[1], self.clips.cursor) = (of, None, 0.0, None);
+            self.picked.clear();
         }
 
         let current = self.clip.as_ref().map(|c| c.path.clone());
-        let entries: Vec<&Entry> = match of {
-            Of::All => self.clips.all.iter().filter(|e| !self.folder.is_leaving(&e.path)).collect(),
-            Of::Folder => self.folder.entries().iter().collect(),
-        };
+        let entries = self.clips.listed(&self.folder);
         let body = rect.with_min_y(rect.top() + HEAD);
+        self.picked.listed(entries.iter().map(|e| e.path.as_path()));
+        let step = self.clips.step.take();
         if entries.is_empty() {
+            self.picked.clear();
             if self.clips.found.get().is_some() {
-                ui.painter().text(body.center(), Align2::CENTER_CENTER, "No clips", theme::text(13.0), T2);
+                ui.painter().text(body.center(), Align2::CENTER_CENTER, if of == Of::Starred { "No favourites" } else { "No clips" }, theme::text(13.0), T2);
             }
             return None;
         }
+        let picked = self.picked.len();
+        let body = if picked > 0 {
+            // what is selected may be out of view
+            let line = body.with_max_y(body.top() + SELECTED);
+            theme::figures(ui.painter(), pos2(line.left() + 16.0, line.top() + 9.0), &format!("{picked} selected"), &theme::text(12.0), T1);
+            body.with_min_y(line.bottom())
+        } else {
+            body
+        };
 
         let mut scroll = ScrollArea::vertical().id_salt(("clips", of == Of::All)).auto_shrink(false).max_height(body.height());
         if let Some(row) = current.as_ref().filter(|path| self.clips.shown.as_ref() != Some(path)).and_then(|path| entries.iter().position(|e| e.path == *path)) {
@@ -167,8 +210,22 @@ impl Player {
             }
             self.clips.shown.clone_from(&current);
         }
+        if let Some((by, extends)) = step {
+            let at = |path: &Option<PathBuf>| path.as_ref().and_then(|path| entries.iter().position(|e| e.path == *path));
+            let was = at(&self.clips.cursor).or(at(&current));
+            let row = was.map_or(0, |row| row.saturating_add_signed(by).min(entries.len() - 1));
+            if extends {
+                self.picked.extend_from(was.map(|row| entries[row].path.as_path()));
+                self.picked.extends();
+                self.picked.range(&entries.iter().map(|e| e.path.as_path()).collect::<Vec<_>>(), &entries[row].path);
+            }
+            self.clips.cursor = Some(entries[row].path.clone());
+            if let Some(to) = follow(row, self.clips.view) {
+                scroll = scroll.vertical_scroll_offset(to);
+            }
+        }
         let (mut chosen, now) = (None, SystemTime::now());
-        let mut in_view = Vec::new();
+        let (mut in_view, mut did) = (Vec::new(), None);
         let output = ui
             .scope_builder(UiBuilder::new().max_rect(body), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -178,12 +235,11 @@ impl Player {
                         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
                         in_view.push(entry.path.clone());
                         let picture = self.clips.pictures.get(&entry.path);
-                        let does = clip_row(ui, row, entry, picture, [current.as_deref() == Some(&entry.path), self.about.is(&entry.path)], of == Of::All, now);
-                        if let Some(at) = does.menu.filter(|_| self.clips.open) {
-                            self.about.ask(&entry.path, at);
-                        }
-                        if does.chosen {
-                            chosen = Some(entry.path.clone());
+                        let path = &entry.path;
+                        let look = Look { first: self.clips.cursor.as_ref() == Some(path), lit: self.about.is(path), picked: self.picked.has(path), starred: self.library.is_starred(path) };
+                        let does = clip_row(ui, row, entry, picture, current.as_ref() == Some(path), look, of != Of::Folder, now);
+                        if does.chosen.is_some() || does.menu.is_some() || does.starred || does.pulled {
+                            did = Some((path.clone(), does));
                         }
                     }
                 })
@@ -192,6 +248,29 @@ impl Player {
         self.clips.view = [output.state.clamped_offset().y, output.inner_rect.height()];
         if output.state.clamped_offset().y > 0.5 {
             theme::hairline(ui.painter(), body.x_range(), body.top(), theme::veil(12.0));
+        }
+        if let Some((path, does)) = did.filter(|_| self.clips.open) {
+            if let Some(at) = does.menu {
+                self.ask_about(&path, &entries, at);
+            }
+            if does.starred {
+                self.star(&[path.clone()], ctx.input(|i| i.time));
+            }
+            if does.pulled {
+                let picture = self.clips.pictures.remove(&path);
+                self.pull(&path, picture.as_ref());
+                picture.into_iter().for_each(|picture| drop(self.clips.pictures.insert(path.clone(), picture)));
+            }
+            match does.chosen {
+                Some(How::Open) => chosen = Some(path),
+                Some(How::Toggle) => self.picked.toggle(&path),
+                Some(How::Range) => {
+                    // the first one goes from the clip that is open
+                    self.picked.begin_at(current.as_deref());
+                    self.picked.range(&entries.iter().map(|e| e.path.as_path()).collect::<Vec<_>>(), &path);
+                }
+                None => {}
+            }
         }
         // while a file is being replaced nobody may open it
         if self.clips.asked != in_view && self.stopped.is_none() {
@@ -204,23 +283,34 @@ impl Player {
     }
 }
 
-/// It is the `current` one, or `lit` because its menu is open.
-fn clip_row(ui: &mut Ui, row: Rect, entry: &Entry, picture: Option<&Thumbnail>, [current, lit]: [bool; 2], with_folder: bool, now: SystemTime) -> Does {
+/// It is the `current` one if that is what plays. `look.first`: the keyboard is at it.
+#[allow(clippy::too_many_arguments)]
+fn clip_row(ui: &mut Ui, row: Rect, entry: &Entry, picture: Option<&Thumbnail>, current: bool, look: Look, with_folder: bool, now: SystemTime) -> Does {
+    let Look { first: at_it, lit, picked, starred } = look;
     let name = folder::name(&entry.path);
-    let response = ui.interact(row, Id::unique(("clip", &entry.path)), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(Role::Button, true, current, &name));
+    let response = ui.interact(row, Id::unique(("clip", &entry.path)), Sense::click_and_drag());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, current || picked, &name));
     let ground = row.shrink2(vec2(4.0, 0.0));
-    let rest = if current { 14.0 } else { 0.0 } + if lit { 8.0 } else { 0.0 };
+    let rest = if current { 14.0 } else { 0.0 } + if lit || picked { 8.0 } else { 0.0 };
     ui.painter().rect_filled(ground, 8.0, theme::veiled(ui, &response, rest, rest + 8.0, rest + 12.0));
     let at = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - PICTURE.y / 2.0), PICTURE);
     thumbnail(ui, at, picture, &response, lit);
-    let words = Rect::from_min_max(pos2(at.right() + 10.0, row.top()), pos2(row.right() - 14.0, row.bottom()));
+    if picked {
+        picked_mark(ui, at);
+    }
+    let near = response.contains_pointer() || at_it;
+    let place = Rect::from_center_size(pos2(row.right() - 10.0 - STAR / 2.0, row.center().y), egui::Vec2::splat(STAR));
+    let words = Rect::from_min_max(pos2(at.right() + 10.0, row.top()), pos2(if near || starred { place.left() - 6.0 } else { row.right() - 14.0 }, row.bottom()));
     let line = |y: f32| Rect::from_min_size(pos2(words.left(), row.center().y + y), vec2(words.width(), 16.0));
     theme::name_text(ui.painter(), line(-17.0), &name, if current { theme::strong(13.0) } else { theme::text(13.0) }, T1);
     let folder = entry.path.parent().and_then(Path::file_name).filter(|_| with_folder).map(|name| format!(" · {}", name.to_string_lossy()));
     theme::fading_text(ui.painter(), line(2.0), &format!("{}{}", age(entry.made, now), folder.unwrap_or_default()), theme::text(12.0), T2);
     theme::focus_ring(ui, &response, ground.shrink(2.0), 6.0);
-    Does { chosen: response.clicked(), menu: menu_asked(ui, &response, at) }
+    if at_it {
+        ui.painter().rect_stroke(ground.shrink(1.0), 8.0, Stroke::new(1.5, T1), StrokeKind::Inside);
+    }
+    let pressed = star(ui, place, &entry.path, starred, near, false);
+    done(ui, &response, at, pressed, false)
 }
 
 #[cfg(test)]
@@ -236,5 +326,13 @@ mod tests {
         assert_eq!(scroll_to(5, [0.0, tall]), Some(3.0 * ROW));
         assert_eq!(scroll_to(0, [ROW, tall]), Some(0.0));
         assert_eq!(scroll_to(40, [0.0, tall]), Some(38.0 * ROW));
+    }
+
+    #[test]
+    fn the_keyboard_scrolls_no_further_than_it_takes() {
+        let tall = 5.0 * ROW;
+        assert_eq!([follow(0, [0.0, tall]), follow(4, [0.0, tall])], [None, None]);
+        assert_eq!(follow(5, [0.0, tall]), Some(ROW));
+        assert_eq!(follow(2, [3.0 * ROW, tall]), Some(2.0 * ROW));
     }
 }

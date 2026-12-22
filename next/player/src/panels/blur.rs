@@ -183,7 +183,7 @@ pub fn blur(ui: &mut Ui, form: &mut BlurForm, known: Known, settings: &mut Setti
         foot(form, problem, facts)
     };
     let side = |ui: &mut Ui, form: &mut BlurForm| beside_rows(ui, form, fps, shape);
-    let pressed = page_with(ui, "Blur", Some((&name, &after, color)), form, rows, side);
+    let pressed = page_with(ui, "Blur", Some((&name, &after, color)), form, rows, Some(side));
     match pressed {
         Some(Pressed::Bright) => Some(BlurAction::Blur),
         Some(_) => Some(BlurAction::Cancel),
@@ -812,7 +812,7 @@ impl Drop for Rendering {
 }
 
 /// As sharp in a small window as in a large one.
-fn texture(ctx: &Context, picture: &Picture) -> TextureHandle {
+pub(super) fn texture(ctx: &Context, picture: &Picture) -> TextureHandle {
     let sharp = TextureOptions { mipmap_mode: Some(TextureFilter::Linear), ..TextureOptions::LINEAR };
     let size = [picture.width as usize, picture.height as usize];
     ctx.load_texture("blur-look", egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba), sharp)

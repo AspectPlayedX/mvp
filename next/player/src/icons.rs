@@ -1,6 +1,6 @@
 //! The few icons there are, drawn around a centre in points, so that they are sharp at any size of screen.
 
-use eframe::egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
+use eframe::egui::{pos2, vec2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
 const LINE: f32 = 1.5;
 
@@ -138,6 +138,33 @@ pub fn folder(p: &Painter, c: Pos2, color: Color32) {
     p.add(Shape::closed_line(outline.iter().map(|(x, y)| c + vec2(*x, *y)).collect(), Stroke::new(LINE, color)));
 }
 
+/// One that is hidden: struck through, with a gap beside the stroke in the colour it lies on.
+pub fn folder_hidden(p: &Painter, c: Pos2, color: Color32, ground: Color32) {
+    folder(p, c, color);
+    stroked(p, c, ground, 4.5, &[(-7.0, 8.5), (7.5, -6.0)]);
+    stroked(p, c, color, LINE, &[(-7.5, 8.0), (7.5, -7.0)]);
+}
+
+/// Five points, one of them up.
+pub fn star(p: &Painter, c: Pos2, color: Color32, full: bool) {
+    // its middle lies higher than that of the circle around it
+    let c = c + vec2(0.0, 0.6);
+    let points: Vec<Pos2> = (0..10).map(|i| c + if i % 2 == 0 { 7.0 } else { 3.1 } * Vec2::angled((i as f32 * 36.0 - 90.0).to_radians())).collect();
+    if full {
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(c, color);
+        points.iter().for_each(|at| mesh.colored_vertex(*at, color));
+        (1..=10).for_each(|i| mesh.add_triangle(0, i, i % 10 + 1));
+        p.add(mesh);
+    }
+    p.add(Shape::closed_line(points, Stroke::new(1.2, color)));
+}
+
+pub fn search(p: &Painter, c: Pos2, color: Color32) {
+    p.circle_stroke(c + vec2(-1.2, -1.2), 4.8, Stroke::new(LINE, color));
+    stroked(p, c, color, LINE, &[(2.3, 2.3), (6.4, 6.4)]);
+}
+
 /// Out of a folder, into the one it is in.
 pub fn up(p: &Painter, c: Pos2, color: Color32) {
     let c = sharp(p, c);
@@ -154,6 +181,11 @@ pub fn dots(p: &Painter, c: Pos2, color: Color32) {
 
 pub fn chevron(p: &Painter, c: Pos2, color: Color32) {
     stroked(p, c, color, LINE, &[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]);
+}
+
+/// The other way round: one further up in a list.
+pub fn chevron_up(p: &Painter, c: Pos2, color: Color32) {
+    stroked(p, c, color, LINE, &[(-4.0, 2.0), (0.0, -2.0), (4.0, 2.0)]);
 }
 
 /// Towards the right, or the left with `back`.

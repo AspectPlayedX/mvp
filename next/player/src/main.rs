@@ -12,6 +12,7 @@ mod icons;
 mod input;
 mod instance;
 mod later;
+mod library;
 #[cfg(test)]
 mod mark;
 mod motion;

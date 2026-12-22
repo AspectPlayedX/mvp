@@ -12,8 +12,8 @@ pub(crate) enum Sound {
     Silent,
     /// one track as it is
     Copy { track: usize, kbps: u32 },
-    /// one track or several mixed, as AAC
-    Encode { tracks: Vec<usize>, kbps: u32 },
+    /// one track or several mixed, as AAC, each as loud as it says
+    Encode { tracks: Vec<(usize, f32)>, kbps: u32 },
 }
 
 /// Discord, browsers and phones play these inside an mp4.
@@ -24,12 +24,10 @@ pub(crate) fn plays_everywhere(track: &Audio) -> bool {
 impl Sound {
     /// One track is copied when `as_is` says it can stay, anything else becomes AAC at `kbps`.
     pub fn choose(info: &MediaInfo, heard: &[usize], kbps: u32, as_is: impl Fn(&Audio) -> bool) -> Sound {
-        let mut tracks: Vec<usize> = heard.iter().copied().filter(|t| *t < info.audio.len()).collect();
-        tracks.sort_unstable();
-        tracks.dedup();
+        let tracks = voices(info, heard);
         match tracks[..] {
             [] => Sound::Silent,
-            [track] if as_is(&info.audio[track]) => Sound::Copy { track, kbps: info.audio[track].kbps().unwrap_or(0) },
+            [(track, _)] if info.audio[track].as_recorded() && as_is(&info.audio[track]) => Sound::Copy { track, kbps: info.audio[track].kbps().unwrap_or(0) },
             _ => Sound::Encode { tracks, kbps },
         }
     }
@@ -48,7 +46,7 @@ impl Sound {
             Sound::Silent => vec!["-an".into()],
             Sound::Copy { track, .. } => vec!["-map".into(), format!("{input}:a:{track}"), "-c:a".into(), "copy".into()],
             Sound::Encode { tracks, kbps } => {
-                let graph = mix(input, tracks, between);
+                let graph = mix(input, tracks, between, "sound");
                 ["-filter_complex", &graph, "-map", "[sound]", "-c:a", encoder, "-b:a", &format!("{kbps}k")].map(String::from).to_vec()
             }
         };
@@ -56,22 +54,83 @@ impl Sound {
     }
 }
 
-/// Every track keeps its own loudness, so a voice is as loud as it was recorded. A limiter catches the moments where that
-/// adds up to too much. It stops 1 dB short, since encoding makes peaks a little higher, and it looks 5 ms ahead, which
-/// `latency` takes back out. Tracks that start late or have holes are filled with silence, or they would slip forward.
-fn mix(input: usize, tracks: &[usize], (begin, end): (f64, f64)) -> String {
+/// Those of the tracks that there are and that can be heard, in order, and how loud.
+pub(crate) fn voices(info: &MediaInfo, heard: &[usize]) -> Vec<(usize, f32)> {
+    let heard = |track: &usize| heard.contains(track);
+    let tracks = (0..info.audio.len()).filter(heard).map(|track| (track, info.audio[track].level));
+    tracks.filter(|(_, level)| *level > 0.0).collect()
+}
+
+/// A limiter catches the moments that would be too loud. It stops 1 dB short, since encoding makes peaks a little
+/// higher, and it looks 5 ms ahead, which `latency` takes back out.
+const LIMITER: &str = "alimiter=limit=0.89:level=0:latency=1";
+
+/// Filters that make a track so many times as loud, each with a comma in front. None for one that is right as it is.
+fn volume(level: f32) -> String {
+    if (level - 1.0).abs() < 0.005 { String::new() } else { format!(",volume={level:.3}") }
+}
+
+/// The same for a track that is by itself, limiter and all.
+pub(crate) fn changed(level: f32) -> Option<String> {
+    let filter = volume(level);
+    let more = if level > 1.0 { format!(",{LIMITER}") } else { String::new() };
+    (!filter.is_empty()).then(|| format!("{}{more}", &filter[1..]))
+}
+
+/// Every track keeps its own loudness, so a voice is as loud as it was recorded or as someone wants it. Tracks that start
+/// late or have holes are filled with silence, or they would slip forward. The result is called `name`.
+pub(crate) fn mix(input: usize, tracks: &[(usize, f32)], (begin, end): (f64, f64), name: &str) -> String {
     let first = (begin * 48_000.0).round() as i64;
     let end = if end.is_finite() { format!(",atrim=end={end:.6}") } else { String::new() };
+    let several = tracks.len() > 1;
     let mut graph = String::new();
-    for track in tracks {
-        graph += &format!("[{input}:a:{track}]aresample=48000:async=1:first_pts={first},aformat=channel_layouts=stereo{end}");
-        graph += &if tracks.len() > 1 { format!("[t{track}];") } else { "[sound]".into() };
+    for (track, level) in tracks {
+        graph += &format!("[{input}:a:{track}]aresample=48000:async=1:first_pts={first},aformat=channel_layouts=stereo{end}{}", volume(*level));
+        graph += &match several {
+            true => format!("[{name}{track}];"),
+            false if *level > 1.0 => format!(",{LIMITER}[{name}]"),
+            false => format!("[{name}]"),
+        };
     }
-    if tracks.len() > 1 {
-        let all: String = tracks.iter().map(|t| format!("[t{t}]")).collect();
-        graph += &format!("{all}amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.89:level=0:latency=1[sound]", tracks.len());
+    if several {
+        let all: String = tracks.iter().map(|(t, _)| format!("[{name}{t}]")).collect();
+        graph += &format!("{all}amix=inputs={}:duration=longest:normalize=0,{LIMITER}[{name}]", tracks.len());
     }
     graph
+}
+
+/// What sound is encoded with where it can't be copied, and at how many kbps.
+pub(crate) fn encoder(container: &str) -> (&'static str, u32) {
+    match container {
+        ".webm" | ".opus" | ".ogg" => ("libopus", 160),
+        ".mp3" => ("libmp3lame", 256),
+        ".flac" => ("flac", 0),
+        ".wav" => ("pcm_s16le", 0),
+        _ => ("aac", 192),
+    }
+}
+
+/// Options for the tracks that are to be louder or quieter, where every other one is copied. They are encoded by
+/// themselves, so a recording keeps its tracks apart. `between` is as in `Sound::arguments`.
+pub(crate) fn louder(info: &MediaInfo, container: &str, (begin, end): (f64, f64)) -> Vec<String> {
+    let (encoder, kbps) = encoder(container);
+    let mut a = Vec::new();
+    for (i, track) in info.audio.iter().enumerate().filter(|(_, t)| !t.as_recorded()) {
+        let mut filters = format!("aresample=48000:async=1:first_pts={}", (begin * 48_000.0).round() as i64);
+        if end.is_finite() {
+            filters += &format!(",atrim=end={end:.6}");
+        }
+        filters.extend(changed(track.level).map(|f| format!(",{f}")));
+        if encoder == "libopus" {
+            // it refuses surround sound in the order that AC-3 has it
+            filters += ",aformat=channel_layouts=7.1|5.1|stereo|mono";
+        }
+        a.extend([format!("-c:a:{i}"), encoder.into(), format!("-filter:a:{i}"), filters]);
+        if kbps > 0 {
+            a.extend([format!("-b:a:{i}"), format!("{kbps}k")]);
+        }
+    }
+    a
 }
 
 #[cfg(test)]
@@ -87,22 +146,44 @@ mod tests {
     fn one_track_is_copied_when_it_can_be() {
         let replay = info(&[("aac", 146.3), ("ac3", 38.0)]);
         assert_eq!(Sound::choose(&replay, &[0], 128, plays_everywhere), Sound::Copy { track: 0, kbps: 147 });
-        assert_eq!(Sound::choose(&replay, &[1], 128, plays_everywhere), Sound::Encode { tracks: vec![1], kbps: 128 });
+        assert_eq!(Sound::choose(&replay, &[1], 128, plays_everywhere), Sound::Encode { tracks: vec![(1, 1.0)], kbps: 128 });
     }
 
     #[test]
     fn several_are_mixed_and_none_is_silence() {
         let replay = info(&[("aac", 146.3), ("aac", 38.0)]);
-        assert_eq!(Sound::choose(&replay, &[1, 0, 1, 7], 96, plays_everywhere), Sound::Encode { tracks: vec![0, 1], kbps: 96 });
+        assert_eq!(Sound::choose(&replay, &[1, 0, 1, 7], 96, plays_everywhere), Sound::Encode { tracks: vec![(0, 1.0), (1, 1.0)], kbps: 96 });
         assert_eq!(Sound::choose(&replay, &[], 96, plays_everywhere), Sound::Silent);
         assert_eq!(Sound::choose(&info(&[]), &[0], 96, plays_everywhere), Sound::Silent);
-        let graph = mix(1, &[0, 2], (1.5, f64::INFINITY));
+        let graph = mix(1, &[(0, 1.0), (2, 1.0)], (1.5, f64::INFINITY), "t");
         assert_eq!(
             graph,
             "[1:a:0]aresample=48000:async=1:first_pts=72000,aformat=channel_layouts=stereo[t0];\
              [1:a:2]aresample=48000:async=1:first_pts=72000,aformat=channel_layouts=stereo[t2];\
-             [t0][t2]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.89:level=0:latency=1[sound]"
+             [t0][t2]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.89:level=0:latency=1[t]"
         );
-        assert_eq!(mix(0, &[3], (0.0, 2.5)), "[0:a:3]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,atrim=end=2.500000[sound]");
+        assert_eq!(mix(0, &[(3, 1.0)], (0.0, 2.5), "sound"), "[0:a:3]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,atrim=end=2.500000[sound]");
+    }
+
+    #[test]
+    fn a_track_can_be_louder_or_quieter() {
+        let replay = info(&[("aac", 146.3), ("aac", 38.0)]);
+        let with = |levels: &[f32], heard: &[usize]| Sound::choose(&replay.clone().at_levels(levels), heard, 96, plays_everywhere);
+        assert_eq!(with(&[1.0, 0.3], &[0]), Sound::Copy { track: 0, kbps: 147 }, "only the one that is heard matters");
+        assert_eq!(with(&[1.5, 0.3], &[0, 1]), Sound::Encode { tracks: vec![(0, 1.5), (1, 0.3)], kbps: 96 });
+        assert_eq!(with(&[0.5], &[0]), Sound::Encode { tracks: vec![(0, 0.5)], kbps: 96 });
+        // one that is silent isn't there, and what is left may be copied again
+        assert_eq!(with(&[1.0, 0.0], &[0, 1]), Sound::Copy { track: 0, kbps: 147 });
+        assert_eq!(with(&[0.0, 0.0], &[0, 1]), Sound::Silent);
+        assert_eq!(with(&[f32::NAN], &[0]), Sound::Copy { track: 0, kbps: 147 });
+
+        assert!(mix(0, &[(0, 2.0)], (0.0, 1.0), "s").ends_with(",atrim=end=1.000000,volume=2.000,alimiter=limit=0.89:level=0:latency=1[s]"));
+        assert!(mix(0, &[(0, 0.5)], (0.0, 1.0), "s").ends_with(",volume=0.500[s]"));
+        assert!(mix(0, &[(0, 1.0), (1, 0.25)], (0.0, 1.0), "s").contains("atrim=end=1.000000[s0];") && mix(0, &[(0, 1.0), (1, 0.25)], (0.0, 1.0), "s").contains("volume=0.250[s1];"));
+
+        assert!(louder(&replay, ".mp4", (0.0, f64::INFINITY)).is_empty());
+        let one = louder(&replay.clone().at_levels(&[1.0, 0.5]), ".mp4", (2.0, 3.0)).join(" ");
+        assert_eq!(one, "-c:a:1 aac -filter:a:1 aresample=48000:async=1:first_pts=96000,atrim=end=3.000000,volume=0.500 -b:a:1 192k");
+        assert!(louder(&replay.at_levels(&[2.0]), ".flac", (0.0, 1.0)).join(" ").starts_with("-c:a:0 flac -filter:a:0") );
     }
 }

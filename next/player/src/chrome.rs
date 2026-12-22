@@ -1,10 +1,15 @@
 //! The controls over the picture: the title strip, the control row, the trim row and the volume. They only draw and say
 //! what was pressed; the player does it.
 
-use eframe::egui::{lerp, pos2, vec2, Align2, Color32, Id, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo};
+use std::path::Path;
+
+use eframe::egui::{
+    lerp, pos2, vec2, Align2, Color32, Frame, Id, Key, Painter, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo,
+};
 
 use crate::clock::{clock, length, Detail};
 use crate::input::GROUND;
+use crate::panels::{select_all, RenameForm, LONGEST};
 use crate::theme::{self, tip, Fill, MARKER, T1, T2};
 use crate::transport::Now;
 use crate::trim::Trim;
@@ -396,6 +401,52 @@ pub struct Title<'a> {
     pub until: f32,
 }
 
+/// The open clip's name while it is being typed over.
+pub struct Naming {
+    pub form: RenameForm,
+    fresh: bool,
+    /// it is over: whether the new name counts
+    pub done: Option<bool>,
+}
+
+impl Naming {
+    pub fn of(file: &Path) -> Naming {
+        Naming { form: RenameForm::new(file), fresh: true, done: None }
+    }
+
+    /// In the place of the name, as wide as what is in it.
+    fn field(&mut self, ui: &mut Ui, room: Rect) {
+        let id = Id::unique("clip-naming");
+        let problem = self.form.problem().map(|(says, _)| says);
+        let measure = |text: &str, size| ui.painter().layout_no_wrap(text.to_owned(), theme::text(size), T1).size().x;
+        let ext = self.form.extension().to_owned();
+        let beside = measure(&ext, 13.0) + problem.map_or(0.0, |says| measure(says, 12.0) + 14.0);
+        let wide = (measure(self.form.name(), 13.0) + 2.0).max(60.0).min(room.width() - beside - 8.0);
+        let whole = Rect::from_min_max(pos2(room.left() - NAME_PAD, room.center().y - 14.0), pos2(room.left() + wide + 2.0 + measure(&ext, 13.0) + NAME_PAD, room.center().y + 14.0));
+        ui.painter().rect_filled(whole, 6.0, ui.visuals().extreme_bg_color);
+        ui.painter().rect_stroke(whole, 6.0, Stroke::new(1.0, if problem.is_some() { theme::ERROR } else { T1 }), StrokeKind::Inside);
+        let place = Rect::from_min_max(pos2(room.left(), whole.top()), pos2(room.left() + wide + 2.0, whole.bottom()));
+        let edit = TextEdit::singleline(self.form.name()).id(id).char_limit(LONGEST).frame(Frame::NONE).align(Align2::LEFT_CENTER).font(theme::text(13.0)).text_color(T1);
+        let field = ui.put(place, edit);
+        field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "File name"));
+        ui.painter().text(pos2(place.right(), room.center().y), Align2::LEFT_CENTER, &ext, theme::text(13.0), T2);
+        if let Some(says) = problem {
+            ui.painter().text(pos2(whole.right() + 8.0, room.center().y), Align2::LEFT_CENTER, says, theme::text(12.0), theme::ERROR);
+        }
+        if std::mem::take(&mut self.fresh) {
+            select_all(ui.ctx(), id, self.form.name());
+        } else if field.lost_focus() {
+            let pressed = |key| ui.input(|i| i.key_pressed(key));
+            if pressed(Key::Enter) && problem.is_some() {
+                // there is still something to put right
+                field.request_focus();
+            } else {
+                self.done = Some(!pressed(Key::Escape));
+            }
+        }
+    }
+}
+
 /// The window's own buttons, counted from the right: close, maximise, minimise.
 fn caption(strip: Rect, i: usize) -> Rect {
     Rect::from_min_size(pos2(strip.right() - CAPTION * (i + 1) as f32, strip.top()), vec2(CAPTION, TITLE))
@@ -412,7 +463,7 @@ pub fn maximise_button(strip: Rect) -> Rect {
 }
 
 /// The way back, the name, and the window's own buttons.
-pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
+pub fn title(ui: &mut Ui, strip: Rect, title: &Title, naming: Option<&mut Naming>) -> Option<Press> {
     let mut press = None;
     let buttons = if title.buttons { 3.0 * CAPTION } else { 0.0 };
     let sense = if title.live { Sense::click() } else { Sense::hover() };
@@ -431,7 +482,9 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
         left = rect.right() + 4.0 + NAME_PAD;
     }
     let room = Rect::from_min_max(pos2(left, strip.top()), pos2(title.until.min(strip.right() - buttons) - 12.0 - NAME_PAD, strip.bottom()));
-    if !title.name.is_empty() && room.width() > 24.0 {
+    if let Some(naming) = naming {
+        naming.field(ui, room);
+    } else if !title.name.is_empty() && room.width() > 24.0 {
         let place = title.place.map(|(n, of)| format!("{n} / {of}"));
         let small = theme::text(12.0);
         let taken = place.as_ref().map_or(0.0, |s| theme::figures_width(ui.painter(), s, &small) + 10.0);
@@ -452,7 +505,7 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
         }
         theme::focus_ring(ui, &button, whole.shrink(2.0), 4.0);
         // the list itself says what it is
-        let button = if title.listing { button } else { theme::tip(button, "Clips", "") };
+        let button = if title.listing { button } else { theme::tip(button, "Clips", "Double-click to rename") };
         if button.clicked() {
             press = Some(Press::Clips);
         }
@@ -469,7 +522,8 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
     let rest = if title.active { T1 } else { T2 };
     for (i, name, what) in [(2, "Minimise", Press::Minimise), (1, maximise, Press::Maximise), (0, "Close", Press::Close)] {
         let rect = caption(strip, i);
-        let response = ui.interact(rect, Id::unique(("caption", i)), Sense::click());
+        // Tab doesn't stop at them, as in any other window: they would come before all that a dialog has
+        let response = ui.interact(rect, Id::unique(("caption", i)), Sense::CLICK);
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
         let (down, over) = (response.is_pointer_button_down_on(), response.hovered());
         let back = match (i, down, over) {
@@ -479,7 +533,6 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
         };
         ui.painter().rect_filled(rect, 0.0, back);
         icon(i, ui.painter(), rect.center(), if over || down { T1 } else { rest });
-        theme::focus_ring(ui, &response, rect.shrink(5.0), 4.0);
         if response.clicked() {
             press = Some(what);
         }

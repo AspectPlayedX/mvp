@@ -20,7 +20,7 @@ use crate::job::{run_job, Canceller, CANCELLED, QUIET, REPORT};
 use crate::mp4;
 use crate::names::{extended, same_path, sweep, unique_path, Kind, Work};
 use crate::probe::{accept, keeps_subtitles, probe, Audio, MediaInfo, Video};
-use crate::sound::Sound;
+use crate::sound::{self, Sound};
 
 /// The output format offered on the export page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +98,8 @@ pub struct CutOptions {
     pub audio_only: bool,
     /// the source's keyframes when they are known already; it saves looking for the ones that matter
     pub keyframes: Option<Keyframes>,
+    /// How loud each audio track is to be, see `MediaInfo::at_levels`. Those that change are encoded, the others copied.
+    pub levels: Vec<f32>,
 }
 
 /// Where a cut really begins and ends. All times are those of frames, counted like the marks.
@@ -224,14 +226,24 @@ fn copy_arguments(info: &MediaInfo, target: &Path, plan: &Plan, keep: &Keep) -> 
     }
     a.extend(read(info, plan.start, copied_to));
     // V, not v: a cover isn't a picture track
+    let every_track = |a: &mut Vec<OsString>| {
+        // one that is encoded ends by itself
+        let copied = info.audio.iter().enumerate().filter(|(_, t)| t.as_recorded());
+        a.extend(copied.flat_map(|(i, _)| [format!("-bsf:a:{i}"), sound.clone()]).map(OsString::from));
+        a.extend(sound::louder(info, &ext_of(target), (clock(plan.start), clock(plan.end))).into_iter().map(OsString::from));
+    };
     match keep {
         Keep::Everything => {
-            a.extend(os(&["-map", "0:V?", "-map", "0:a?", "-c", "copy", "-bsf:v", &picture, "-bsf:a", &sound]));
+            a.extend(os(&["-map", "0:V?", "-map", "0:a?", "-c", "copy", "-bsf:v", &picture]));
+            every_track(&mut a);
             if keeps_subtitles(&ext_of(target)) {
                 a.extend(os(&["-map", "0:s?", "-bsf:s", &sound]));
             }
         }
-        Keep::AllSound => a.extend(os(&["-map", "0:a", "-c", "copy", "-bsf:a", &sound])),
+        Keep::AllSound => {
+            a.extend(os(&["-map", "0:a", "-c", "copy"]));
+            every_track(&mut a);
+        }
         Keep::Heard(heard) => {
             a.extend(os(&["-map", "0:V:0", "-c:v", "copy", "-bsf:v", &picture]));
             a.extend(heard.arguments(0, (clock(plan.start), clock(plan.end)), "aac"));
@@ -351,6 +363,7 @@ fn join_arguments(info: &MediaInfo, video: &Video, target: &Path, list: &Path, p
     // -copypriorss 0: seeking lands on the video keyframe before the start, so drop the sound from there, or it runs
     // ahead of the picture
     a.extend(os(&["-c", "copy", "-copypriorss", "0", "-map_metadata", "1", "-map_chapters", "-1"]));
+    a.extend(sound::louder(info, &ext_of(target), (0.0, plan.end - plan.start)).into_iter().map(OsString::from));
     if video.fps > 0.0 {
         // only a label here; else the first part's goes in, which for a single frame is a guess
         a.extend(os(&["-r:v", &video.rate]));
@@ -393,7 +406,7 @@ pub fn cut_probed(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut o
         fs::create_dir_all(dir).map_err(|e| explain_io(&e))?;
         sweep(dir);
     }
-    let info = probe(tools, &options.source)?;
+    let info = probe(tools, &options.source)?.at_levels(&options.levels);
     info.known_length()?;
     let only_sound = options.audio_only || info.video.is_none();
     if only_sound && info.audio.is_empty() {

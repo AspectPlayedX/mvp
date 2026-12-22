@@ -59,7 +59,7 @@ pub struct Video {
     pub(crate) reordered: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Audio {
     /// ffmpeg's name, e.g. "aac"
     pub codec: String,
@@ -72,6 +72,15 @@ pub struct Audio {
     pub bitrate: Option<f64>,
     /// seconds, when the file says
     pub(crate) length: Option<f64>,
+    /// How loud it is to be in whatever is made of the file: 1 is as recorded, 0 is silence. Not in the file, but set by
+    /// `MediaInfo::at_levels`.
+    pub(crate) level: f32,
+}
+
+impl Default for Audio {
+    fn default() -> Audio {
+        Audio { codec: String::new(), title: String::new(), language: String::new(), channels: 0, bitrate: None, length: None, level: 1.0 }
+    }
 }
 
 /// ffmpeg's names for how the numbers stand for colours; empty where the file doesn't say.
@@ -100,6 +109,11 @@ impl Colour {
 }
 
 impl Audio {
+    /// Louder or quieter takes encoding it anew.
+    pub(crate) fn as_recorded(&self) -> bool {
+        (self.level - 1.0).abs() < 0.005
+    }
+
     pub(crate) fn kbps(&self) -> Option<u32> {
         self.bitrate.map(|b| (b / 1000.0).ceil() as u32)
     }
@@ -146,6 +160,14 @@ impl MediaInfo {
     pub fn describe(&self) -> String {
         let codec = self.video.as_ref().map(|v| v.codec.as_str()).or(self.audio.first().map(|a| a.codec.as_str()));
         format!("{}, {}", codec.unwrap_or("unknown"), human_size(self.size))
+    }
+
+    /// With its audio tracks as loud as this in what is made of it, in their order. Those that aren't told stay as they are.
+    pub fn at_levels(mut self, levels: &[f32]) -> MediaInfo {
+        for (track, level) in self.audio.iter_mut().zip(levels) {
+            track.level = if level.is_finite() { level.clamp(0.0, 4.0) } else { 1.0 };
+        }
+        self
     }
 
     pub(crate) fn picture(&self) -> Result<&Video, String> {
@@ -291,6 +313,7 @@ fn add_stream(info: &mut MediaInfo, fields: &HashMap<&str, &str>) {
             channels: number(fields, "channels").unwrap_or(0.0) as u32,
             bitrate: number(fields, "bit_rate").or(number(fields, "TAG:BPS")),
             length: length(fields),
+            ..Audio::default()
         }),
         Some("subtitle") => info.subtitles += 1,
         _ => info.others += 1,

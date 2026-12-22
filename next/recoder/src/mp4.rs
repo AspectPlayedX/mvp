@@ -53,6 +53,22 @@ pub(crate) fn breaks_off(path: &Path) -> bool {
     File::open(path).and_then(ends).is_ok_and(|(promised, length)| promised > length)
 }
 
+/// How many seconds an mp4 says it lasts, read straight from its index: some fifty times as fast as ffprobe. None for any
+/// other file, and for one that doesn't say.
+pub fn mp4_length(path: &Path) -> Option<f64> {
+    let mut file = File::open(path).ok()?;
+    let index = find_in_file(&mut file, b"moov").ok()?;
+    // what is asked for comes first in it
+    let mut data = vec![0; (index.end - index.start).min(512) as usize];
+    file.seek(SeekFrom::Start(index.start)).ok()?;
+    file.read_exact(&mut data).ok()?;
+    let header = find(&data, &(0..data.len()), &[b"mvhd"]).filter(|body| body.len() >= 32)?;
+    let (at, bytes) = length_field(&data, &header, 16);
+    let (scale, length) = (read(&data, at - 4, 4), read(&data, at, bytes));
+    let unknown = length == u64::MAX >> (64 - 8 * bytes);
+    (scale > 0 && length > 0 && !unknown).then(|| length as f64 / scale as f64)
+}
+
 /// The boxes directly inside this stretch of `data`: kind and content.
 fn boxes(data: &[u8], within: Range<usize>) -> Vec<([u8; 4], Range<usize>)> {
     let mut found = Vec::new();
@@ -201,6 +217,25 @@ mod tests {
         let mut moov = [boxed(b"mvhd", &numbers(&[0, 1, 2, 1000, 9, 7])), track(b"vide", 9, &[[20, u32::MAX, 0], [5000, 0, 0]])].concat();
         end_picture(&mut moov, 2.0166667).unwrap();
         assert_eq!(moov, [boxed(b"mvhd", &numbers(&[0, 1, 2, 1000, 2036, 7])), track(b"vide", 2036, &[[20, u32::MAX, 0], [2016, 0, 0]])].concat());
+    }
+
+    #[test]
+    fn the_length_is_read_from_the_index() {
+        let dir = folder("length");
+        let path = dir.join("x.mp4");
+        let file = |mvhd: &[u8]| [boxed(b"ftyp", b"isom"), boxed(b"mdat", &[7; 99]), boxed(b"moov", &boxed(b"mvhd", mvhd))].concat();
+        let tail = [0u8; 80];
+        let old = [numbers(&[0, 1, 2, 1000, 90_500]), tail.to_vec()].concat();
+        // the other version has room for longer ones
+        let new = [numbers(&[1 << 24, 0, 1, 0, 2, 600, 0, 5400]), tail.to_vec()].concat();
+        let broken = [numbers(&[0, 1, 2, 1000, u32::MAX]), tail.to_vec()].concat();
+        for (header, length) in [(old, Some(90.5)), (new, Some(9.0)), (broken, None)] {
+            std::fs::write(&path, file(&header)).unwrap();
+            assert_eq!(mp4_length(&path), length);
+        }
+        std::fs::write(&path, b"RIFF, or anything else").unwrap();
+        assert_eq!(mp4_length(&path), None);
+        assert_eq!(mp4_length(&dir.join("gone.mp4")), None);
     }
 
     #[test]

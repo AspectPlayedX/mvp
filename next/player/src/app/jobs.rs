@@ -10,6 +10,7 @@ use eframe::egui::epaint::RectShape;
 use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, ColorImage, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui};
 use recoder::Canceller;
 
+use super::picked::clips;
 use super::sound::Heard;
 use super::{files, window, Facts, Player};
 use crate::clock::{clock, length, Detail};
@@ -42,10 +43,14 @@ pub enum Then {
     /// A stretch was cut out of `source`. `copy`: it goes to the clipboard, and no more is said about it.
     Cut { source: PathBuf, trim: Trim, copy: bool, heard: Heard },
     Fit,
+    /// one of several that were asked for together
+    FitAll,
     Share,
     Recode,
     Blur,
     Upscale,
+    Merge,
+    Vertical,
     /// What came out has taken the place of this file, and is opened if that one was.
     Replace(PathBuf),
 }
@@ -143,6 +148,11 @@ pub enum Do {
     Finish { source: PathBuf, cut: PathBuf },
     Retry(Errand),
     Undo,
+    /// show this folder again
+    Unhide(PathBuf),
+    CopyAll(Vec<PathBuf>),
+    /// what has been added to be merged
+    Merge,
     /// take an upload off the list
     Forget(String),
 }
@@ -180,6 +190,8 @@ pub struct Jobs {
     cut: Option<Job>,
     long: Option<Job>,
     waiting: VecDeque<Errand>,
+    /// of several that were asked for together, those that are done, and how many were asked for
+    batch: (Vec<Made>, usize),
     done: Option<Done>,
     /// how much of the strip is to be seen, 0-1
     alpha: f32,
@@ -348,6 +360,22 @@ impl Player {
         self.has_offers() || self.pill.is_some()
     }
 
+    /// The same kind of thing for several clips, one after the other. They are told of together.
+    pub(super) fn run_all(&mut self, ctx: &Context, all: Vec<(PathBuf, Step)>) {
+        if !self.is_batch_running() {
+            self.jobs.batch = (Vec::new(), 0);
+        }
+        self.jobs.batch.1 += all.len();
+        for (file, step) in all {
+            self.run(ctx, Some(file), vec![step], Then::FitAll);
+        }
+    }
+
+    fn is_batch_running(&self) -> bool {
+        let ours = |errand: &Errand| matches!(errand.then, Then::FitAll);
+        self.jobs.waiting.iter().any(ours) || self.jobs.long.as_ref().is_some_and(|job| ours(&job.errand))
+    }
+
     pub(super) fn run(&mut self, ctx: &Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then) {
         self.take_on(ctx, Errand { input, steps, then });
     }
@@ -368,7 +396,10 @@ impl Player {
     fn start_job(&mut self, ctx: &Context, errand: Errand) -> Option<Job> {
         let tools = self.tools.get()?;
         let cancel = Canceller::default();
-        let rx = work::spawn(ctx, tools, &self.encoders, errand.input.clone(), errand.steps.clone(), &cancel);
+        let cut = errand.steps.first().and_then(|step| if let Step::Cut(cut) = step { Some(&cut.source) } else { None });
+        let levels = errand.input.as_ref().or(cut).map(|clip| self.hearing.levels(clip)).unwrap_or_default();
+        let input = work::Input { file: errand.input.clone(), levels };
+        let rx = work::spawn(ctx, tools, &self.encoders, input, errand.steps.clone(), &cancel);
         let (title, now) = (String::new(), Instant::now());
         Some(Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, error: None, made: None, uploaded: None, let_go: None, over: false })
     }
@@ -412,7 +443,10 @@ impl Player {
             Do::Show(path) => shell::show_in_folder(&path),
             Do::Finish { source, cut } => self.open_after(ctx, source, cut),
             Do::Retry(errand) => self.take_on(ctx, errand),
-            Do::Undo => self.undo_recycle(ctx),
+            Do::Undo => self.undo(ctx),
+            Do::Unhide(dir) => self.hide(ctx, &dir, false),
+            Do::CopyAll(files) => self.copy_files(ctx, files),
+            Do::Merge => self.show_merge(ctx),
             Do::Forget(url) => self.forget_upload(&url),
         }
     }
@@ -439,6 +473,10 @@ impl Player {
                 continue;
             }
             let Some(job) = slot.take() else { continue };
+            if matches!(job.errand.then, Then::FitAll) && job.cancel.is_cancelled() {
+                // whoever cancels one of them doesn't want the others either
+                self.jobs.waiting.retain(|errand| !matches!(errand.then, Then::FitAll));
+            }
             // the next one first: what there is to say about this one goes by whether the strip is taken
             if let Some(errand) = (!cut).then(|| self.jobs.waiting.pop_front()).flatten() {
                 self.jobs.long = self.start_job(ctx, errand);
@@ -501,13 +539,24 @@ impl Player {
             return self.keep_upload(shared);
         }
         if let Then::Replace(original) = &errand.then {
+            if error.is_none() {
+                // it is as loud as it was to be by itself now
+                self.hearing.set_levels(original, Vec::new());
+            }
             self.come_back(ctx, original, made.as_ref().map(|m| m.file.as_path()), error.is_none(), errand.is_cut());
         }
+        let batch = matches!(errand.then, Then::FitAll);
         if error.is_some() && cancel.is_cancelled() {
-            return self.tell("Cancelled");
+            self.tell("Cancelled");
+            return if batch { self.batch_over() };
         }
         let made = match (made, error) {
             (Some(made), None) => made,
+            (_, why) if batch => {
+                let name = errand.input.as_deref().map(crate::folder::name).unwrap_or_default();
+                self.regret(&format!("{FIT_FAILED} · {name}"), &sentence(&why.unwrap_or_else(|| "unexpected error".into())));
+                return self.batch_over();
+            }
             (_, why) => return self.failed(&title, &sentence(&why.unwrap_or_else(|| "unexpected error".into())), errand),
         };
         self.look_again(ctx);
@@ -536,15 +585,38 @@ impl Player {
                 let copy = Do::Copy(made.file.clone(), Heard::default());
                 self.done(if made.unchanged { "Already fits" } else { "Fitted" }, facts(&made), Some(("Copy", copy)), Some(made.file));
             }
+            Then::FitAll => {
+                self.jobs.batch.0.push(made);
+                self.batch_over();
+            }
             Then::Recode => self.done("Re-encoded", change(made.size, was), Some(("Show in folder", Do::Show(made.file.clone()))), Some(made.file)),
-            then @ (Then::Blur | Then::Upscale) => {
-                let title = if matches!(then, Then::Blur) { "Blurred" } else { "Upscaled" };
+            then @ (Then::Blur | Then::Upscale | Then::Merge | Then::Vertical) => {
+                let title = match then {
+                    Then::Blur => "Blurred",
+                    Then::Upscale => "Upscaled",
+                    Then::Merge => "Merged",
+                    _ => "Cropped",
+                };
                 self.done(title, facts(&made), Some(("Play", Do::Play(made.file.clone()))), Some(made.file));
             }
             Then::Replace(_) => self.done("Original replaced", recoder::human_size(made.size), None, None),
             // it would have ended with a link
             Then::Share => {}
         }
+    }
+
+    /// Say so once all of them are done.
+    fn batch_over(&mut self) {
+        if self.is_batch_running() {
+            return;
+        }
+        let (made, of) = std::mem::take(&mut self.jobs.batch);
+        if made.is_empty() {
+            return;
+        }
+        let title = if made.len() == of { format!("{} fitted", clips(of)) } else { format!("{} of {of} clips fitted", made.len()) };
+        let size = recoder::human_size(made.iter().map(|made| made.size).sum());
+        self.done(&title, size, Some(("Copy", Do::CopyAll(made.into_iter().map(|made| made.file).collect()))), None);
     }
 
     fn done(&mut self, title: &str, facts: String, button: Option<(&'static str, Do)>, file: Option<PathBuf>) {
@@ -564,6 +636,8 @@ impl Player {
             (_, "Re-encoding") => "Re-encode failed",
             (_, "Blurring") => "Blur failed",
             (_, "Upscaling") => "Upscale failed",
+            (_, "Merging") => "Merge failed",
+            (_, "Cropping") => "Crop failed",
             _ => "Replace failed",
         };
         // a cut is still marked, and one key away; whatever was to be replaced is to be looked at first
@@ -606,7 +680,7 @@ impl Player {
         }
         let copied = cut.filter(|job| job.error.is_none() && matches!(job.errand.then, Then::Cut { copy: true, .. })).and_then(|job| job.made);
         if let Some(made) = copied {
-            let _ = files::clipboard(|| shell::copy_file(&made.file));
+            let _ = files::clipboard(|| shell::copy_files(&[made.file]));
         }
         if let Some(link) = long.and_then(|job| job.uploaded) {
             self.keep_upload(link);
@@ -746,7 +820,7 @@ impl Player {
         let mut left = rect.left() + 14.0;
         if let Some(file) = &done.file {
             if drag_file(ui, "job-file-out", pos2(left + 9.0, rect.center().y)) {
-                self.native.drag_out(file);
+                self.native.drag_out(std::slice::from_ref(file));
             }
             left += 28.0;
         }
@@ -814,7 +888,7 @@ impl Player {
             let mut left = rect.left() + 14.0;
             if let Some(file) = &file {
                 if drag_file(ui, "toast-file-out", pos2(left + 8.0, rect.center().y)) {
-                    native.drag_out(file);
+                    native.drag_out(std::slice::from_ref(file));
                 }
                 left += before;
             }

@@ -55,6 +55,8 @@ pub struct UpscaleOptions {
     pub encoders: Vec<String>,
     /// `Scaler::Fsrcnnx` can't do without it
     pub shader: Option<PathBuf>,
+    /// how loud each audio track is to be, see `MediaInfo::at_levels`
+    pub levels: Vec<f32>,
     /// None: next to the source
     pub destination: Option<PathBuf>,
 }
@@ -114,7 +116,7 @@ fn filters(options: &UpscaleOptions, video: &Video, (width, height): (u32, u32),
 /// Makes a larger copy of a file, blocking until done. The original stays as it is.
 pub fn upscale(tools: &Tools, options: &UpscaleOptions, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<MediaInfo, String> {
     let ffmpeg = tools.ffmpeg()?;
-    let info = probe(tools, &options.source)?;
+    let info = probe(tools, &options.source)?.at_levels(&options.levels);
     info.expect_whole()?;
     let video = info.picture()?;
     let size = upscaled_size(video.width, video.height, options.lines).ok_or_else(|| format!("Already {}p", video.width.min(video.height)))?;
@@ -189,6 +191,7 @@ mod tests {
                 hardware: true,
                 encoders: Vec::new(),
                 shader: Some("C:/some folder/FSRCNNX.glsl".into()),
+                levels: Vec::new(),
                 destination: None,
             };
             filters(&options, video, (3840, 2160), encoder)

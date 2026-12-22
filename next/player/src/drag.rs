@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eframe::egui::{pos2, Pos2};
 use windows::core::{implement, Ref, Result, HSTRING};
@@ -18,7 +18,8 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, CLSID_DragDropHelper, DefSubclassProc, DragQueryFileW, IDropTargetHelper, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop, HDROP,
+    BHID_DataObject, CLSID_DragDropHelper, DefSubclassProc, DragQueryFileW, IDropTargetHelper, ILCreateFromPathW, ILFree, IShellItem, SHCreateItemFromParsingName,
+    SHCreateShellItemArrayFromIDLists, SHDoDragDrop, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetCursorPos, PostMessageW, SetForegroundWindow, WM_LBUTTONUP, WM_MOUSEMOVE};
 
@@ -36,17 +37,40 @@ pub struct Files {
 pub(crate) struct Drags {
     held: RefCell<Option<Files>>,
     dropped: RefCell<Option<Files>>,
-    /// a file of ours that is about to leave
-    pulled: RefCell<Option<PathBuf>>,
-    /// it is under the pointer now
+    /// files of ours that are about to leave
+    pulled: RefCell<Vec<PathBuf>>,
+    /// they are under the pointer now
     out: Cell<bool>,
+    /// where they are, once they are back over the window
+    back: Cell<Option<Pos2>>,
+    /// where they were let go over it
+    landed: Cell<Option<Pos2>>,
+    /// there is something under them now that takes them
+    welcome: Cell<bool>,
 }
 
 impl Drags {
     /// Whether the drag can begin.
-    pub(crate) fn pull(&self, file: &Path) -> bool {
-        *self.pulled.borrow_mut() = std::path::absolute(file).ok().filter(|_| !self.out.get());
-        self.pulled.borrow().is_some()
+    pub(crate) fn pull(&self, files: &[PathBuf]) -> bool {
+        let files = if self.out.get() { &[] } else { files };
+        *self.pulled.borrow_mut() = files.iter().filter_map(|file| std::path::absolute(file).ok()).collect();
+        (self.landed.take(), self.welcome.set(false));
+        !self.pulled.borrow().is_empty()
+    }
+
+    /// Where files of ours are held over the window, after they had left it.
+    pub(crate) fn back(&self) -> Option<Pos2> {
+        self.back.get()
+    }
+
+    /// Where they were let go, once.
+    pub(crate) fn landed(&self) -> Option<Pos2> {
+        self.landed.take()
+    }
+
+    /// Whether letting go of them now would do anything.
+    pub(crate) fn welcome(&self, on: bool) {
+        self.welcome.set(on);
     }
 
     pub(crate) fn dragging(&self) -> bool {
@@ -101,6 +125,13 @@ impl Target {
         }
     }
 
+    /// The same for files of our own.
+    fn follow(&self, at: Option<Pos2>) {
+        if self.native.drags().back.replace(at) != at {
+            self.native.ctx().request_repaint();
+        }
+    }
+
     /// Tells the other program what would happen to its files: they are only read. Moving is never accepted, or it would delete
     /// them afterwards.
     ///
@@ -108,7 +139,8 @@ impl Target {
     /// `effect` holds what the other program allows.
     unsafe fn answer(&self, effect: *mut DROPEFFECT) -> DROPEFFECT {
         let allowed = unsafe { *effect };
-        let welcome = self.native.drags().held.borrow().is_some();
+        let drags = self.native.drags();
+        let welcome = if drags.out.get() { drags.welcome.get() } else { drags.held.borrow().is_some() };
         let answer = [DROPEFFECT_COPY, DROPEFFECT_LINK].into_iter().find(|e| welcome && allowed.contains(*e)).unwrap_or(DROPEFFECT_NONE);
         unsafe { *effect = answer };
         answer
@@ -117,9 +149,13 @@ impl Target {
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        // a file of our own is already here
-        let paths = data.as_ref().filter(|_| !self.native.dragging()).map(files).unwrap_or_default();
-        self.hold((!paths.is_empty()).then(|| Files { paths, at: self.point(at) }));
+        if self.native.dragging() {
+            // our own, which are here already
+            self.follow(Some(self.point(at)));
+        } else {
+            let paths = data.as_ref().map(files).unwrap_or_default();
+            self.hold((!paths.is_empty()).then(|| Files { paths, at: self.point(at) }));
+        }
         let answer = unsafe { self.answer(effect) };
         if let Some(helper) = &self.helper {
             let _ = unsafe { helper.DragEnter(self.native.window(), data.as_ref(), &POINT { x: at.x, y: at.y }, answer) };
@@ -128,8 +164,12 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let moved = self.native.held().map(|files| Files { at: self.point(at), ..files });
-        self.hold(moved);
+        if self.native.dragging() {
+            self.follow(Some(self.point(at)));
+        } else {
+            let moved = self.native.held().map(|files| Files { at: self.point(at), ..files });
+            self.hold(moved);
+        }
         let answer = unsafe { self.answer(effect) };
         if let Some(helper) = &self.helper {
             let _ = unsafe { helper.DragOver(&POINT { x: at.x, y: at.y }, answer) };
@@ -138,6 +178,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        self.follow(None);
         self.hold(None);
         if let Some(helper) = &self.helper {
             let _ = unsafe { helper.DragLeave() };
@@ -149,6 +190,11 @@ impl IDropTarget_Impl for Target_Impl {
         let answer = unsafe { self.answer(effect) };
         if let Some(helper) = &self.helper {
             let _ = unsafe { helper.Drop(data.as_ref(), &POINT { x: at.x, y: at.y }, answer) };
+        }
+        if self.native.dragging() {
+            self.native.drags().landed.set(Some(self.point(at)).filter(|_| answer != DROPEFFECT_NONE));
+            self.follow(None);
+            return Ok(());
         }
         let files = self.native.held().filter(|_| answer != DROPEFFECT_NONE).map(|files| Files { at: self.point(at), ..files });
         // The other program still has the keyboard, but the next key is meant for the player. OLE has it allowed to come forward, and
@@ -177,23 +223,29 @@ fn files(data: &IDataObject) -> Vec<PathBuf> {
     names
 }
 
-/// What Explorer would hand over for that file, its picture included.
-pub(crate) fn data_of(file: &Path) -> Result<IDataObject> {
+/// What Explorer would hand over for these files, their picture included. They may be from several folders.
+pub(crate) fn data_of(files: &[PathBuf]) -> Result<IDataObject> {
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file), None)?;
-        item.BindToHandler(None, &BHID_DataObject)
+        if let [file] = files {
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file.as_path()), None)?;
+            return item.BindToHandler(None, &BHID_DataObject);
+        }
+        let ids: Vec<_> = files.iter().map(|file| ILCreateFromPathW(&HSTRING::from(file.as_path())).cast_const()).filter(|id| !id.is_null()).collect();
+        let data = SHCreateShellItemArrayFromIDLists(&ids).and_then(|all| all.BindToHandler(None, &BHID_DataObject));
+        ids.iter().for_each(|id| ILFree(Some(*id)));
+        data
     }
 }
 
 /// The whole drag, from a message of its own. It returns once the file is dropped somewhere or the user gives up. Until then
 /// Windows goes on delivering messages, and with them frames.
 pub(crate) fn out(native: &Native) {
-    let Some(file) = native.drags().pulled.borrow_mut().take() else { return };
+    let files = std::mem::take(&mut *native.drags().pulled.borrow_mut());
     // let go in the meantime
-    if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+    if files.is_empty() || unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 {
         return;
     }
-    let Ok(data) = data_of(&file) else { return };
+    let Ok(data) = data_of(&files) else { return };
     native.drags().out.set(true);
     unsafe {
         // OLE holds back every other message until the mouse has moved for the first time
@@ -202,6 +254,7 @@ pub(crate) fn out(native: &Native) {
         let _ = SHDoDragDrop(Some(native.window()), &data, None, DROPEFFECT_COPY);
     }
     native.drags().out.set(false);
+    native.drags().back.set(None);
     let_go(native);
 }
 
@@ -230,9 +283,7 @@ mod tests {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::DROPEFFECT_MOVE;
-    use windows::Win32::UI::Shell::{
-        FOLDERID_ComputerFolder, ILCreateFromPathW, SHCreateShellItemArrayFromIDLists, SHGetKnownFolderItem, KF_FLAG_DEFAULT,
-    };
+    use windows::Win32::UI::Shell::{FOLDERID_ComputerFolder, SHGetKnownFolderItem, KF_FLAG_DEFAULT};
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, MSG, PM_REMOVE};
 
     const HERE: POINTL = POINTL { x: 340, y: 250 };
@@ -250,14 +301,10 @@ mod tests {
         let clip = std::env::temp_dir().join(format!("mvp-next {test} #1 日本 {}.mp4", std::process::id()));
         let files = vec![std::path::absolute("Cargo.toml").unwrap(), clip];
         std::fs::write(&files[1], "").unwrap();
-        unsafe {
-            let ids: Vec<_> = files.iter().map(|f| ILCreateFromPathW(&HSTRING::from(f.as_path())).cast_const()).collect();
-            assert!(ids.iter().all(|id| !id.is_null()));
-            let data = SHCreateShellItemArrayFromIDLists(&ids).unwrap().BindToHandler(None, &BHID_DataObject).unwrap();
-            // only its name is needed from here on
-            std::fs::remove_file(&files[1]).unwrap();
-            (files, data)
-        }
+        let data = data_of(&files).unwrap();
+        // only its name is needed from here on
+        std::fs::remove_file(&files[1]).unwrap();
+        (files, data)
     }
 
     fn target(native: &'static Native) -> IDropTarget {
@@ -314,29 +361,40 @@ mod tests {
     }
 
     #[test]
-    fn a_file_of_our_own_is_not_taken_back() {
+    fn a_file_of_our_own_is_only_taken_back_where_there_is_a_place_for_it() {
         let _alone = alone();
         with_window(|_, native| {
-            let data = data_of(Path::new("C:\\Windows\\explorer.exe")).unwrap();
+            let (data, target) = (data_of(&["C:\\Windows\\explorer.exe".into()]).unwrap(), target(native));
             native.drags().out.set(true);
-            assert_eq!(enter(&target(native), &data, DROPEFFECT_COPY), DROPEFFECT_NONE);
-            assert_eq!(native.held(), None);
-            assert!(!native.drags().pull(Path::new("Cargo.toml")), "nor pulled twice");
+            assert_eq!(enter(&target, &data, DROPEFFECT_COPY), DROPEFFECT_NONE);
+            assert_eq!(native.held(), None, "it is nobody else's");
+            assert!(native.drags().back().is_some());
+            assert!(!native.drags().pull(&["Cargo.toml".into()]), "nor pulled twice");
+            let mut effect = DROPEFFECT_COPY;
+            unsafe { target.Drop(&data, KEYS, HERE, &mut effect) }.unwrap();
+            assert_eq!((effect, native.drags().landed()), (DROPEFFECT_NONE, None));
+            native.drags().welcome(true);
+            assert_eq!(enter(&target, &data, DROPEFFECT_COPY), DROPEFFECT_COPY);
+            let at = native.drags().back();
+            effect = DROPEFFECT_COPY;
+            unsafe { target.Drop(&data, KEYS, HERE, &mut effect) }.unwrap();
+            assert_eq!((native.drags().back(), native.drags().landed()), (None, at));
+            assert_eq!((native.drags().landed(), native.dropped()), (None, None), "only once, and nobody else's");
             native.drags().out.set(false);
-            assert_eq!(enter(&target(native), &data, DROPEFFECT_COPY), DROPEFFECT_COPY);
+            assert_eq!(enter(&target, &data, DROPEFFECT_COPY), DROPEFFECT_COPY);
         });
     }
 
     #[test]
     fn nothing_is_dragged_once_the_button_is_up() {
         with_window(|_, native| {
-            native.drag_out(Path::new("Cargo.toml"));
-            assert_eq!(native.drags().pulled.borrow().as_deref(), Some(std::path::absolute("Cargo.toml").unwrap().as_path()));
+            native.drag_out(&["Cargo.toml".into()]);
+            assert_eq!(*native.drags().pulled.borrow(), [std::path::absolute("Cargo.toml").unwrap()]);
             let mut message = MSG::default();
             while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
                 unsafe { DispatchMessageW(&message) };
             }
-            assert!(native.drags().pulled.borrow().is_none() && !native.dragging());
+            assert!(native.drags().pulled.borrow().is_empty() && !native.dragging());
         });
     }
 

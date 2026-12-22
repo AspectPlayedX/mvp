@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 use recoder::{
-    BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions, CutOptions, Event, FitEvent, FitOptions, FitPrefs, MediaInfo, Picture, Scaler,
-    Scratch, Tools, UpscaleOptions,
+    BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions, CutOptions, Event, FitEvent, FitOptions, FitPrefs, MediaInfo, MergeOptions, Part,
+    Picture, Scaler, Scratch, Tools, UpscaleOptions, VerticalOptions,
 };
 
 use crate::shell;
@@ -67,6 +67,10 @@ pub enum Step {
     Blur { config: Box<BlurConfig>, rife_card: Option<i32> },
     /// A larger picture, in a new file beside the original. `shader` is for `Scaler::Fsrcnnx`.
     Upscale { scaler: Scaler, lines: u32, codec: CodecKey, hardware: bool, shader: Option<PathBuf> },
+    /// Several clips, or stretches of them, one after another in one video.
+    Merge { parts: Vec<Part>, target: PathBuf, hardware: bool },
+    /// An upright video of a piece of the picture. `at`: where that is, 0-1.
+    Vertical { part: Part, at: f64, target: PathBuf, hardware: bool },
     Upload { host: Host, userhash: Option<String> },
     /// The original goes to the Recycle Bin, and what the step before has made next to it gets its name.
     Replace { original: PathBuf },
@@ -119,8 +123,17 @@ pub fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
-/// Run the steps in a thread. `input` is what the first step works on, unless that is a cut, which knows its source.
-pub fn spawn(ctx: &Context, tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<Step>, cancel: &Canceller) -> Receiver<Msg> {
+/// What a job begins with.
+#[derive(Default)]
+pub struct Input {
+    /// what the first step works on, unless that is a cut, which knows its source, or takes several
+    pub file: Option<PathBuf>,
+    /// how loud each of its audio tracks is to be, see `MediaInfo::at_levels`; empty where all stay as they are
+    pub levels: Vec<f32>,
+}
+
+/// Run the steps in a thread.
+pub fn spawn(ctx: &Context, tools: &Tools, encoders: &Encoders, input: Input, steps: Vec<Step>, cancel: &Canceller) -> Receiver<Msg> {
     spawn_with(World { recycle, upload: upload::upload }, ctx, tools, encoders, input, steps, cancel)
 }
 
@@ -130,7 +143,7 @@ struct World {
     upload: fn(&Path, Host, Option<&str>, &Canceller, &mut dyn FnMut(f64)) -> Result<String, String>,
 }
 
-fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, input: Option<PathBuf>, steps: Vec<Step>, cancel: &Canceller) -> Receiver<Msg> {
+fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, input: Input, steps: Vec<Step>, cancel: &Canceller) -> Receiver<Msg> {
     let (tx, rx) = channel();
     let (ctx, tools, encoders, cancel) = (ctx.clone(), tools.clone(), Arc::clone(encoders), cancel.clone());
     thread::spawn(move || {
@@ -138,7 +151,8 @@ fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, i
             let _ = tx.send(m);
             ctx.request_repaint();
         };
-        let mut job = Job { world, tools: &tools, encoders: &encoders, cancel: &cancel, send: &send, file: input, made: None, stretch: None, aside: None, parcel: None };
+        let Input { file, levels } = input;
+        let mut job = Job { world, tools: &tools, encoders: &encoders, cancel: &cancel, send: &send, file, levels, made: None, stretch: None, aside: None, parcel: None };
         // whatever happens in there, the player hears that it is over
         let done = catch_unwind(AssertUnwindSafe(|| job.run(steps))).unwrap_or_else(|_| Err("Unexpected error".into()));
         if let Err(why) = done {
@@ -161,6 +175,8 @@ struct Job<'a> {
     send: &'a dyn Fn(Msg),
     /// what the next step works on
     file: Option<PathBuf>,
+    /// for the first step that makes something: whatever it makes is as loud as it should be
+    levels: Vec<f32>,
     /// the same file if this job has made it: only such a one may take an original's place, or be removed
     made: Option<Made>,
     /// a cut that is left to the fit after it
@@ -194,8 +210,8 @@ impl Job<'_> {
         while let Some(step) = steps.next() {
             match step {
                 Step::Cut(options) if matches!(steps.peek(), Some(Step::Fit { .. })) && has_picture(self.tools, &options) => self.stretch = Some(options),
-                Step::Cut(options) if matches!(steps.peek(), Some(Step::Convert { .. } | Step::Blur { .. } | Step::Upscale { .. } | Step::Upload { .. })) => self.cut_aside(options)?,
-                Step::Cut(options) => self.cut(&options)?,
+                Step::Cut(options) if matches!(steps.peek(), Some(Step::Convert { .. } | Step::Blur { .. } | Step::Upscale { .. } | Step::Upload { .. })) => self.cut_aside("Cutting", options)?,
+                Step::Cut(options) => self.cut(options)?,
                 Step::Blur { config, rife_card } => self.blur(*config, rife_card)?,
                 Step::Upscale { scaler, lines, codec, hardware, shader } => self.upscale(scaler, lines, codec, hardware, shader)?,
                 Step::Convert { codec, quality, hardware, heard, replace } => {
@@ -209,7 +225,26 @@ impl Job<'_> {
                     let to_be_sent = matches!(steps.peek(), Some(Step::Upload { .. }));
                     self.fit(target_bytes, prefs, heard, to_be_sent)?;
                 }
-                Step::Upload { host, userhash } => self.upload(host, userhash.as_deref())?,
+                Step::Merge { parts, target, hardware } => {
+                    self.begin("Merging", file_name(&target))?;
+                    let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
+                    let options = MergeOptions { parts, target, hardware, encoders };
+                    let made = recoder::merge(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
+                    self.finish(Made::of(made));
+                }
+                Step::Vertical { part, at, target, hardware } => {
+                    self.begin("Cropping", file_name(&target))?;
+                    let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
+                    let options = VerticalOptions { part, at, target, hardware, encoders };
+                    let made = recoder::vertical(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
+                    self.finish(Made::of(made));
+                }
+                Step::Upload { host, userhash } => {
+                    if !self.levels.is_empty() {
+                        self.as_loud_as_wanted()?;
+                    }
+                    self.upload(host, userhash.as_deref())?;
+                }
                 Step::Replace { original } => self.replace(&original)?,
             }
         }
@@ -253,22 +288,35 @@ impl Job<'_> {
         Ok(self.encoders.get().map_or(Vec::new(), |info| info.usable.clone()))
     }
 
-    fn cut(&mut self, options: &CutOptions) -> Result<(), String> {
+    fn cut(&mut self, mut options: CutOptions) -> Result<(), String> {
         self.begin("Cutting", file_name(&options.target))?;
-        let made = recoder::cut_probed(self.tools, options, self.cancel, |share| self.progress(share))?;
+        options.levels = std::mem::take(&mut self.levels);
+        let made = recoder::cut_probed(self.tools, &options, self.cancel, |share| self.progress(share))?;
         self.finish(Made::of(made));
         Ok(())
     }
 
-    fn cut_aside(&mut self, mut options: CutOptions) -> Result<(), String> {
+    fn cut_aside(&mut self, title: &str, mut options: CutOptions) -> Result<(), String> {
         let folder = Scratch::new().map_err(|_| NO_SCRATCH)?;
         let beside = options.target.parent().map(Path::to_path_buf).unwrap_or_default();
         options.target = folder.join(file_name(&options.target));
-        self.begin("Cutting", file_name(&options.target))?;
+        options.levels = std::mem::take(&mut self.levels);
+        self.begin(title, file_name(&options.target))?;
         let cut = recoder::cut_probed(self.tools, &options, self.cancel, |share| self.progress(share))?;
         self.file = Some(cut.path);
         self.aside = Some(Aside { beside, source: options.source, _folder: folder });
         Ok(())
+    }
+
+    /// The whole clip, only to be sent: its picture is copied, its sound is as loud as somebody has set it.
+    fn as_loud_as_wanted(&mut self) -> Result<(), String> {
+        let source = self.source()?;
+        let info = recoder::probe(self.tools, &source)?;
+        if info.duration <= 0.0 {
+            return Err("Length unknown".into());
+        }
+        let (target, end) = (source.clone(), info.duration);
+        self.cut_aside("Preparing", CutOptions { source, target, start: 0.0, end, exact: false, overwrite: false, audio_only: false, keyframes: None, levels: Vec::new() })
     }
 
     /// Where the result goes if that isn't beside what is worked on.
@@ -282,7 +330,8 @@ impl Job<'_> {
         let engine = BlurEngine::find().ok_or("Blur isn't installed")?.on_card(rife_card);
         let encoders = if config.gpu_encoding { self.usable_encoders()? } else { Vec::new() };
         let dated = config.copy_dates.then(|| fs::metadata(self.aside.as_ref().map_or(&source, |aside| &aside.source)).ok()).flatten();
-        let options = BlurOptions { source, config, destination: self.destination(), encoders };
+        let levels = std::mem::take(&mut self.levels);
+        let options = BlurOptions { source, config, destination: self.destination(), encoders, levels };
         let made = recoder::blur(self.tools, &engine, &options, self.cancel, &mut |event| match event {
             BlurEvent::Progress(share) => self.progress(share),
             BlurEvent::Picture(picture) => (self.send)(Msg::Picture(picture)),
@@ -296,7 +345,8 @@ impl Job<'_> {
         let source = self.source()?;
         self.begin("Upscaling", file_name(&source))?;
         let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
-        let options = UpscaleOptions { source, scaler, lines, codec, hardware, encoders, shader, destination: self.destination() };
+        let levels = std::mem::take(&mut self.levels);
+        let options = UpscaleOptions { source, scaler, lines, codec, hardware, encoders, shader, destination: self.destination(), levels };
         let made = recoder::upscale(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
         self.finish(Made::of(made));
         Ok(())
@@ -305,7 +355,8 @@ impl Job<'_> {
     fn convert(&mut self, source: PathBuf, codec: CodecKey, quality: u8, hardware: bool, heard: Option<Vec<usize>>) -> Result<(), String> {
         self.begin("Re-encoding", file_name(&source))?;
         let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
-        let options = ConvertOptions { sources: vec![source], codec, slider: quality, hardware, encoders, heard, destination: self.destination() };
+        let levels = std::mem::take(&mut self.levels);
+        let options = ConvertOptions { sources: vec![source], codec, slider: quality, hardware, encoders, heard, destination: self.destination(), levels };
         let mut result = Err(CANCELLED.into());
         recoder::convert(self.tools, &options, self.cancel, |event| match event {
             Event::Started { .. } => self.progress(0.0),
@@ -320,7 +371,7 @@ impl Job<'_> {
         let stretch = self.stretch.take();
         let name = stretch.as_ref().map_or_else(|| self.source().map(|file| file_name(&file)), |cut| Ok(file_name(&cut.target)))?;
         self.begin("Fitting", name.clone())?;
-        let mut options = FitOptions { target_bytes, prefs, heard, ..FitOptions::default() };
+        let mut options = FitOptions { target_bytes, prefs, heard, levels: std::mem::take(&mut self.levels), ..FitOptions::default() };
         match stretch {
             Some(cut) => {
                 let near = || recoder::probe(self.tools, &cut.source).and_then(|info| recoder::keyframes_near(self.tools, &info, cut.start, cut.end));
@@ -505,12 +556,18 @@ mod tests {
 
         fn cut(&self, name: &str) -> CutOptions {
             let (source, target) = (self.clip.clone(), self.folder.join(name));
-            CutOptions { source, target, start: 0.5, end: 2.0, overwrite: false, exact: true, audio_only: false, keyframes: None }
+            CutOptions { source, target, start: 0.5, end: 2.0, overwrite: false, exact: true, audio_only: false, keyframes: None, levels: Vec::new() }
         }
 
         /// The clip through all the steps, to the last message. `player` sees each one first.
-        fn run(&self, world: World, steps: Vec<Step>, cancel: &Canceller, mut player: impl FnMut(&Msg)) -> Heard {
-            let rx = spawn_with(world, &Context::default(), &self.tools, &Encoders::default(), Some(self.clip.clone()), steps, cancel);
+        fn run(&self, world: World, steps: Vec<Step>, cancel: &Canceller, player: impl FnMut(&Msg)) -> Heard {
+            self.run_at(&[], world, steps, cancel, player)
+        }
+
+        /// The same with its audio tracks as loud as this.
+        fn run_at(&self, levels: &[f32], world: World, steps: Vec<Step>, cancel: &Canceller, mut player: impl FnMut(&Msg)) -> Heard {
+            let input = Input { file: Some(self.clip.clone()), levels: levels.to_vec() };
+            let rx = spawn_with(world, &Context::default(), &self.tools, &Encoders::default(), input, steps, cancel);
             let mut heard = Heard::default();
             for msg in rx {
                 player(&msg);
@@ -546,6 +603,57 @@ mod tests {
 
     fn fit(target_bytes: u64) -> Step {
         Step::Fit { target_bytes, prefs: FitPrefs::default(), heard: vec![0] }
+    }
+
+    /// How loud a track of a file is, in dB.
+    fn loudness(tools: &Tools, file: &Path, track: usize) -> f64 {
+        let mut ffmpeg = Command::new(tools.ffmpeg.as_ref().unwrap());
+        let out = ffmpeg.args(["-hide_banner", "-i"]).arg(file).args(["-map", &format!("0:a:{track}"), "-af", "volumedetect", "-f", "null", "-"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        said.split("mean_volume: ").nth(1).and_then(|rest| rest.split(' ').next()?.parse().ok()).unwrap_or_else(|| panic!("{said}"))
+    }
+
+    #[test]
+    fn a_track_that_was_turned_down_is_quieter_in_whatever_comes_first() {
+        static SENT: Mutex<Option<(f64, f64, f64)>> = Mutex::new(None);
+        let Some(room) = Room::new("levels") else { return };
+        let was = loudness(&room.tools, &room.clip, 0);
+        let near = |is: f64, wanted: f64| assert!((is - wanted).abs() < 0.7, "{is} instead of {wanted}");
+        // cut out, and then again: it isn't turned down twice
+        let steps = vec![Step::Cut(room.cut("cut.mp4")), recode(false)];
+        let heard = room.run_at(&[0.5, 1.0], WORLD, steps, &Canceller::default(), |_| {});
+        let made = &heard.made.last().unwrap().file;
+        near(loudness(&room.tools, made, 0), was - 6.0);
+        near(loudness(&room.tools, made, 1), was);
+        // a file that would go up as it is
+        let world = World {
+            upload: |file, _, _, _, _| {
+                let tools = tools().unwrap();
+                *SENT.lock().unwrap() = Some((loudness(&tools, file, 0), loudness(&tools, file, 1), recoder::probe(&tools, file)?.duration));
+                Ok(LINK.into())
+            },
+            ..WORLD
+        };
+        let heard = room.run_at(&[1.0, 0.5], world, vec![Step::Upload { host: Host::Catbox, userhash: None }], &Canceller::default(), |_| {});
+        assert_eq!(heard.said, ["Preparing: clip.mp4", "Uploading: clip.mp4", "uploaded", "finished"]);
+        let (first, second, long) = SENT.lock().unwrap().unwrap();
+        near(first, was);
+        near(second, was - 6.0);
+        assert!((long - 3.0).abs() < 0.1, "{long}");
+    }
+
+    #[test]
+    fn clips_become_one_and_pieces_upright() {
+        let Some(room) = Room::new("merge") else { return };
+        let part = |range| Part { source: room.clip.clone(), range, heard: vec![0], levels: Vec::new() };
+        let merge = Step::Merge { parts: vec![part(None), part(Some((0.5, 1.5)))], target: room.folder.join("both.mp4"), hardware: false };
+        let heard = room.run(WORLD, vec![merge], &Canceller::default(), |_| {});
+        assert_eq!(heard.said, ["Merging: both.mp4", "made both.mp4", "finished"]);
+        assert!((heard.made[0].length - 4.0).abs() < 0.1, "{:?}", heard.made[0]);
+        let crop = Step::Vertical { part: part(Some((1.0, 2.0))), at: 0.5, target: room.folder.join("tall.mp4"), hardware: false };
+        let heard = room.run(WORLD, vec![crop], &Canceller::default(), |_| {});
+        assert_eq!(heard.said, ["Cropping: tall.mp4", "made tall.mp4", "finished"]);
+        assert_eq!((heard.made[0].width, heard.made[0].height), (1080, 1920));
     }
 
     #[test]
@@ -755,7 +863,7 @@ mod tests {
         let heard = room.run(broken, vec![recode(true)], &Canceller::default(), |_| {});
         assert_eq!(heard.said[4..], ["failed: Unexpected error", "finished"]);
         // nothing to work on is an error too, not silence
-        let rx = spawn_with(WORLD, &Context::default(), &room.tools, &Encoders::default(), None, vec![recode(false)], &Canceller::default());
+        let rx = spawn_with(WORLD, &Context::default(), &room.tools, &Encoders::default(), Input::default(), vec![recode(false)], &Canceller::default());
         assert!(matches!(&rx.iter().collect::<Vec<_>>()[..], [Msg::Failed(why), Msg::Finished] if why == "No file"));
     }
 }

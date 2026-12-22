@@ -8,8 +8,11 @@ mod files;
 mod jobs;
 mod keys;
 mod menu;
+mod picked;
+mod pull;
 #[cfg(feature = "robot")]
 mod robot;
+mod shelf;
 mod sound;
 mod start;
 mod window;
@@ -28,6 +31,7 @@ use crate::chrome::{self, Layout, Marks, Press};
 use crate::folder::Folder;
 use crate::input::{self, Clicks, Does};
 use crate::later::Later;
+use crate::library::Library;
 use crate::mpv::{self, Mpv, Started};
 use crate::native::{self, Native};
 use crate::peek::{For, Peek};
@@ -201,6 +205,7 @@ pub struct Player {
     /// where it was a frame ago
     sheet: Option<Rect>,
     other: dialogs::Other,
+    others: dialogs::Others,
     /// the window may close although something is still running
     leaving: bool,
     /// see `go_first`, which `main` has already asked for
@@ -209,6 +214,8 @@ pub struct Player {
     active: bool,
     jobs: jobs::Jobs,
     last_cut: Option<jobs::LastCut>,
+    /// what has been added to be merged
+    pieces: Vec<panels::Piece>,
     /// the clip is closed for as long as its file is being replaced
     stopped: Option<jobs::Stopped>,
     toast: Option<jobs::Toast>,
@@ -222,8 +229,23 @@ pub struct Player {
     picker: Picker<files::Purpose>,
     /// what other threads are finding out or doing
     asked: Vec<files::Asked>,
-    /// clips recycled since the start, for Ctrl+Z
-    trashed: Vec<files::Binned>,
+    /// what was recycled, moved and renamed since the start, for Ctrl+Z
+    deeds: files::Deeds,
+    library: Library,
+    /// the clips that are selected in the list that is shown
+    picked: picked::Picked,
+    /// clips that are being pulled off a list, and where they are in this frame
+    pull: Option<pull::Pull>,
+    over: Option<pull::Over>,
+    /// the folder they are over, and whether they are let go of in this frame after they had left the window
+    drop_on: Option<PathBuf>,
+    landed: bool,
+    /// the open clip is being renamed in the title
+    naming: Option<chrome::Naming>,
+    /// when the name in the title was last clicked
+    named: f64,
+    /// Ctrl and an arrow: which way, and when
+    jumped: Option<(bool, f64)>,
     /// Ctrl+Z was pressed before Windows was done with the last one
     undo_next: bool,
     /// the file held over the window, and what dropping it would do
@@ -318,11 +340,13 @@ impl Player {
             moved: Vec2::ZERO,
             sheet: None,
             other: dialogs::Other::default(),
+            others: dialogs::Others::default(),
             leaving: false,
             first: true,
             active: true,
             jobs: jobs::Jobs::default(),
             last_cut: None,
+            pieces: Vec::new(),
             stopped: None,
             toast: None,
             pill: None,
@@ -332,7 +356,16 @@ impl Player {
             away: false,
             picker: Picker::default(),
             asked: Vec::new(),
-            trashed: Vec::new(),
+            deeds: files::Deeds::new(),
+            library: Library::load(),
+            picked: picked::Picked::default(),
+            pull: None,
+            over: None,
+            drop_on: None,
+            landed: false,
+            naming: None,
+            named: f64::NEG_INFINITY,
+            jumped: None,
             undo_next: false,
             held: None,
             shared: settings::load_uploads(),
@@ -371,6 +404,12 @@ impl Player {
             self.hearing.forget();
         }
         self.trim = None;
+        self.naming = None;
+        if self.clip.is_none() {
+            // it was chosen on the start screen, which is where Back leads to again
+            self.start.cursor = Some(path.to_path_buf());
+            self.picked.clear();
+        }
         self.past.clear();
         self.timeline.reset();
         self.peek.stop_hover();
@@ -413,7 +452,10 @@ impl Player {
         self.past.clear();
         self.timeline.reset();
         self.transport.close();
-        self.clip = None;
+        // the keyboard is at the clip that was open
+        self.start.cursor = self.clip.take().map(|clip| clip.path.clone()).or(self.start.cursor.take());
+        self.naming = None;
+        self.picked.clear();
         self.clips.close();
         self.start.refresh();
     }
@@ -681,7 +723,7 @@ impl Player {
         let Some(at) = at else { return };
         if pressed {
             // a quick one is over again by the time it is seen
-            let ours = (picture.is_pointer_button_down_on() || picture.clicked()) && !f.menu && !self.place.is_busy();
+            let ours = (picture.is_pointer_button_down_on() || picture.clicked()) && !f.menu && self.naming.is_none() && !self.place.is_busy();
             let double = input::double_click(self.native.preferences().double_click);
             if self.clicks.press(f.now, at, ours, f.since_click, double) == Does::Double {
                 self.transport.unclick();
@@ -722,7 +764,16 @@ impl Player {
             Press::Copy => self.cut_and_copy(ctx, now, f.now),
             Press::Cut => self.cut(ctx, now, f.now),
             Press::Back => self.close(),
-            Press::Clips => self.clips.toggle(),
+            Press::Clips => {
+                self.clips.toggle();
+                self.picked.clear();
+                let double = input::double_click(self.native.preferences().double_click);
+                if f.now - std::mem::replace(&mut self.named, f.now) < double {
+                    // the first click has opened the list, and this one has closed it again
+                    self.named = f64::NEG_INFINITY;
+                    self.start_naming();
+                }
+            }
         }
     }
 
@@ -838,9 +889,29 @@ impl Player {
             buttons: self.has_buttons(f),
             until: self.sheet.filter(|sheet| sheet.top() < strip.bottom()).map_or(f32::INFINITY, |sheet| sheet.left()),
         };
-        if let Some(press) = chrome::title(&mut part, strip, &title) {
+        let press = chrome::title(&mut part, strip, &title, self.naming.as_mut());
+        if let Some(press) = press {
             let now = self.transport.now();
             self.press(&ui.ctx().clone(), press, &now, f);
+        }
+        match self.naming.as_ref().and_then(|naming| naming.done) {
+            Some(keep) => self.end_naming(ui.ctx(), keep),
+            None => {}
+        }
+    }
+
+    /// The name in the title can be typed over.
+    fn start_naming(&mut self) {
+        if let Some(clip) = self.clip.as_ref().filter(|_| self.panel.is_none()) {
+            self.naming = Some(chrome::Naming::of(&clip.path));
+        }
+    }
+
+    fn end_naming(&mut self, ctx: &Context, keep: bool) {
+        let Some(mut naming) = self.naming.take() else { return };
+        let clip = self.clip.as_ref().map(|c| c.path.clone());
+        if let Some(old) = clip.filter(|_| keep && naming.form.problem().is_none()) {
+            self.rename(ctx, old, naming.form.target());
         }
     }
 
@@ -925,6 +996,7 @@ impl eframe::App for Player {
         if !f.menu && self.panel.is_none() {
             self.keys(&ctx, &f);
         }
+        self.follow_pull(&ctx);
 
         let picture = ui.interact(f.window, Id::unique("picture"), input::GROUND);
         ui.painter().add(self.scene.video(f.window));
@@ -938,7 +1010,7 @@ impl eframe::App for Player {
         let on_controls = ["row", "title-strip", "timeline", "whole-clip", "clip-list"].iter().any(|id| ctx.read_response(Id::unique(*id)).is_some_and(|r| r.contains_pointer()));
         // nothing but sound: no picture they could cover
         let blind = self.transport.is_settled() && !self.transport.mpv.state().pictured;
-        let busy = on_controls || self.timeline.is_held() || f.menu || self.panel.is_some() || blind;
+        let busy = on_controls || self.timeline.is_held() || f.menu || self.panel.is_some() || self.naming.is_some() || blind;
         let up = self.wake.up(f.now, Reasons { busy, trimming: self.trim.is_some() });
         let up = if idle { Up { title: true, row: false, volume: false } } else { up };
         if !up.title {
@@ -990,6 +1062,7 @@ impl eframe::App for Player {
         }
         self.dim(ui, &f);
         self.title_strip(ui, &f, alphas[0]);
+        self.carry_pull(&ctx, &f);
         self.context_menu(&ctx, &picture, &f);
         self.clip_menu(&ctx, &f);
 

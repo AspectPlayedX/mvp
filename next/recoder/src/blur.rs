@@ -13,7 +13,8 @@ use crate::ffmpeg::{command, worker, Tools, PATIENCE};
 use crate::frame::{shrunk, Picture};
 use crate::job::{run_job, run_picturing, spawn, Canceller, CANCELLED, QUIET, REPORT, REPORT_ASIDE};
 use crate::names::{extended, sweep, unique_path, Kind, Work};
-use crate::probe::{accept, probe, MediaInfo, Video};
+use crate::probe::{accept, probe, Audio, MediaInfo, Video};
+use crate::sound::changed;
 
 /// Everything Blur can be told, under its own names. The defaults are its own as well.
 #[derive(Clone, Debug, PartialEq)]
@@ -780,6 +781,8 @@ pub struct BlurOptions {
     pub destination: Option<PathBuf>,
     /// from `probe_hardware`
     pub encoders: Vec<String>,
+    /// how loud each audio track is to be, see `MediaInfo::at_levels`
+    pub levels: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -836,13 +839,27 @@ fn sound_filters(config: &BlurConfig, sample_rate: u32) -> Vec<String> {
     filters
 }
 
+/// Every track goes through the same filters, and then becomes as loud as it is to be.
+fn track_filters(info: &MediaInfo, same: &[String]) -> Vec<String> {
+    let of = |(i, track): (usize, &Audio)| {
+        let filters: Vec<String> = same.iter().cloned().chain(changed(track.level)).collect();
+        (!filters.is_empty()).then(|| [format!("-filter:a:{i}"), filters.join(",")])
+    };
+    info.audio.iter().enumerate().filter_map(of).flatten().collect()
+}
+
+/// Arguments of someone's own that copy the sound can't have it filtered, and those that filter it are to be left alone.
+fn handles_sound(arguments: &str) -> bool {
+    ["-c:a copy", "-codec:a copy", "-acodec copy", "-c copy", "-codec copy", "-af ", "-filter:a", "-an"].iter().any(|own| arguments.contains(own))
+}
+
 /// Renders a file with motion blur, blocking until done. The original stays as it is.
 pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &Canceller, on_event: &mut dyn FnMut(BlurEvent)) -> Result<MediaInfo, String> {
     let (ffmpeg, config) = (tools.ffmpeg()?, &options.config);
     if let Some(problem) = config.problem() {
         return Err(problem.into());
     }
-    let info = probe(tools, &options.source)?;
+    let info = probe(tools, &options.source)?.at_levels(&options.levels);
     info.expect_whole()?;
     let video = info.picture()?;
     let folder = options.destination.as_deref().or(options.source.parent()).unwrap_or(Path::new(""));
@@ -862,12 +879,13 @@ pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &
         if config.custom_ffmpeg.is_empty() {
             encode.args(["-pix_fmt", &video.pix_fmt]);
             let sound = sound_filters(config, sample_rate(tools, &info));
-            if !sound.is_empty() {
-                encode.args(["-af", &sound.join(",")]);
-            }
+            encode.args(track_filters(&info, &sound));
             encode.args(engine.encoding(config, gpu, &options.encoders));
             encode.args(["-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart"]);
         } else {
+            if !handles_sound(&config.custom_ffmpeg) {
+                encode.args(track_filters(&info, &[]));
+            }
             encode.args(arguments_of(&config.custom_ffmpeg));
         }
         encode.args(if config.preview { REPORT_ASIDE } else { REPORT }).arg(&*work);

@@ -5,17 +5,19 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand};
-use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Tools};
+use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Part, Tools, MOST_PARTS};
 
 use super::jobs::{Do, Then};
 use super::sound::Heard;
 use super::start::MOMENT;
 use super::{Clip, Facts, Player};
+use crate::folder::Entry;
 use crate::input::fresh;
 use crate::later::Later;
 use crate::panels::{
-    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, RecodeAction, RecodeForm, RenameForm, SettingsAction,
-    ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, Width, EMBED_BYTES,
+    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, MergeAction, MergeForm, Piece, RecodeAction, RecodeForm,
+    RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
+    EMBED_BYTES,
 };
 use crate::presets::Presets;
 use crate::transport::Now;
@@ -32,13 +34,20 @@ pub enum Panel {
     After(AfterExport),
     Recode(RecodeForm, PathBuf),
     Fit(FitForm, PathBuf),
+    /// several clips, each on its own
+    FitAll(FitForm, Vec<PathBuf>),
     Share(ShareForm, PathBuf),
     Blur(Box<BlurForm>, PathBuf),
     Upscale(UpscaleForm, PathBuf),
+    Vertical(Box<VerticalForm>, PathBuf),
+    Merge(MergeForm),
+    /// of the open clip
+    Volume(VolumeForm, PathBuf),
     Uploads,
     Settings,
     Shortcuts,
-    Rename(RenameForm, PathBuf),
+    /// None: it is a new folder
+    Rename(RenameForm, Option<PathBuf>),
     /// the window was to close while something was running
     Leaving,
 }
@@ -50,9 +59,13 @@ impl Panel {
             Panel::After(_) => "after",
             Panel::Recode(..) => "recode",
             Panel::Fit(..) => "fit",
+            Panel::FitAll(..) => "fit-all",
             Panel::Share(..) => "share",
             Panel::Blur(..) => "blur",
             Panel::Upscale(..) => "upscale",
+            Panel::Vertical(..) => "vertical",
+            Panel::Merge(_) => "merge",
+            Panel::Volume(..) => "volume",
             Panel::Uploads => "uploads",
             Panel::Settings => "settings",
             Panel::Shortcuts => "shortcuts",
@@ -69,14 +82,16 @@ impl Panel {
             Panel::Share(form, _) => form.part.as_ref(),
             Panel::Blur(form, _) => form.part.as_ref(),
             Panel::Upscale(form, _) => form.part.as_ref(),
+            Panel::Vertical(form, _) => form.part.as_ref(),
             _ => None,
         }
     }
 
     fn width(&self) -> Width {
         match self {
-            Panel::Uploads | Panel::Shortcuts => Width::Wide,
+            Panel::Uploads | Panel::Shortcuts | Panel::Merge(_) => Width::Wide,
             Panel::Blur(..) => Width::Broad,
+            Panel::Vertical(..) => Width::Picture,
             _ => Width::Usual,
         }
     }
@@ -89,6 +104,28 @@ pub struct Other {
     facts: Later<Result<panels::Facts, String>>,
     /// which of its tracks the dialog counts on is yet to be worked out from them
     unheard: bool,
+}
+
+/// The same for several files, in their order.
+#[derive(Default)]
+pub struct Others {
+    files: Vec<PathBuf>,
+    pub facts: Later<Vec<Result<panels::Facts, String>>>,
+    /// the one that takes most of whatever is done to all of them
+    longest: Option<Result<panels::Facts, String>>,
+}
+
+impl Others {
+    fn known(&self, file: &Path) -> Known<'_> {
+        self.facts.get()?.get(self.files.iter().position(|f| f == file)?)
+    }
+
+    fn poll(&mut self) {
+        if self.facts.poll() {
+            let length = |facts: &Result<panels::Facts, String>| facts.as_ref().map_or(-1.0, panels::Facts::length);
+            self.longest = self.facts.get().and_then(|all| all.iter().max_by(|a, b| length(a).total_cmp(&length(b)))).cloned();
+        }
+    }
 }
 
 fn known<'a>(clip: &'a Option<Clip>, other: &'a Other, file: &Path) -> Known<'a> {
@@ -111,6 +148,28 @@ impl Player {
             }
         }
         self.panel = Some(panel);
+    }
+
+    /// The same for a dialog about several.
+    fn read_all(&mut self, ctx: &Context, files: &[PathBuf]) {
+        self.others = Others { files: files.to_vec(), ..Others::default() };
+        if let Some(tools) = self.tools.get() {
+            work::warm_up(ctx, tools, &self.encoders);
+            let (tools, files) = (tools.clone(), files.to_vec());
+            self.others.facts.ask(ctx, move || files.iter().map(|file| panels::Facts::read(&tools, file, &Canceller::default())).collect());
+        }
+    }
+
+    pub(super) fn show_fit_all(&mut self, ctx: &Context, files: Vec<PathBuf>) {
+        match files.as_slice() {
+            [] => {}
+            [file] => self.show_fit_of(ctx, file.clone()),
+            _ => {
+                self.read_all(ctx, &files);
+                let form = FitForm::new(PathBuf::new(), None).of_several(files.len());
+                self.panel = Some(Panel::FitAll(form, files));
+            }
+        }
     }
 
     /// What a dialog opened now is about: the clip, and which part of it if one is marked. None: there is no clip, or
@@ -140,7 +199,7 @@ impl Player {
     }
 
     fn show_fit(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>, heard: Heard) {
-        let form = FitForm::new(path.clone(), heard.names).hearing(heard.places).of(part);
+        let form = FitForm::new(path.clone(), heard.names).hearing(heard.places).at_levels(self.hearing.levels(&path)).of(part);
         self.show_about(ctx, Panel::Fit(form, path.clone()), &path);
     }
 
@@ -166,6 +225,7 @@ impl Player {
 
     /// Now that its tracks are known, the dialog about a clip that isn't open can say which are heard.
     pub(super) fn hear_other(&mut self) {
+        self.others.poll();
         if !self.other.facts.poll() || !std::mem::take(&mut self.other.unheard) {
             return;
         }
@@ -174,6 +234,7 @@ impl Player {
         match &mut self.panel {
             Some(Panel::Fit(form, file)) if *file == self.other.file => form.hear(heard.names, heard.places),
             Some(Panel::Share(form, file)) if *file == self.other.file => form.tracks = heard.places,
+            Some(Panel::Vertical(form, file)) if *file == self.other.file => form.tracks = heard.places,
             _ => {}
         }
     }
@@ -223,8 +284,90 @@ impl Player {
         self.show_about(ctx, Panel::Upscale(UpscaleForm::new(path.clone()).of(part), path.clone()), &path);
     }
 
-    pub(super) fn show_rename(&mut self, ctx: &Context, path: PathBuf) {
-        self.show_about(ctx, Panel::Rename(RenameForm::new(&path), path.clone()), &path);
+    pub(super) fn open_vertical(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
+            self.show_vertical(ctx, path, part);
+        }
+    }
+
+    pub(super) fn show_vertical(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
+        let open = self.is_open(&path);
+        let (moment, tracks) = if open { (self.transport.now().position, self.heard_places()) } else { (MOMENT, Heard::default().places) };
+        let form = VerticalForm::new(path.clone(), moment).hearing(tracks).of(part);
+        self.show_about(ctx, Panel::Vertical(Box::new(form), path.clone()), &path);
+        self.other.unheard = !open;
+    }
+
+    pub(super) fn show_volume_of_tracks(&mut self) {
+        let Some(path) = self.current().map(Path::to_path_buf) else { return };
+        let form = VolumeForm::new(path.clone(), self.track_names(), &self.hearing.levels(&path), &self.heard_places());
+        self.panel = Some(Panel::Volume(form, path));
+    }
+
+    // Merging
+
+    /// What is open, or the part of it that is marked, to be merged with whatever else is added.
+    pub(super) fn add_open(&mut self, at: f64) {
+        if let Some((source, part)) = self.subject(at) {
+            let heard = Some(self.heard_places());
+            self.add_piece(Piece { source, range: part.map(|cut| (cut.start, cut.end)), heard });
+        }
+    }
+
+    pub(super) fn add_piece(&mut self, piece: Piece) {
+        if self.pieces.len() >= MOST_PARTS {
+            return self.tell(format!("{MOST_PARTS} clips at most"));
+        }
+        self.pieces.push(piece);
+        self.offer(format!("Added to merge · {}", self.pieces.len()), vec![("Merge", Do::Merge)]);
+    }
+
+    /// What has been added one by one.
+    pub(super) fn show_merge(&mut self, ctx: &Context) {
+        if !self.pieces.is_empty() {
+            self.show_merge_of(ctx, self.pieces.clone(), true);
+        }
+    }
+
+    /// Just these, the oldest first: clips are looked through from the newest.
+    pub(super) fn show_merge_all(&mut self, ctx: &Context, mut clips: Vec<Entry>) {
+        clips.sort_by_key(|entry| entry.made);
+        self.show_merge_of(ctx, clips.into_iter().map(|entry| entry.path.into()).collect(), false);
+    }
+
+    fn show_merge_of(&mut self, ctx: &Context, pieces: Vec<Piece>, collected: bool) {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for piece in &pieces {
+            if !files.contains(&piece.source) {
+                files.push(piece.source.clone());
+            }
+        }
+        self.read_all(ctx, &files);
+        // it has said how many there are, and offered this
+        self.toast = None;
+        self.panel = Some(Panel::Merge(MergeForm::new(pieces, collected)));
+    }
+
+    /// For the recoder: with the tracks that were heard, or would be, as loud as they are to be.
+    fn part_of(&self, piece: Piece) -> Part {
+        let heard = piece.heard.or_else(|| match self.others.known(&piece.source) {
+            Some(Ok(facts)) => Some(self.hearing.of(facts.info()).places),
+            _ => None,
+        });
+        Part { heard: heard.unwrap_or(Heard::default().places), levels: self.hearing.levels(&piece.source), range: piece.range, source: piece.source }
+    }
+
+    pub(super) fn show_rename(&mut self, path: PathBuf) {
+        self.panel = Some(Panel::Rename(RenameForm::new(&path), Some(path)));
+    }
+
+    pub(super) fn show_rename_folder(&mut self, dir: PathBuf) {
+        self.panel = Some(Panel::Rename(RenameForm::folder(&dir), Some(dir)));
+    }
+
+    /// In the directory that is shown.
+    pub(super) fn show_new_folder(&mut self) {
+        self.panel = Some(Panel::Rename(RenameForm::new_folder(self.start.browse.dir()), None));
     }
 
     pub(super) fn open_after(&mut self, ctx: &Context, source: PathBuf, cut: PathBuf) {
@@ -304,12 +447,19 @@ impl Player {
             Panel::Export(form, _) => form.name_edited,
             Panel::Blur(form, _) => form.is_naming(),
             Panel::Rename(form, _) => form.edited,
+            Panel::Merge(form) => form.edited,
             _ => false,
         };
         let keep = typed && shown.backdrop_response.clicked();
         // the key that opened it closes it as well
         let key = again && matches!(panel, Panel::Shortcuts) && fresh(ctx, Key::F1);
         let closed = shown.inner.0 || key || (!keep && shown.should_close());
+        if let Panel::Merge(form) = &panel {
+            if form.collected && !self.pieces.is_empty() {
+                // the order they are in now, also when it is closed without having merged them
+                self.pieces = form.pieces();
+            }
+        }
         // an answer may have opened the next one already
         if !closed && self.panel.is_none() {
             self.panel = Some(panel);
@@ -370,6 +520,11 @@ impl Player {
                     self.run_on(ctx, file.clone(), form.part.take(), vec![fit], Then::Fit);
                 }
             },
+            Panel::FitAll(form, files) => match panels::fit(ui, form, self.others.longest.as_ref(), &mut self.settings, encoders) {
+                None => return false,
+                Some(FitChoice::Fit { target_bytes, prefs }) => self.fit_all(ctx, std::mem::take(files), target_bytes, prefs),
+                Some(_) => {}
+            },
             Panel::Share(form, file) => match panels::share(ui, form, known(&self.clip, &self.other, file), &mut self.settings) {
                 None => return false,
                 Some(ShareChoice::Cancel) => {}
@@ -419,6 +574,57 @@ impl Player {
                     self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Upscale);
                 }
             },
+            Panel::Vertical(form, file) => match panels::vertical(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, self.tools.get()) {
+                None => return false,
+                Some(VerticalAction::Cancel) => {}
+                Some(VerticalAction::Crop) => {
+                    let part = Part {
+                        source: file.clone(),
+                        range: form.part.as_ref().map(|cut| (cut.start, cut.end)),
+                        heard: form.tracks.clone(),
+                        levels: self.hearing.levels(file),
+                    };
+                    let step = Step::Vertical { part, at: form.at, target: form.target(), hardware: self.settings.hardware };
+                    self.run(ctx, None, vec![step], Then::Vertical);
+                }
+            },
+            Panel::Merge(form) => match panels::merge(ui, form, |file| self.others.known(file), &mut self.settings, encoders) {
+                // the last one has been taken out
+                None if form.pieces().is_empty() => {
+                    if form.collected {
+                        self.pieces.clear();
+                    }
+                }
+                None => return false,
+                Some(MergeAction::Cancel) => {}
+                Some(MergeAction::Merge) => {
+                    let parts = form.pieces().into_iter().map(|piece| self.part_of(piece)).collect();
+                    let step = Step::Merge { parts, target: form.target(), hardware: self.settings.hardware };
+                    self.run(ctx, None, vec![step], Then::Merge);
+                    if form.collected {
+                        self.pieces.clear();
+                    }
+                    self.picked.clear();
+                }
+            },
+            Panel::Volume(form, file) => {
+                if !self.is_open(file) {
+                    // another clip has been opened from outside
+                    return true;
+                }
+                match panels::volume(ui, form) {
+                    None => return false,
+                    Some(VolumeAction::Hear) => {
+                        self.set_levels(file, form.levels());
+                        return false;
+                    }
+                    Some(VolumeAction::Play) => {
+                        self.transport.play_pause();
+                        return false;
+                    }
+                    Some(VolumeAction::Close) => {}
+                }
+            }
             Panel::Uploads => {
                 match panels::shared(ui, &self.shared, &self.settings.catbox_userhash, upload::now()) {
                     Some(SharedChoice::Close) => return true,
@@ -452,7 +658,10 @@ impl Player {
             Panel::Rename(form, file) => match panels::rename(ui, form) {
                 None => return false,
                 Some(None) => {}
-                Some(Some(name)) => self.rename(ctx, file, &name),
+                Some(Some(new)) => match file.take() {
+                    Some(old) => self.rename(ctx, old, new),
+                    None => self.make_folder(ctx, new),
+                },
             },
             Panel::Leaving => {
                 let close = match self.jobs.long() {
@@ -497,6 +706,14 @@ impl Player {
             Some(cut) => self.run(ctx, None, [Step::Cut(cut)].into_iter().chain(steps).collect(), then),
             None => self.run(ctx, Some(file), steps, then),
         }
+    }
+
+    /// One after the other, each with the tracks that would be heard of it.
+    fn fit_all(&mut self, ctx: &Context, files: Vec<PathBuf>, target_bytes: u64, prefs: recoder::FitPrefs) {
+        let facts = self.others.facts.get().cloned().unwrap_or_default();
+        let heard = |i: usize| facts.get(i).and_then(|f| f.as_ref().ok()).map_or(Heard::default().places, |f| self.hearing.of(f.info()).places);
+        let steps: Vec<_> = (0..files.len()).map(|i| Step::Fit { target_bytes, prefs, heard: heard(i) }).collect();
+        self.run_all(ctx, files.into_iter().zip(steps).collect());
     }
 
     fn recode(&mut self, ctx: &Context, file: PathBuf, replace: bool) {

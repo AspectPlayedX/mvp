@@ -106,16 +106,17 @@ impl Scan {
         self.found.as_ref()?.in_first
     }
 
-    /// The ridge shows what is heard. False if a track was asked for that wasn't read.
-    pub fn show(&mut self, heard: &[usize]) -> bool {
-        if heard.iter().any(|t| !self.tracks.contains(t)) {
+    /// The ridge shows what is heard, each track as loud as it is played. False if one was asked for that wasn't read.
+    pub fn show(&mut self, heard: &[(usize, f32)]) -> bool {
+        if heard.iter().any(|(t, _)| !self.tracks.contains(t)) {
             return false;
         }
         if let Some(found) = &self.found {
-            let chosen: Vec<&Vec<f32>> = self.tracks.iter().zip(&found.power).filter(|(t, _)| heard.contains(t)).map(|(_, power)| power).collect();
+            let level = |track: &usize| heard.iter().find(|(t, _)| t == track).map(|(_, level)| level * level);
+            let chosen: Vec<(&Vec<f32>, f32)> = self.tracks.iter().zip(&found.power).filter_map(|(t, power)| level(t).map(|times| (power, times))).collect();
             // different sounds together are about as loud as their powers add up to
-            let steps = chosen.iter().map(|power| power.len()).max().unwrap_or(0);
-            let power: Vec<f32> = (0..steps).map(|i| chosen.iter().filter_map(|power| power.get(i)).sum()).collect();
+            let steps = chosen.iter().map(|(power, _)| power.len()).max().unwrap_or(0);
+            let power: Vec<f32> = (0..steps).map(|i| chosen.iter().filter_map(|(power, times)| power.get(i).map(|p| p * times)).sum()).collect();
             self.ridge = Ridge::new(&power, self.step);
         }
         true

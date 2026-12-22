@@ -9,7 +9,7 @@
 use std::cell::{Cell, OnceCell};
 use std::ffi::c_void;
 use std::fmt;
-use std::path::Path;
+use std::path::PathBuf;
 
 use eframe::egui::{Context, Pos2, Rect, ViewportCommand};
 use windows::core::{w, PCWSTR};
@@ -319,10 +319,10 @@ impl Native {
         self.preferences.get()
     }
 
-    /// When something egui draws for a file is pulled. The file can then be dropped on any other program, which gets a copy. The
+    /// When something egui draws for files is pulled. They can then be dropped on any other program, which gets copies. The
     /// picture goes on moving meanwhile, because the drag starts from a message of its own and not in the middle of a frame.
-    pub fn drag_out(&self, file: &Path) {
-        if self.drags.pull(file) {
+    pub fn drag_out(&self, files: &[PathBuf]) {
+        if self.drags.pull(files) {
             let _ = unsafe { PostMessageW(Some(self.window), WM_DRAG_OUT, WPARAM(0), LPARAM(0)) };
         }
     }

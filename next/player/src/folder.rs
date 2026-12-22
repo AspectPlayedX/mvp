@@ -1,6 +1,7 @@
 //! The clips that lie next to the one being played, in the order Explorer shows them.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -8,6 +9,7 @@ use std::time::SystemTime;
 
 use eframe::egui::Context;
 
+use crate::library::Hidden;
 use crate::VIDEO_EXTENSIONS;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +60,7 @@ fn videos_in(dir: &Path) -> Vec<Entry> {
 }
 
 /// "Clip 9" comes before "Clip 10".
-fn by_name(a: &Path, b: &Path) -> Ordering {
+pub fn by_name(a: &Path, b: &Path) -> Ordering {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "shlwapi", kind = "raw-dylib")]
     extern "system" {
@@ -156,6 +158,11 @@ pub struct Listing {
     pub clips: Vec<Entry>,
 }
 
+/// A folder's name, or "D:" for a whole drive.
+pub fn dir_name(dir: &Path) -> String {
+    dir.file_name().map_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_owned(), |name| name.to_string_lossy().into_owned())
+}
+
 pub fn list(dir: &Path) -> Result<Listing, &'static str> {
     if let Err(e) = std::fs::read_dir(dir) {
         return Err(match e.kind() {
@@ -186,10 +193,10 @@ fn folders_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// How many clips and how many folders lie right in this one.
-pub fn count(dir: &Path) -> [usize; 2] {
+pub fn count(dir: &Path, hidden: &Hidden) -> [usize; 2] {
     let Ok(read) = std::fs::read_dir(dir) else { return [0, 0] };
     let clips = read.flatten().filter(|e| is_video(&e.path()) && e.file_type().is_ok_and(|t| t.is_file())).count();
-    [clips, folders_in(dir).len()]
+    [clips, folders_in(dir).iter().filter(|dir| !hidden.is(dir)).count()]
 }
 
 /// The newest video of one folder, apart from those that are `leaving`.
@@ -197,23 +204,88 @@ pub fn newest_in(dir: &Path, leaving: &[PathBuf]) -> Option<PathBuf> {
     videos_in(dir).into_iter().filter(|e| !leaving.contains(&e.path)).max_by_key(|e| e.made).map(|e| e.path)
 }
 
-/// The newest videos under `dirs`, looking two folders deep: recorders like to make one folder per game.
-pub fn newest_under(dirs: &[PathBuf], count: usize) -> Vec<Entry> {
-    fn walk(dir: &Path, deep: u32, found: &mut Vec<Entry>) {
-        found.extend(videos_in(dir));
-        if deep == 0 {
-            return;
-        }
-        let Ok(read) = std::fs::read_dir(dir) else { return };
-        // a link could lead anywhere, or round in a circle
-        let is_folder = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !e.file_name().to_string_lossy().starts_with('.');
-        for e in read.flatten().filter(is_folder).take(200) {
-            walk(&e.path(), deep - 1, found);
+/// Every video in a folder and in those in it, so many folders deep. What is hidden is left out.
+fn walk(dir: &Path, deep: u32, hidden: &Hidden, found: &mut Vec<Entry>) {
+    found.extend(videos_in(dir));
+    if deep == 0 {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    // a link could lead anywhere, or round in a circle
+    let is_folder = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !e.file_name().to_string_lossy().starts_with('.');
+    for e in read.flatten().filter(is_folder).take(200) {
+        let dir = e.path();
+        if !hidden.is(&dir) {
+            walk(&dir, deep - 1, hidden, found);
         }
     }
+}
+
+/// All there is in this folder, for a search.
+pub fn all_under(dir: &Path, hidden: &Hidden) -> Vec<Entry> {
     let mut found = Vec::new();
-    for dir in dirs {
-        walk(dir, 2, &mut found);
+    walk(dir, 6, hidden, &mut found);
+    found
+}
+
+/// These files, as far as they are there, newest first.
+pub fn of(files: &[PathBuf]) -> Vec<Entry> {
+    let entry = |path: &PathBuf| {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        Some(Entry { path: path.clone(), made: meta.modified().ok()?, size: meta.len() })
+    };
+    let mut found: Vec<Entry> = files.iter().filter_map(entry).collect();
+    found.sort_by(|a, b| b.made.cmp(&a.made).then_with(|| by_name(&a.path, &b.path)));
+    found
+}
+
+/// What the clips of a directory can be sorted by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Date,
+    Name,
+    Size,
+    Length,
+}
+
+impl Sort {
+    pub const ALL: [(Sort, &str); 4] = [(Sort::Date, "Date"), (Sort::Name, "Name"), (Sort::Size, "Size"), (Sort::Length, "Length")];
+
+    pub fn name(self) -> &'static str {
+        Sort::ALL.iter().find(|(sort, _)| *sort == self).map_or("", |(_, name)| name)
+    }
+}
+
+/// Newest, largest and longest first, and names from A to Z; or `back`, the other way round. A clip whose length isn't known
+/// comes last either way.
+pub fn sort(clips: &mut [Entry], by: Sort, back: bool, lengths: &HashMap<PathBuf, f64>) {
+    let turned = |order: Ordering| if back { order.reverse() } else { order };
+    clips.sort_by(|a, b| {
+        let first = match by {
+            Sort::Name => turned(by_name(&a.path, &b.path)),
+            Sort::Date => turned(b.made.cmp(&a.made)),
+            Sort::Size => turned(b.size.cmp(&a.size)),
+            Sort::Length => match (lengths.get(&a.path), lengths.get(&b.path)) {
+                (Some(a), Some(b)) => turned(b.total_cmp(a)),
+                (a, b) => Reverse(a.is_some()).cmp(&Reverse(b.is_some())),
+            },
+        };
+        first.then_with(|| by_name(&a.path, &b.path))
+    });
+}
+
+/// Whether every word that was typed is in the name, wherever.
+pub fn matches(path: &Path, typed: &str) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    typed.to_lowercase().split_whitespace().all(|word| name.contains(word))
+}
+
+/// The newest videos under `dirs`, looking two folders deep: recorders like to make one folder per game.
+pub fn newest_under(dirs: &[PathBuf], count: usize, hidden: &Hidden) -> Vec<Entry> {
+    let mut found = Vec::new();
+    for dir in dirs.iter().filter(|dir| !hidden.covers(dir)) {
+        walk(dir, 2, hidden, &mut found);
     }
     found.sort_by(|a, b| b.made.cmp(&a.made).then_with(|| a.path.cmp(&b.path)));
     found.dedup_by(|a, b| a.path == b.path);
@@ -281,7 +353,7 @@ mod tests {
         let names = |paths: Vec<&PathBuf>| paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(names(listing.folders.iter().collect()), ["Game 9", "Game 10"]);
         assert_eq!(names(listing.clips.iter().map(|e| &e.path).collect()), ["new.MKV", "old.mp4"]);
-        assert_eq!([count(&dir.join("Game 9")), count(&dir.join("Game 10")), count(&dir.join("nowhere"))], [[2, 1], [1, 0], [0, 0]]);
+        assert_eq!(["Game 9", "Game 10", "nowhere"].map(|name| count(&dir.join(name), &Hidden::default())), [[2, 1], [1, 0], [0, 0]]);
         assert_eq!(list(&dir.join("nowhere")), Err("Directory not found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -289,15 +361,69 @@ mod tests {
     #[test]
     fn finds_the_newest_clips_of_every_game() {
         let dir = place("new", &[("Apex/a.mp4", 30), ("Apex/b.mp4", 10), ("Valorant/Clips/c.mkv", 20), ("Valorant/Clips/Old/d.mkv", 1), ("e.webm", 40)]);
-        let names = |count| newest_under(&[dir.clone(), dir.join("Apex")], count).iter().map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let names = |count| newest_under(&[dir.clone(), dir.join("Apex")], count, &Hidden::default()).iter().map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(names(9), ["b.mp4", "c.mkv", "a.mp4", "e.webm"]);
         assert_eq!(names(2), ["b.mp4", "c.mkv"]);
-        assert!(newest_under(&[dir.join("nowhere")], 9).is_empty());
+        assert!(newest_under(&[dir.join("nowhere")], 9, &Hidden::default()).is_empty());
         // however many recordings lie loose beside the folders of the games
         for n in 0..220 {
             File::create(dir.join(format!("2026-12-{n:03}.txt"))).unwrap();
         }
         assert_eq!(names(2), ["b.mp4", "c.mkv"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn told(entries: &[Entry]) -> Vec<String> {
+        entries.iter().map(|e| name(&e.path)).collect()
+    }
+
+    #[test]
+    fn what_is_in_a_hidden_folder_is_nowhere() {
+        let dir = place("hidden", &[("Apex/a.mp4", 1), ("Apex/Old/b.mp4", 2), ("Tarkov/c.mp4", 3), ("d.mp4", 4)]);
+        let mut library = crate::library::Library::default();
+        library.hide(&dir.join("APEX"), true);
+        let under = |dir: &Path, hidden: &Hidden| {
+            let mut names = told(&all_under(dir, hidden));
+            names.sort();
+            names
+        };
+        assert_eq!(under(&dir, &Hidden::default()), ["a", "b", "c", "d"]);
+        assert_eq!(under(&dir, library.hidden()), ["c", "d"]);
+        assert_eq!(told(&newest_under(&[dir.clone()], 9, library.hidden())), ["c", "d"]);
+        // whoever goes into it by hand sees what is there
+        assert_eq!(under(&dir.join("Apex"), library.hidden()), ["a", "b"]);
+        assert_eq!(count(&dir, library.hidden()), [1, 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn favourites_that_are_gone_are_left_out() {
+        let dir = place("stars", &[("a.mp4", 5), ("b.mp4", 1)]);
+        assert_eq!(told(&of(&["a.mp4", "b.mp4", "gone.mp4"].map(|name| dir.join(name)))), ["b", "a"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clips_are_sorted_by_whatever_is_chosen() {
+        let made = |minutes| SystemTime::now() - Duration::from_secs(60 * minutes);
+        let mut clips = [("Clip 10", 1, 50), ("clip 9", 3, 70), ("Ace", 2, 60)].map(|(name, minutes, size): (&str, i32, u64)| Entry { path: format!("C:\\{name}.mp4").into(), made: made(minutes as u64), size });
+        let lengths = HashMap::from([(PathBuf::from("C:\\Ace.mp4"), 9.0), (PathBuf::from("C:\\clip 9.mp4"), 30.0)]);
+        let mut by = |by, back| {
+            sort(&mut clips, by, back, &lengths);
+            told(&clips)
+        };
+        assert_eq!(by(Sort::Name, false), ["Ace", "clip 9", "Clip 10"]);
+        assert_eq!(by(Sort::Name, true), ["Clip 10", "clip 9", "Ace"]);
+        assert_eq!(by(Sort::Date, false), ["Clip 10", "Ace", "clip 9"]);
+        assert_eq!(by(Sort::Size, false), ["clip 9", "Ace", "Clip 10"]);
+        // one whose length isn't known comes last, whichever way round
+        assert_eq!([by(Sort::Length, false), by(Sort::Length, true)], [["clip 9", "Ace", "Clip 10"], ["Ace", "clip 9", "Clip 10"]]);
+    }
+
+    #[test]
+    fn a_search_goes_by_every_word() {
+        let clip = Path::new("C:\\Clips\\Replay 2026-12-20 Apex ACE.mp4");
+        assert!(["", "ace", "apex 12-20", "  replay  "].iter().all(|typed| matches(clip, typed)));
+        assert!(!["clips", "ace valorant", "mp5"].iter().any(|typed| matches(clip, typed)));
     }
 }

@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use recoder::{
-    blur, blurred_frame, convert, count_tracks, cut, cut_file_name, find_tools, fit, grab_frame, keyframes, keyframes_near, list_encoders, plan_fit, probe, probe_hardware, upscale, BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions,
-    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, Reel, Scaler, ToolSource, Tools, UpscaleOptions, Way,
+    blur, blurred_frame, convert, count_tracks, cut, cut_file_name, find_tools, fit, grab_frame, keyframes, keyframes_near, list_encoders, merge, plan_fit, probe, probe_hardware, upscale, vertical, BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions,
+    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, MergeOptions, Part, Reel, Scaler, ToolSource, Tools, UpscaleOptions, VerticalOptions, Way,
 };
 
 const DAMAGED: &str = "File is damaged or incomplete";
@@ -114,7 +114,7 @@ impl Room {
 
     fn cut(&self, source: &Path, target: &str, (start, end): (f64, f64), exact: bool) -> Result<PathBuf, String> {
         let (source, target) = (source.to_path_buf(), self.folder.join(target));
-        let options = CutOptions { source, target, start, end, overwrite: true, exact, audio_only: false, keyframes: None };
+        let options = CutOptions { source, target, start, end, overwrite: true, exact, audio_only: false, keyframes: None, levels: Vec::new() };
         cut(&self.tools, &options, &Canceller::default(), |_| {})
     }
 
@@ -139,7 +139,7 @@ impl Room {
 }
 
 fn recode(source: &Path, codec: CodecKey, heard: Option<Vec<usize>>) -> ConvertOptions {
-    ConvertOptions { sources: vec![source.to_path_buf()], codec, slider: 50, hardware: false, encoders: vec![], heard, destination: None }
+    ConvertOptions { sources: vec![source.to_path_buf()], codec, slider: 50, hardware: false, encoders: vec![], heard, levels: Vec::new(), destination: None }
 }
 
 /// How far apart two pictures are on average.
@@ -206,7 +206,7 @@ fn a_plain_cut_copies_from_the_keyframe_before_the_mark() {
 
     let target = room.folder.join(cut_file_name(&source, 2.4, 4.0, ".mp4"));
     let kf = keyframes(&room.tools, &source, &Canceller::default());
-    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.4, end: 4.0, overwrite: false, exact: false, audio_only: false, keyframes: Some(kf) };
+    let options = CutOptions { source: source.clone(), target: target.clone(), start: 2.4, end: 4.0, overwrite: false, exact: false, audio_only: false, keyframes: Some(kf), levels: Vec::new() };
     let mut fractions = Vec::new();
     let out = cut(&room.tools, &options, &Canceller::default(), |f| fractions.push(f)).unwrap();
     assert_eq!(out, room.folder.join("long clip-00.00.02.400-00.00.04.000.mp4"));
@@ -620,7 +620,7 @@ fn a_still_is_the_frame_on_screen() {
 
 fn larger(source: &Path, scaler: Scaler, codec: CodecKey) -> UpscaleOptions {
     let (source, encoders) = (source.to_path_buf(), Vec::new());
-    UpscaleOptions { source, scaler, lines: 360, codec, hardware: false, encoders, shader: None, destination: None }
+    UpscaleOptions { source, scaler, lines: 360, codec, hardware: false, encoders, shader: None, levels: Vec::new(), destination: None }
 }
 
 #[test]
@@ -667,7 +667,7 @@ fn engine() -> Option<BlurEngine> {
 }
 
 fn blurry(source: &Path, config: BlurConfig) -> BlurOptions {
-    BlurOptions { source: source.to_path_buf(), config, destination: None, encoders: Vec::new() }
+    BlurOptions { source: source.to_path_buf(), config, destination: None, encoders: Vec::new(), levels: Vec::new() }
 }
 
 #[test]
@@ -754,7 +754,7 @@ fn stopping_takes_a_moment_and_leaves_nothing_behind() {
     let source = room.make("clip.mp4", &[noise, "sine=d=6"], &["-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-g", "300", "-c:a", "aac"]);
     let before = fs::metadata(&source).unwrap().len();
     let target = room.folder.join("part.mp4");
-    let part = CutOptions { source: source.clone(), target, start: 0.5, end: 5.5, overwrite: true, exact: true, audio_only: false, keyframes: None };
+    let part = CutOptions { source: source.clone(), target, start: 0.5, end: 5.5, overwrite: true, exact: true, audio_only: false, keyframes: None, levels: Vec::new() };
     type Job<'a> = (&'a str, Box<dyn Fn(&Canceller, &mut dyn FnMut()) -> String + 'a>);
     let jobs: [Job; 3] = [
         ("cut", Box::new(|cancel, stop| cut(&room.tools, &part, cancel, |f| if f > 0.12 { stop() }).unwrap_err())),
@@ -880,7 +880,7 @@ fn any_name_and_any_folder_will_do() {
     assert!(source.as_os_str().len() > 260);
     fs::rename(made, &source).unwrap();
     let name = source.file_stem().unwrap().to_string_lossy().into_owned();
-    let options = CutOptions { source: source.clone(), target: folder.join(format!("{name} 2.mp4")), start: 0.5, end: 2.0, overwrite: false, exact: true, audio_only: false, keyframes: None };
+    let options = CutOptions { source: source.clone(), target: folder.join(format!("{name} 2.mp4")), start: 0.5, end: 2.0, overwrite: false, exact: true, audio_only: false, keyframes: None, levels: Vec::new() };
     let part = cut(&room.tools, &options, &Canceller::default(), |_| {}).unwrap();
     assert_eq!(room.numbers(&part), (15..60).collect::<Vec<_>>());
     let small = FitOptions { prefs: FitPrefs { height: Some(90), ..FitPrefs::default() }, ..room.fit(&source, 5_000_000) };
@@ -913,4 +913,138 @@ fn fits_a_real_sample() {
     .unwrap();
     eprintln!("{} -> {} bytes in {:.0?}", fitted.info.path.display(), fitted.info.size, started.elapsed());
     assert!(fitted.info.size <= mb * 1_000_000);
+}
+
+/// Two tones on tracks of their own, as recorders keep the game and the microphone.
+fn two_tones(room: &Room, name: &str, rate: &str, seconds: u32) -> PathBuf {
+    let tone = |hertz: u32| format!("sine=frequency={hertz}:sample_rate=48000:duration={seconds}");
+    room.make(name, &[&numbered(rate, seconds), &tone(440), &tone(1000)], &[&h264("30")[..], &["-c:a", "aac", "-b:a", "128k", "-ac", "2"]].concat())
+}
+
+#[test]
+fn parts_follow_each_other_to_the_frame() {
+    let Some(room) = Room::new("merge") else { return };
+    let first = two_tones(&room, "first.mp4", "30", 3);
+    let tall = room.make("tall.mp4", &["testsrc2=s=180x320:r=15:d=2"], &h264("30"));
+    let last = room.make("last.mkv", &[&numbered("30", 4), "sine=frequency=2000:sample_rate=44100:duration=4"], &[&h264("30")[..], &["-c:a", "libopus"]].concat());
+    let part = |source: &Path, range, heard: &[usize]| Part { source: source.to_path_buf(), range, heard: heard.to_vec(), levels: vec![] };
+    let parts = vec![part(&first, Some((1.5, 2.5)), &[0, 1]), part(&tall, None, &[]), part(&last, Some((0.5, 1.5)), &[0]), part(&first, None, &[1])];
+    let options = MergeOptions { parts, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
+    let mut told = Vec::new();
+    let made = merge(&room.tools, &options, &Canceller::default(), &mut |share| told.push(share)).unwrap();
+    assert!((made.duration - 7.0).abs() < 0.06, "{}", made.duration);
+    let video = made.video.as_ref().unwrap();
+    assert_eq!((video.width, video.height, video.fps, made.audio.len()), (320, 180, 30.0, 1));
+    assert!(told.windows(2).all(|w| w[0] <= w[1]) && told.last().is_some_and(|share| *share > 0.9), "{told:?}");
+
+    let numbers = room.numbers(&made.path);
+    assert_eq!(numbers.len(), 210);
+    assert_eq!(numbers[..30], (45..75).collect::<Vec<_>>());
+    assert_eq!(numbers[90..120], (15..45).collect::<Vec<_>>());
+    assert_eq!(numbers[120..], (0..90).collect::<Vec<_>>());
+    // one that stands upright has black beside it
+    let upright = &room.frames(&made.path, (320, 180))[60];
+    assert!(upright[320 * 90 + 20] < 24 && upright[320 * 90 + 300] < 24 && upright[320 * 90 + 140..320 * 90 + 180].iter().any(|p| *p > 60));
+
+    let sound = room.sound(&made.path, 0);
+    let at = |from: f32, hertz: f32| tone(&sound[(from * 48_000.0) as usize..((from + 0.8) * 48_000.0) as usize], hertz);
+    assert!(at(0.1, 440.0) > 0.05 && at(0.1, 1000.0) > 0.05 && at(0.1, 2000.0) < 0.01);
+    assert!([440.0, 1000.0, 2000.0].iter().all(|hertz| at(1.6, *hertz) < 0.01));
+    assert!(at(3.1, 2000.0) > 0.05 && at(3.1, 440.0) < 0.01);
+    assert!(at(4.6, 1000.0) > 0.05 && at(4.6, 440.0) < 0.01);
+
+    let why = |parts: Vec<Part>| merge(&room.tools, &MergeOptions { parts, ..options.clone() }, &Canceller::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(why(vec![part(&first, None, &[0])]), "Nothing to merge");
+    assert_eq!(why(vec![part(&first, None, &[0]); 25]), "24 clips at most");
+    let stopped = Canceller::default();
+    stopped.cancel();
+    assert_eq!(merge(&room.tools, &options, &stopped, &mut |_| {}).unwrap_err(), "Cancelled");
+    assert_eq!(room.files(), ["all.mp4", "first.mp4", "last.mkv", "tall.mp4"]);
+}
+
+#[test]
+fn an_upright_piece_is_cut_where_it_was_put() {
+    let Some(room) = Room::new("vertical") else { return };
+    // red on the left, green in the middle, blue on the right
+    let flag = "color=red:s=214x360:r=30:d=2[r];color=lime:s=212x360:r=30:d=2[g];color=blue:s=214x360:r=30:d=2[b];[r][g][b]hstack=3";
+    let source = room.make("flag.mp4", &[flag, "sine=frequency=440:sample_rate=48000:duration=2"], &[&h264("30")[..], &["-c:a", "aac"]].concat());
+    let colour = |at: f64| {
+        let part = Part { source: source.clone(), range: Some((0.5, 1.5)), heard: vec![0], levels: vec![] };
+        let options = VerticalOptions { part, at, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
+        let made = vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+        let video = made.video.as_ref().unwrap();
+        assert_eq!((video.width, video.height, video.fps, made.audio.len()), (1080, 1920, 30.0, 1));
+        assert!((made.duration - 1.0).abs() < 0.06, "{}", made.duration);
+        let picture = room.pictures(&made.path, (9, 16), "rgb24", 3).swap_remove(10);
+        let middle = &picture[(9 * 8 + 4) * 3..][..3];
+        (0..3).max_by_key(|i| middle[*i]).unwrap()
+    };
+    assert_eq!([colour(0.0), colour(0.5), colour(1.0)], [0, 1, 2]);
+    let tall = room.make("tall.mp4", &["testsrc2=s=180x320:r=15:d=1"], &h264("30"));
+    let options = VerticalOptions { part: Part { source: tall, ..Part::default() }, at: 0.5, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
+    assert_eq!(vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap_err(), "Already vertical");
+}
+
+#[test]
+fn a_track_is_as_loud_as_wanted_in_whatever_is_made() {
+    let Some(room) = Room::new("levels") else { return };
+    let source = two_tones(&room, "clip.mp4", "30", 4);
+    // the microphone at a quarter, and the game as it was
+    let levels = vec![1.0, 0.25];
+    let loud = |path: &Path, track: usize, hertz: f32| tone(&room.sound(path, track)[9_600..48_000], hertz);
+    let (game, microphone) = (loud(&source, 0, 440.0), loud(&source, 1, 1000.0));
+    let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.08;
+    let options = |name: &str, exact: bool| CutOptions {
+        source: source.clone(),
+        target: room.folder.join(name),
+        start: 1.1,
+        end: 3.0,
+        overwrite: true,
+        exact,
+        audio_only: false,
+        keyframes: None,
+        levels: levels.clone(),
+    };
+    for (name, exact) in [("plain.mp4", false), ("exact.mp4", true), ("plain.mkv", false), ("exact.mkv", true)] {
+        let made = cut(&room.tools, &options(name, exact), &Canceller::default(), |_| {}).unwrap();
+        let info = room.probe(&made);
+        assert_eq!(info.audio.len(), 2, "{name}: they stay apart");
+        assert!(near(loud(&made, 0, 440.0), game), "{name}: {} {game}", loud(&made, 0, 440.0));
+        assert!(near(loud(&made, 1, 1000.0) * 4.0, microphone), "{name}: {} {microphone}", loud(&made, 1, 1000.0));
+        // and the picture is the very same
+        let numbers = room.numbers(&made);
+        assert_eq!(numbers[0], if exact { 33 } else { 30 }, "{name}");
+        assert_eq!(room.sound(&made, 0).len().abs_diff(room.sound(&made, 1).len()) / 4800, 0, "{name}: both as long");
+    }
+    let sound = CutOptions { target: room.folder.join("sound.m4a"), audio_only: true, ..options("", false) };
+    let made = cut(&room.tools, &sound, &Canceller::default(), |_| {}).unwrap();
+    assert!(near(loud(&made, 0, 440.0), game) && near(loud(&made, 1, 1000.0) * 4.0, microphone));
+
+    let mut both = room.fit(&source, 1_000_000);
+    (both.heard, both.levels) = (vec![0, 1], levels.clone());
+    let made = room.fitted(&both).path;
+    assert!(near(loud(&made, 0, 440.0), game) && near(loud(&made, 0, 1000.0) * 4.0, microphone));
+    // one that is silent is left out, and the other one copied
+    both.levels = vec![1.0, 0.0];
+    both.target_bytes = 50_000_000;
+    let made = room.fitted(&both).path;
+    assert!(near(loud(&made, 0, 440.0), game) && loud(&made, 0, 1000.0) < 0.001);
+
+    let made = upscale(&room.tools, &UpscaleOptions { levels: levels.clone(), ..larger(&source, Scaler::Point, CodecKey::H264) }, &Canceller::default(), &mut |_| {}).unwrap().path;
+    assert!(near(loud(&made, 0, 440.0), game) && near(loud(&made, 1, 1000.0) * 4.0, microphone));
+
+    let mut result = Err("nothing came".into());
+    convert(&room.tools, &ConvertOptions { levels: vec![0.5, 1.0], ..recode(&source, CodecKey::H264, None) }, &Canceller::default(), |event| {
+        if let Event::Finished { result: finished, .. } = event {
+            result = finished;
+        }
+    });
+    let made = result.unwrap().path;
+    assert!(near(loud(&made, 0, 440.0) * 2.0, game) && near(loud(&made, 1, 1000.0), microphone));
+
+    if let Some(engine) = engine() {
+        let options = BlurOptions { levels, ..blurry(&source, BlurConfig::default()) };
+        let made = blur(&room.tools, &engine, &options, &Canceller::default(), &mut |_| {}).unwrap().path;
+        assert!(near(loud(&made, 0, 440.0), game) && near(loud(&made, 1, 1000.0) * 4.0, microphone));
+    }
 }

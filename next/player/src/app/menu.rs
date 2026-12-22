@@ -10,12 +10,14 @@ use eframe::egui::{
     ViewportCommand,
 };
 
-use super::{dialogs::Panel, jobs::Do, sound, Facts, Player};
+use super::{dialogs::Panel, jobs::Do, picked, sound, Facts, Player};
 use crate::chrome::{speed_text, TITLE};
 use crate::clock::length;
+use crate::folder::Entry;
 use crate::input::{fresh, fresh_with};
 use crate::motion;
 use crate::mpv::Kind;
+use crate::panels::Piece;
 use crate::theme::{self, menu_item, menu_list, menu_more, menu_rule};
 
 /// How near it comes to the edges of the window.
@@ -49,12 +51,33 @@ enum Choice {
     Uploads,
     Shortcuts,
     Settings,
+    Favourite,
+    FitAll,
+    MergeAll,
+    /// what has been added to be merged
+    Merge,
+    AddToMerge,
+    Vertical,
+    TrackVolume,
+    NewFolder,
+    ShowHidden,
+    /// into a folder, by a click on it
+    Enter,
+    Hide(bool),
 }
 
-/// The clip in a list whose menu is open.
+/// What a menu in a list is about.
+#[derive(Clone)]
+pub enum Subject {
+    Clip(PathBuf),
+    Several(Vec<Entry>),
+    Folder(PathBuf),
+}
+
+/// The clip, the clips or the folder in a list whose menu is open.
 #[derive(Default)]
 pub struct About {
-    file: Option<PathBuf>,
+    what: Option<Subject>,
     at: Pos2,
     /// asked for in this frame
     fresh: bool,
@@ -62,12 +85,16 @@ pub struct About {
 }
 
 impl About {
-    pub fn is(&self, file: &Path) -> bool {
-        self.file.as_deref() == Some(file)
+    pub fn is(&self, path: &Path) -> bool {
+        matches!(&self.what, Some(Subject::Clip(what) | Subject::Folder(what)) if what == path)
     }
 
-    pub fn ask(&mut self, file: &Path, at: Pos2) {
-        (self.file, self.at, self.fresh) = (Some(file.to_path_buf()), at, true);
+    fn ask(&mut self, what: Subject, at: Pos2) {
+        (self.what, self.at, self.fresh) = (Some(what), at, true);
+    }
+
+    pub fn ask_folder(&mut self, dir: &Path, at: Pos2) {
+        self.ask(Subject::Folder(dir.to_path_buf()), at);
     }
 }
 
@@ -77,37 +104,111 @@ pub fn key(ctx: &Context) -> bool {
 }
 
 impl Player {
-    /// What can be done with a clip that isn't necessarily the open one.
+    /// The menu of a clip in a list was asked for. One of several that are selected has the menu of all of them.
+    pub(super) fn ask_about(&mut self, file: &Path, list: &[Entry], at: Pos2) {
+        if self.picked.len() > 1 && self.picked.has(file) {
+            return self.about.ask(Subject::Several(self.picked.of(list)), at);
+        }
+        self.picked.clear();
+        self.about.ask(Subject::Clip(file.to_path_buf()), at);
+    }
+
+    /// What can be done with a clip that isn't necessarily the open one, with several, or with a folder.
     pub(super) fn clip_menu(&mut self, ctx: &Context, f: &Facts) {
         let id = Id::unique("clip-menu");
         let asked = std::mem::take(&mut self.about.fresh);
         if asked {
             self.about.by_key = key(ctx);
             ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
-        } else if f.menu && self.about.file.is_some() && self.about.by_key && ctx.memory(|m| m.focused()).is_none() && !ctx.input(|i| i.pointer.is_moving()) {
+        } else if f.menu && self.about.what.is_some() && self.about.by_key && ctx.memory(|m| m.focused()).is_none() && !ctx.input(|i| i.pointer.is_moving()) {
             ctx.memory_mut(|m| m.move_focus(FocusDirection::Down));
         }
         let room = f.window.shrink(EDGE);
         let size = ctx.read_response(id).map_or(Vec2::ZERO, |r| r.rect.size());
         let at = self.about.at.min(room.max - size).max(room.min);
         let most = f.window.height() - 2.0 * (EDGE + 5.0);
-        let file = self.about.file.clone();
-        let shown = file.as_ref().and_then(|file| {
+        let what = self.about.what.clone();
+        let shown = what.as_ref().and_then(|what| {
             Popup::new(id, ctx.clone(), at, LayerId::background())
                 .kind(PopupKind::Menu)
                 .open_memory(asked.then_some(SetOpenCommand::Bool(true)))
                 .frame(theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN))
                 .width(theme::MENU_WIDTH)
-                .show(|ui| menu_list(ui, most, |ui| self.clip_items(ui, file)))
+                .show(|ui| {
+                    menu_list(ui, most, |ui| match what {
+                        Subject::Clip(file) => self.clip_items(ui, file),
+                        Subject::Several(clips) => self.several_items(ui, clips),
+                        Subject::Folder(dir) => self.folder_items(ui, dir),
+                    })
+                })
         });
         motion::ghost(ctx, Id::unique("clip-menu-ghost"), shown.as_ref().map(|s| s.response.layer_id), 0.10);
         let chosen = shown.map(|s| s.inner);
         if !Popup::is_id_open(ctx, id) {
             self.about = About::default();
         }
-        if let (Some(file), Some(choice)) = (file, chosen.flatten()) {
-            self.choose_for(ctx, choice, file, f);
+        match (what, chosen.flatten()) {
+            (Some(Subject::Clip(file)), Some(choice)) => self.choose_for(ctx, choice, file, f),
+            (Some(Subject::Several(clips)), Some(choice)) => self.choose_for_all(ctx, choice, clips, f),
+            (Some(Subject::Folder(dir)), Some(choice)) => self.choose_for_folder(ctx, choice, dir, f),
+            _ => {}
         }
+    }
+
+    fn several_items(&self, ui: &mut Ui, clips: &[Entry]) -> Option<Choice> {
+        let mut choice = None;
+        let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| {
+            if menu_item(ui, name, key, on, true).clicked() {
+                choice = Some(what);
+            }
+        };
+        theme::menu_head(ui, &picked::clips(clips.len()), &recoder::human_size(clips.iter().map(|e| e.size).sum()));
+        item(ui, "Fit for Discord", "", false, Choice::FitAll);
+        item(ui, "Merge", "", false, Choice::MergeAll);
+        item(ui, "Favourite", "B", clips.iter().all(|e| self.library.is_starred(&e.path)), Choice::Favourite);
+        menu_rule(ui);
+        item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
+        item(ui, "Recycle", "Delete", false, Choice::Recycle);
+        choice
+    }
+
+    fn folder_items(&self, ui: &mut Ui, dir: &Path) -> Option<Choice> {
+        let mut choice = None;
+        let mut item = |ui: &mut Ui, name: &str, key: &str, what: Choice| {
+            if menu_item(ui, name, key, false, true).clicked() {
+                choice = Some(what);
+            }
+        };
+        let hidden = self.library.hidden().is(dir);
+        item(ui, "Open", "Enter", Choice::Enter);
+        menu_rule(ui);
+        item(ui, "Rename", "F2", Choice::Rename);
+        item(ui, "Show in folder", "", Choice::Do(Do::Show(dir.to_path_buf())));
+        item(ui, if hidden { "Unhide" } else { "Hide" }, "", Choice::Hide(!hidden));
+        choice
+    }
+
+    fn choose_for_all(&mut self, ctx: &Context, choice: Choice, clips: Vec<Entry>, f: &Facts) {
+        let files: Vec<PathBuf> = clips.iter().map(|e| e.path.clone()).collect();
+        match choice {
+            Choice::MergeAll => self.show_merge_all(ctx, clips),
+            Choice::FitAll => self.show_fit_all(ctx, files),
+            Choice::Favourite => self.star(&files, f.now),
+            Choice::Copy => self.copy_files(ctx, files),
+            Choice::Recycle => self.put_all_away(ctx, files),
+            _ => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(1));
+    }
+
+    fn choose_for_folder(&mut self, ctx: &Context, choice: Choice, dir: PathBuf, f: &Facts) {
+        match choice {
+            Choice::Enter => self.go_to_folder(dir),
+            Choice::Rename => self.show_rename_folder(dir),
+            Choice::Hide(hidden) => self.hide(ctx, &dir, hidden),
+            what => self.choose(ctx, what, f),
+        }
+        ctx.request_repaint_after(Duration::from_millis(1));
     }
 
     fn clip_items(&self, ui: &mut Ui, file: &Path) -> Option<Choice> {
@@ -123,8 +224,9 @@ impl Player {
         }
         on_the_clip(ui, &mut item);
         menu_rule(ui);
+        item(ui, "Favourite", "B", self.library.is_starred(file), Choice::Favourite);
         item(ui, "Copy", "", false, Choice::Copy);
-        item(ui, "Rename", "", false, Choice::Rename);
+        item(ui, "Rename", "F2", false, Choice::Rename);
         item(ui, "Show in folder", "", false, Choice::Do(Do::Show(file.to_path_buf())));
         item(ui, "Recycle", "", false, Choice::Recycle);
         choice
@@ -138,11 +240,17 @@ impl Player {
             Choice::Upscale => self.show_upscale(ctx, file, None),
             Choice::Share => self.show_share_of(ctx, file),
             Choice::Recode => self.show_recode(ctx, file, None),
+            Choice::Vertical => self.show_vertical(ctx, file, None),
+            Choice::AddToMerge => {
+                let heard = self.is_open(&file).then(|| self.heard_places());
+                self.add_piece(Piece { source: file, range: None, heard });
+            }
             Choice::Copy => {
                 let heard = if self.is_open(&file) { self.heard_now() } else { sound::Heard::default() };
                 self.copy_file(ctx, file, heard);
             }
-            Choice::Rename => self.show_rename(ctx, file),
+            Choice::Rename => self.show_rename(file),
+            Choice::Favourite => self.star(&[file], f.now),
             Choice::Recycle if self.clip.as_ref().is_some_and(|c| c.path == file) => self.recycle(ctx),
             Choice::Recycle => self.put_away(ctx, file, None),
             what => self.choose(ctx, what, f),
@@ -164,7 +272,7 @@ impl Player {
         }
         let asked = right && !title;
         // the keyboard's own menu key, which closes it as well
-        let key = self.panel.is_none() && self.about.file.is_none() && key(ctx);
+        let key = self.panel.is_none() && self.about.what.is_none() && key(ctx);
         if asked || (key && !f.menu) {
             let top = pos2(f.window.center().x - theme::MENU_WIDTH / 2.0, f.window.top() + 24.0);
             self.menu_at = (f.pointer.unwrap_or(top), key);
@@ -207,6 +315,11 @@ impl Player {
         };
 
         let file = self.clip.as_ref().map(|c| c.path.clone());
+        let added = if self.pieces.is_empty() { String::new() } else { picked::clips(self.pieces.len()) };
+        if self.clip.is_none() && !added.is_empty() {
+            item(ui, "Merge", &added, false, Choice::Merge);
+            menu_rule(ui);
+        }
         if now.loaded && trimming {
             item(ui, "Cut", "Enter", false, Choice::Cut);
             item(ui, "Cut and copy", "Ctrl+C", false, Choice::CutAndCopy);
@@ -220,15 +333,23 @@ impl Player {
             ui.painter().rect_stroke(group, 7.0, Stroke::new(1.5, theme::MARKER), StrokeKind::Outside);
             ui.add_space(4.0);
             item(ui, "Copy frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+            if !added.is_empty() {
+                item(ui, "Merge", &added, false, Choice::Merge);
+            }
             menu_rule(ui);
         } else if now.loaded {
             item(ui, "Trim", "T", false, Choice::Trim);
             on_the_clip(ui, &mut item);
+            if !added.is_empty() {
+                item(ui, "Merge", &added, false, Choice::Merge);
+            }
             menu_rule(ui);
+            item(ui, "Favourite", "B", file.as_ref().is_some_and(|file| self.library.is_starred(file)), Choice::Favourite);
             item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
             item(ui, "Copy frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
         }
         if let Some(file) = file.filter(|_| !trimming && (now.loaded || self.error.is_some())) {
+            item(ui, "Rename", "F2", false, Choice::Rename);
             item(ui, "Show in folder", "", false, Choice::Do(Do::Show(file)));
             item(ui, "Recycle", "Delete", false, Choice::Recycle);
             if let Some(last) = &self.last_cut {
@@ -246,9 +367,19 @@ impl Player {
             menu_rule(ui);
         }
 
+        if self.clip.is_none() && self.settings.browsing && self.error.is_none() {
+            item(ui, "New folder", "", false, Choice::NewFolder);
+            item(ui, "Show hidden folders", "", self.settings.show_hidden, Choice::ShowHidden);
+            menu_rule(ui);
+        }
+
         if now.loaded {
             let heard = self.clip.as_ref().map(|c| c.heard.clone()).unwrap_or_default();
             let audio = self.audio_choices();
+            let set = file_levels(self);
+            if audio.len() == 1 {
+                item(ui, "Track volume", "", set, Choice::TrackVolume);
+            }
             if audio.len() > 1 {
                 let more = menu_more(ui, "Audio", audio.iter().find(|c| c.tracks == heard).map_or("", |c| c.name.as_str()));
                 SubMenu::new().config(config()).show(ui, &more, |ui| {
@@ -257,6 +388,8 @@ impl Player {
                             let name = choice.name.clone();
                             item(ui, &name, "", choice.tracks == heard, Choice::Hear(choice));
                         }
+                        menu_rule(ui);
+                        item(ui, "Track volume", "", set, Choice::TrackVolume);
                     })
                 });
             }
@@ -312,6 +445,10 @@ impl Player {
             Choice::Upscale => self.open_upscale(ctx, f.now),
             Choice::Share => self.open_share(ctx, f.now),
             Choice::Recode => self.open_recode(ctx, f.now),
+            Choice::Vertical => self.open_vertical(ctx, f.now),
+            Choice::AddToMerge => self.add_open(f.now),
+            Choice::Merge => self.show_merge(ctx),
+            Choice::TrackVolume => self.show_volume_of_tracks(),
             Choice::Copy => self.copy_clip(ctx),
             Choice::CopyFrame => self.copy_frame(ctx),
             Choice::Do(what) => self.act(ctx, what),
@@ -333,8 +470,15 @@ impl Player {
             }
             Choice::Open => self.pick_file(ctx),
             Choice::Directory => self.pick_directory(ctx),
-            // only a clip in a list has that
-            Choice::Rename => {}
+            Choice::Rename => self.start_naming(),
+            Choice::Favourite => {
+                let file = self.clip.as_ref().map(|c| c.path.clone());
+                file.into_iter().for_each(|file| self.star(&[file], f.now));
+            }
+            Choice::NewFolder => self.show_new_folder(),
+            Choice::ShowHidden => self.settings.show_hidden = !self.settings.show_hidden,
+            // only what is in a list has these
+            Choice::FitAll | Choice::MergeAll | Choice::Enter | Choice::Hide(_) => {}
             Choice::Newest => self.open_newest(ctx),
             Choice::Uploads => self.panel = Some(Panel::Uploads),
             Choice::Shortcuts => self.panel = Some(Panel::Shortcuts),
@@ -344,11 +488,18 @@ impl Player {
     }
 }
 
+/// Whether one of the open clip's tracks is louder or quieter than it was recorded.
+fn file_levels(player: &Player) -> bool {
+    player.clip.as_ref().is_some_and(|clip| !player.hearing.levels(&clip.path).is_empty())
+}
+
 /// What can be made of the clip, or of the part of it that is marked.
 fn on_the_clip(ui: &mut Ui, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) {
     item(ui, "Fit for Discord", "", false, Choice::Fit);
     item(ui, "Blur", "", false, Choice::Blur);
     item(ui, "CTT upscale", "", false, Choice::Upscale);
+    item(ui, "Vertical crop", "", false, Choice::Vertical);
     item(ui, "Share", "", false, Choice::Share);
     item(ui, "Re-encode", "", false, Choice::Recode);
+    item(ui, "Add to merge", "", false, Choice::AddToMerge);
 }

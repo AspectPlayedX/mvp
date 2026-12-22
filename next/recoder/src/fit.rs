@@ -374,6 +374,8 @@ pub struct FitOptions {
     pub prefs: FitPrefs,
     /// audio tracks, see `FitSource::hearing`
     pub heard: Vec<usize>,
+    /// how loud each is to be, see `MediaInfo::at_levels`
+    pub levels: Vec<f32>,
     /// where to write it, with " (2)" added when that is taken; otherwise next to the source under `fit_file_name`
     pub target: Option<PathBuf>,
     /// encoders known to work here, from `probe_hardware`
@@ -510,7 +512,7 @@ impl Job<'_> {
 /// cancelled; nothing is left behind then.
 pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event: impl FnMut(FitEvent)) -> Result<Fitted, String> {
     let ffmpeg = tools.ffmpeg()?;
-    let info = probe(tools, &options.source)?;
+    let info = probe(tools, &options.source)?.at_levels(&options.levels);
     info.known_length()?;
     match options.range {
         Some(_) => info.picture().map(|_| ())?,
@@ -686,7 +688,7 @@ mod tests {
             assert_eq!(action(heard), FitAction::Remux, "{heard:?}");
         }
         let source = FitSource::new(&replay).hearing(&[0, 1]);
-        assert_eq!(source.encode(5 * MB, FitPrefs::default()).unwrap().1, Sound::Encode { tracks: vec![0, 1], kbps: 96 });
+        assert_eq!(source.encode(5 * MB, FitPrefs::default()).unwrap().1, Sound::Encode { tracks: vec![(0, 1.0), (1, 1.0)], kbps: 96 });
         // only sound: nothing to encode, whatever was asked for
         let song = MediaInfo { video: None, ..replay.clone() };
         assert_eq!(FitSource::new(&song).plan(10 * MB, FitPrefs { height: Some(720), ..FitPrefs::default() }).action, FitAction::AlreadyFits);
@@ -835,7 +837,7 @@ mod tests {
             clarity: Clarity::Clear,
             fast: false,
         };
-        let sound = Sound::Encode { tracks: vec![0], kbps: 96 };
+        let sound = Sound::Encode { tracks: vec![(0, 1.0)], kbps: 96 };
         let mut job = Job { info: &info, video: info.video.as_ref().unwrap(), filters: Filters::default(), stretch: None, duration: 40.0, sound: &sound, gpu: true };
         let (log, out) = (Path::new("C:/t/log"), Path::new("out.mp4"));
         let first = words(job.arguments(out, "libx264", &e, Some((1, log))));

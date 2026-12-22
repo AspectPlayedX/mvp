@@ -492,6 +492,23 @@ pub fn combo(ui: &mut Ui, name: &str, shown: &str, detail: &str, add: impl FnOnc
     response
 }
 
+/// How wide a `drop_down` is.
+pub fn drop_down_width(ui: &Ui, shown: &str) -> f32 {
+    ui.painter().layout_no_wrap(shown.to_owned(), text(13.0), T1).size().x + 36.0
+}
+
+/// A few words that open a menu, with nothing around them until the pointer is there.
+pub fn drop_down(ui: &mut Ui, rect: Rect, id: Id, name: &str, shown: &str) -> Response {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{name}: {shown}")));
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
+    ui.painter().rect_filled(rect, 6.0, if open { veil(14.0) } else { veiled(ui, &response, 0.0, 12.0, 18.0) });
+    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, shown, text(13.0), T2);
+    icons::chevron(ui.painter(), pos2(rect.right() - 14.0, rect.center().y), T2);
+    focus_ring(ui, &response, rect, 6.0);
+    if open { response } else { tip(response, name, "") }
+}
+
 /// A row in a `combo`.
 pub fn choice(ui: &mut Ui, string: &str, detail: &str, chosen: bool) -> bool {
     let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 28.0));
@@ -623,7 +640,8 @@ pub fn row<R>(ui: &mut Ui, name: &str, column: f32, add: impl FnOnce(&mut Ui) ->
         ui.spacing_mut().item_spacing.x = 0.0;
         let height = ui.spacing().interact_size.y;
         let (rect, _) = ui.allocate_exact_size(vec2(column, height), Sense::hover());
-        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, name, text(13.0), if ui.is_enabled() { T2 } else { T3 });
+        // a name somebody else has given may be longer than the column
+        fading_text(ui.painter(), rect.with_max_x(rect.right() - 8.0), name, text(13.0), if ui.is_enabled() { T2 } else { T3 });
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
@@ -695,6 +713,15 @@ pub fn menu_note(ui: &mut Ui, string: &str, detail: &str) {
     let y = rect.center().y + 1.0;
     ui.painter().text(pos2(rect.left() + 28.0, y), Align2::LEFT_CENTER, string, text(12.0), MARKER);
     ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, detail, text(12.0), MARKER);
+}
+
+/// Over the rows that are about several things: what they are, and how much of it.
+pub fn menu_head(ui: &mut Ui, string: &str, detail: &str) {
+    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH, 24.0));
+    ui.interact(rect, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{string}, {detail}")));
+    let y = rect.center().y;
+    ui.painter().text(pos2(rect.left() + 28.0, y), Align2::LEFT_CENTER, string, strong(12.0), T2);
+    ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, detail, text(12.0), T2);
 }
 
 /// A row that opens another menu; `now` is what is chosen there.

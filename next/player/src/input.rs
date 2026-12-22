@@ -77,7 +77,11 @@ pub fn fresh_with(ctx: &egui::Context, modifiers: Modifiers, key: Key) -> bool {
 
 /// How often this key was pressed or repeated in this frame.
 pub fn repeated(ctx: &egui::Context, key: Key) -> usize {
-    take(ctx, Modifiers::NONE, key, true)
+    repeated_with(ctx, Modifiers::NONE, key)
+}
+
+pub fn repeated_with(ctx: &egui::Context, modifiers: Modifiers, key: Key) -> usize {
+    take(ctx, modifiers, key, true)
 }
 
 fn take(ctx: &egui::Context, wanted: Modifiers, key: Key, repeats: bool) -> usize {

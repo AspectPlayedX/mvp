@@ -1,21 +1,30 @@
 //! What the keys, the wheel and the mouse's side buttons do. Only asked while no menu and no dialog is open: those have
 //! the keys to themselves.
 
-use eframe::egui::{self, Context, EventFilter, Key, Modifiers, PointerButton};
+use std::path::PathBuf;
+
+use eframe::egui::{self, Context, EventFilter, FocusDirection, Key, Modifiers, PointerButton};
 
 use super::files::Answer;
 use super::{dialogs::Panel, sound, Facts, Player};
 use crate::chrome::speed_text;
 use crate::folder;
-use crate::input::{fresh, fresh_with, repeated, wheel};
+use crate::input::{fresh, fresh_with, repeated, repeated_with, wheel};
 use crate::mpv::Kind;
 use crate::transport::Now;
 use crate::trim::Trim;
 
 /// An arrow key held for so long glides through the clip instead of jumping again and again.
 const HOLD: f64 = 0.35;
+/// Ctrl and an arrow go on to the next clip when pressed again this soon.
+const AGAIN: f64 = 0.4;
 /// Seconds the length in the trim row says that the marks are too close together.
 const TOO_SHORT: f64 = 1.5;
+
+/// Seconds an arrow key goes: a third of a replay at once would be past the moment.
+fn step(duration: f64) -> f64 {
+    if duration < 60.0 { 1.0 } else { 5.0 }
+}
 
 #[derive(Clone, Copy)]
 pub struct Glide {
@@ -25,9 +34,25 @@ pub struct Glide {
     pub moving: bool,
 }
 
+const ARROWS: [(Key, Key, FocusDirection); 4] = [
+    (Key::W, Key::ArrowUp, FocusDirection::Up),
+    (Key::A, Key::ArrowLeft, FocusDirection::Left),
+    (Key::S, Key::ArrowDown, FocusDirection::Down),
+    (Key::D, Key::ArrowRight, FocusDirection::Right),
+];
+
 impl Player {
     pub(super) fn keys(&mut self, ctx: &Context, f: &Facts) {
+        if self.naming.is_some() || ctx.text_edit_focused() {
+            // they are letters now
+            return;
+        }
         let pressed = |key| fresh(ctx, key);
+        if self.clip.is_none() {
+            self.page_keys(ctx, f);
+        } else if self.clips.is_open() && self.trim.is_none() {
+            self.list_keys(ctx, f);
+        }
         self.ring(ctx, f);
         if pressed(Key::F1) {
             self.panel = Some(Panel::Shortcuts);
@@ -35,18 +60,25 @@ impl Player {
         if pressed(Key::F) || pressed(Key::F11) || fresh_with(ctx, Modifiers::ALT, Key::Enter) {
             self.toggle_fullscreen(ctx, f);
         }
-        // the ring goes first; egui has already taken it away
-        if pressed(Key::Escape) && !self.ringed {
-            self.back(ctx, f);
+        // egui has already taken the ring away. On a clip it goes first; on the page it is where the keyboard is, and that
+        // is given up last
+        if pressed(Key::Escape) && (self.clip.is_none() || !self.ringed) && !self.back(ctx, f) {
+            self.start.near = false;
         }
         self.ringed = ctx.memory(|m| m.focused()).is_some();
+        if self.clip.is_some() && pressed(Key::F2) {
+            self.start_naming();
+        }
+        if let Some(file) = self.clip.as_ref().map(|c| c.path.clone()).filter(|_| pressed(Key::B)) {
+            self.star(&[file], f.now);
+        }
         if fresh_with(ctx, Modifiers::CTRL, Key::O) || (self.trim.is_none() && pressed(Key::O)) {
             self.pick_file(ctx);
         }
         if fresh_with(ctx, Modifiers::CTRL, Key::Z) && !self.undo_trim() {
             // back before the first mark; and from there to the clip recycled last, even when its folder is empty now
             if self.trim.take().is_none() {
-                self.undo_recycle(ctx);
+                self.undo(ctx);
             }
         }
         let now = self.transport.now();
@@ -72,6 +104,7 @@ impl Player {
                 self.directory_keys(ctx);
             }
             // past a clip that can't be played, or one that is still on its way
+            self.go_on(ctx, f);
             return self.folder_keys(ctx, f.now);
         }
 
@@ -109,6 +142,118 @@ impl Player {
         }
     }
 
+    /// On the start page: W, A, S and D as well as the arrow keys go from one clip or folder to the next. egui moves the
+    /// focus itself, and Enter opens what has it.
+    fn page_keys(&mut self, ctx: &Context, f: &Facts) {
+        let nowhere = ctx.memory(|m| m.focused()).is_none();
+        let mut moves = false;
+        for (letter, arrow, way) in ARROWS {
+            // only looked at: egui goes by them as well
+            let mut goes = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == arrow && !modifiers.any())));
+            if repeated(ctx, letter) > 0 {
+                goes = true;
+                ctx.memory_mut(|m| m.move_focus(way));
+            }
+            let extends = [letter, arrow].into_iter().any(|key| repeated_with(ctx, Modifiers::SHIFT, key) > 0);
+            if extends {
+                goes = true;
+                let at = self.start.aim.as_ref().filter(|(_, folder)| !folder && !nowhere).map(|(path, _)| path.clone());
+                self.picked.extend_from(at.as_deref());
+                ctx.memory_mut(|m| m.move_focus(way));
+            } else if goes {
+                self.picked.stop_extending();
+            }
+            moves |= goes;
+        }
+        if moves && nowhere {
+            self.start.go = true;
+            ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+        }
+        if fresh_with(ctx, Modifiers::CTRL, Key::A) {
+            self.picked.want_all();
+        }
+        let aimed = self.start.aim.clone();
+        let files = |player: &Player| if player.picked.len() > 0 { player.picked.files() } else { aimed.iter().filter(|(_, folder)| !folder).map(|(path, _)| path.clone()).collect() };
+        if fresh(ctx, Key::F2) {
+            match (self.picked.files().as_slice(), &aimed) {
+                ([file], _) => self.show_rename(file.clone()),
+                (_, Some((dir, true))) => self.show_rename_folder(dir.clone()),
+                (_, Some((file, false))) => self.show_rename(file.clone()),
+                _ => {}
+            }
+        }
+        if fresh(ctx, Key::B) {
+            let files = files(self);
+            if !files.is_empty() {
+                self.star(&files, f.now);
+            }
+        }
+        // what the pointer merely rests on isn't thrown away
+        if fresh(ctx, Key::Delete) {
+            let files = if self.picked.len() > 0 || !nowhere { files(self) } else { Vec::new() };
+            self.put_all_away(ctx, files);
+        }
+        self.copy_picked(ctx, files(self));
+    }
+
+    /// While the list of clips is out, the keys that go up and down go through that. Left and right still move the clip.
+    fn list_keys(&mut self, ctx: &Context, f: &Facts) {
+        for (keys, by) in [([Key::W, Key::ArrowUp], -1), ([Key::S, Key::ArrowDown], 1)] {
+            let plain: usize = keys.into_iter().map(|key| repeated(ctx, key)).sum();
+            let extends: usize = keys.into_iter().map(|key| repeated_with(ctx, Modifiers::SHIFT, key)).sum();
+            if plain + extends > 0 {
+                self.clips.step = Some((by * (plain + extends) as isize, extends > 0));
+            }
+        }
+        for (key, by) in [(Key::A, -1.0), (Key::D, 1.0)] {
+            let times = repeated(ctx, key) as f64;
+            if times > 0.0 {
+                let now = self.transport.now();
+                self.go_to(now.position + times * by * step(now.duration), f.now);
+            }
+        }
+        if fresh_with(ctx, Modifiers::CTRL, Key::A) {
+            self.picked.want_all();
+        }
+        let open = self.clip.as_ref().map(|c| c.path.clone());
+        let other = self.clips.cursor.clone().filter(|file| Some(file) != open.as_ref());
+        if let Some(file) = other.clone().filter(|_| !self.ringed && fresh(ctx, Key::Enter)) {
+            self.load(ctx, &file, 0.0, true);
+            return;
+        }
+        let files: Vec<PathBuf> = if self.picked.len() > 0 { self.picked.files() } else { other.into_iter().collect() };
+        if files.is_empty() {
+            // they are about the clip that is open
+            return;
+        }
+        if files.len() == 1 && Some(&files[0]) != open.as_ref() && fresh(ctx, Key::F2) {
+            self.show_rename(files[0].clone());
+        }
+        if fresh(ctx, Key::B) {
+            self.star(&files, f.now);
+        }
+        if fresh(ctx, Key::Delete) {
+            self.put_all_away(ctx, files.clone());
+        }
+        if self.picked.len() > 0 {
+            self.copy_picked(ctx, files);
+        }
+    }
+
+    /// Ctrl+C for clips in a list.
+    fn copy_picked(&mut self, ctx: &Context, files: Vec<PathBuf>) {
+        let copy = ctx.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() < before
+        });
+        let held = (copy || self.copying) && ctx.input(|i| i.modifiers.command);
+        let again = std::mem::replace(&mut self.copying, held);
+        if copy && !again && !files.is_empty() {
+            self.copy_files(ctx, files);
+        }
+    }
+
     /// Tab brings the controls up and puts a ring around one after another. That one gets Space and Enter; the arrow keys
     /// go on moving the clip.
     fn ring(&mut self, ctx: &Context, f: &Facts) {
@@ -125,15 +270,16 @@ impl Player {
         }
     }
 
-    /// One step back: a held marker or playhead, then the list of clips, then the selection, then fullscreen. Never the player.
-    fn back(&mut self, ctx: &Context, f: &Facts) {
+    /// One step back: a held marker or playhead, then clips that are selected, then their list or a search, then the marks,
+    /// then fullscreen. Never the player. False when there was nothing of all that.
+    fn back(&mut self, ctx: &Context, f: &Facts) -> bool {
         let marker = self.timeline.is_marker_held();
         if let Some(origin) = self.timeline.cancel() {
             if marker {
                 self.trim = self.past.pop().or(self.trim);
             }
             self.transport.seek(origin);
-        } else if self.clips.close() {
+        } else if self.picked.clear() || self.clips.close() || (self.clip.is_none() && self.end_search()) {
             // one thing at a time
         } else if self.trim.is_some() {
             if !self.jobs.cancel_cut() {
@@ -141,7 +287,10 @@ impl Player {
             }
         } else if f.fullscreen {
             self.toggle_fullscreen(ctx, f);
+        } else {
+            return false;
         }
+        true
     }
 
     fn arrows(&mut self, ctx: &Context, f: &Facts) {
@@ -149,12 +298,18 @@ impl Player {
             let now = self.transport.now();
             let to = if fresh(ctx, key) {
                 self.glide = Some(Glide { forward, since: f.now, last: f.now, moving: false });
-                // a third of a replay at once would be past the moment
-                let step = if now.duration < 60.0 { 1.0 } else { 5.0 };
-                Some(now.position + if forward { step } else { -step })
+                Some(now.position + if forward { step(now.duration) } else { -step(now.duration) })
             } else if fresh_with(ctx, Modifiers::CTRL, key) {
-                let ends = self.trim.map_or([0.0, f64::MAX], |t| [t.start, t.end]);
-                Some(ends[usize::from(forward)])
+                let again = self.jumped.replace((forward, f.now)).is_some_and(|(way, when)| way == forward && f.now - when < AGAIN);
+                match self.trim {
+                    // on from the mark to the end of the clip; to another one the marks can't come along
+                    Some(trim) if !again => Some(if forward { trim.end } else { trim.start }),
+                    None if again => {
+                        self.flip(ctx, if forward { 1 } else { -1 }, f.now);
+                        return;
+                    }
+                    _ => Some(if forward { f64::MAX } else { 0.0 }),
+                }
             } else {
                 None
             };
@@ -186,6 +341,15 @@ impl Player {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(HOLD - (f.now - glide.since) + 0.001));
+        }
+    }
+
+    /// Ctrl and an arrow pressed again and again go from clip to clip, faster than those open.
+    fn go_on(&mut self, ctx: &Context, f: &Facts) {
+        for (key, forward) in [(Key::ArrowLeft, false), (Key::ArrowRight, true)] {
+            if self.clip.is_some() && fresh_with(ctx, Modifiers::CTRL, key) && self.jumped.replace((forward, f.now)).is_some_and(|(way, _)| way == forward) {
+                self.flip(ctx, if forward { 1 } else { -1 }, f.now);
+            }
         }
     }
 
@@ -260,11 +424,11 @@ impl Player {
     /// The newest clip of the folder, or of all folders on the start page. Looked for now: it may be a second old.
     pub(super) fn open_newest(&mut self, ctx: &Context) {
         let here = self.clip.as_ref().and_then(|c| c.path.parent()).map(ToOwned::to_owned);
-        let (dirs, leaving) = (self.clip_folders(), self.folder.leaving());
+        let (dirs, leaving, hidden) = (self.clip_folders(), self.folder.leaving(), self.library.hidden().clone());
         self.ask(ctx, "Looking", move || {
             Answer::Newest(match here {
                 Some(dir) => folder::newest_in(&dir, &leaving),
-                None => folder::newest_under(&dirs, leaving.len() + 1).into_iter().map(|e| e.path).find(|path| !leaving.contains(path)),
+                None => folder::newest_under(&dirs, leaving.len() + 1, &hidden).into_iter().map(|e| e.path).find(|path| !leaving.contains(path)),
             })
         });
     }

@@ -7,16 +7,20 @@ use std::time::SystemTime;
 
 use eframe::egui::epaint::RectShape;
 use eframe::egui::{
-    lerp, pos2, vec2, Align2, Color32, Context, FocusDirection, Id, Key, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    lerp, pos2, vec2, Align2, Color32, Context, FocusDirection, Id, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
     UiBuilder, Vec2, WidgetInfo,
 };
 
-use super::browse::{corner, Browse, Shelf, MARGIN};
+use super::browse::Browse;
 use super::jobs::sentence;
+use super::picked::How;
+use super::pull::is_pulled;
+use super::shelf::{corner, Chose, Shelf, Shown, MARGIN};
 use super::{Facts, Player};
 use crate::clock::{clock, time_of_day, Detail};
 use crate::folder::{self, Entry};
 use crate::later::Later;
+use crate::library::Library;
 use crate::peek::{For, Peek, Picture};
 use crate::theme::{self, T1, T2};
 use crate::{chrome, icons, shell};
@@ -46,7 +50,22 @@ pub struct Thumbnail {
 pub struct Start {
     found: Later<Vec<Entry>>,
     newest: Vec<Entry>,
+    /// only the favourites, here and in a directory
+    pub starred: bool,
+    /// all of them, newest first
+    stars: Later<Vec<Entry>>,
+    shown: Shown,
     pub browse: Browse,
+    /// the clip or folder that the keyboard was at last, or that was open
+    pub cursor: Option<PathBuf>,
+    /// the keyboard goes there in the next frame
+    pub go: bool,
+    /// it goes to this one as soon as that is listed
+    pub seek: Option<PathBuf>,
+    /// one of them has the focus, or had it when a menu or a dialog opened
+    pub near: bool,
+    /// what the keyboard or else the pointer is at, and whether it is a folder
+    pub aim: Option<(PathBuf, bool)>,
     pub pictures: HashMap<PathBuf, Thumbnail>,
     /// which pictures were last asked for, and how wide
     asked: (Vec<PathBuf>, u32),
@@ -55,7 +74,7 @@ pub struct Start {
 impl Start {
     /// Look again the next time the screen is shown.
     pub fn refresh(&mut self) {
-        self.found = Later::default();
+        (self.found, self.stars) = (Later::default(), Later::default());
         self.browse.refresh();
         self.ask_again();
     }
@@ -77,6 +96,14 @@ impl Start {
 
     pub fn renamed(&mut self, old: &Path, new: &Path) {
         self.pictures.remove(old).into_iter().for_each(|picture| drop(self.pictures.insert(new.to_path_buf(), picture)));
+        self.cursor.iter_mut().filter(|at| *at == old).for_each(|at| *at = new.to_path_buf());
+        self.browse.renamed(old, new);
+    }
+
+    /// The clips that are shown now, in their order.
+    pub fn listed(&self, browsing: bool) -> Vec<Entry> {
+        let list = if browsing { &self.browse.shown.clips } else if self.starred { &self.shown.clips } else { &self.newest };
+        list.clone()
     }
 
     pub fn wants(&self, picture: &Picture) -> bool {
@@ -112,9 +139,22 @@ impl Start {
         self.asked = (in_view, wide);
     }
 
-    fn look(&mut self, ctx: &Context, dirs: Vec<PathBuf>) {
-        self.found.ask(ctx, move || folder::newest_under(&dirs, MOST));
-        if self.found.poll() {
+    /// Returns whether the clips have changed.
+    fn look(&mut self, ctx: &Context, dirs: Vec<PathBuf>, library: &Library) -> bool {
+        if self.starred {
+            let files = library.starred();
+            self.stars.ask(ctx, move || folder::of(&files));
+            if self.stars.poll() {
+                let clips = self.stars.get().cloned().unwrap_or_default();
+                let lines = ages(clips.iter().map(|e| e.made), SystemTime::now());
+                self.shown = Shown { dirs: Vec::new(), clips, lines };
+                return true;
+            }
+        }
+        let hidden = library.hidden().clone();
+        self.found.ask(ctx, move || folder::newest_under(&dirs, MOST, &hidden));
+        let any = self.found.poll();
+        if any {
             let old = std::mem::replace(&mut self.newest, self.found.get().cloned().unwrap_or_default());
             // another file with the same name
             for entry in old.iter().filter(|e| self.newest.iter().any(|new| new.path == e.path && new != *e)) {
@@ -122,40 +162,123 @@ impl Start {
                 self.asked.0.clear();
             }
         }
+        any
+    }
+
+    /// The favourites have changed, or what is hidden has.
+    pub fn changed(&mut self) {
+        self.stars = Later::default();
+        self.browse.changed();
     }
 }
 
 /// A clip on the page.
 pub struct Tile<'a> {
     pub path: &'a Path,
-    pub age: &'a str,
+    /// how old it is, for one
+    pub line: &'a str,
     pub picture: Option<&'a Thumbnail>,
 }
 
-/// What was done with it.
+/// How it stands with a clip in a list.
+#[derive(Clone, Copy, Default)]
+pub struct Look {
+    /// the keyboard begins here
+    pub first: bool,
+    /// its menu is open
+    pub lit: bool,
+    pub picked: bool,
+    pub starred: bool,
+}
+
+/// What was done with it, or with a folder.
 #[derive(Default)]
 pub struct Does {
-    pub chosen: bool,
+    pub chosen: Option<How>,
     /// its menu was asked for, here
     pub menu: Option<Pos2>,
+    /// into the favourites, or out of them
+    pub starred: bool,
+    /// caught and pulled away
+    pub pulled: bool,
+    pub focused: bool,
+    pub hovered: bool,
+    /// the focus has just come here
+    pub reached: bool,
+    /// the clips that are being pulled would go in here
+    pub takes: bool,
+}
+
+impl Does {
+    pub fn any(&self) -> bool {
+        self.chosen.is_some() || self.menu.is_some() || self.starred || self.pulled || self.focused || self.hovered || self.takes
+    }
 }
 
 impl Tile<'_> {
-    /// `first`: the arrow keys start here. `lit`: its menu is open.
-    pub fn show(&self, ui: &mut Ui, whole: Rect, size: Vec2, first: bool, lit: bool) -> Does {
+    pub fn show(&self, ui: &mut Ui, whole: Rect, size: Vec2, look: Look) -> Does {
         let name = folder::name(self.path);
         let picture = Rect::from_min_size(whole.min, size);
-        let response = ui.interact(whole, Id::unique(("tile", self.path)), Sense::click());
-        reach(ui, &response, whole, first);
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, {}", self.age)));
-        thumbnail(ui, picture, self.picture, &response, lit);
+        let response = ui.interact(whole, Id::unique(("tile", self.path)), Sense::click_and_drag());
+        let reached = reach(ui, &response, whole, look.first);
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, look.picked, format!("{name}, {}", self.line)));
+        thumbnail(ui, picture, self.picture, &response, look.lit);
+        if look.picked {
+            picked_mark(ui, picture);
+        }
+        let place = Rect::from_min_size(picture.min + vec2(4.0, 4.0), Vec2::splat(STAR));
+        let starred = star(ui, place, self.path, look.starred, response.contains_pointer() || response.has_focus(), true);
         let p = ui.painter();
         let line = |y: f32| Rect::from_min_size(pos2(whole.left() + 1.0, picture.bottom() + y), vec2(size.x - 2.0, 16.0));
         theme::name_text(p, line(5.0), &name, theme::text(12.0), T1);
-        theme::fading_text(p, line(21.0), self.age, theme::text(12.0), T2);
+        theme::fading_text(p, line(21.0), self.line, theme::text(12.0), T2);
         theme::focus_ring(ui, &response, picture, 6.0);
-        Does { chosen: response.clicked(), menu: menu_asked(ui, &response, picture) }
+        done(ui, &response, picture, starred, reached)
     }
+}
+
+/// What came of a clip in this frame.
+pub fn done(ui: &Ui, response: &Response, rect: Rect, starred: bool, reached: bool) -> Does {
+    Does {
+        chosen: response.clicked().then(|| How::of(ui)),
+        menu: menu_asked(ui, response, rect),
+        starred,
+        pulled: is_pulled(ui, response),
+        focused: response.has_focus(),
+        hovered: response.contains_pointer(),
+        reached,
+        takes: false,
+    }
+}
+
+pub const STAR: f32 = 24.0;
+
+/// In the corner of a favourite, and of any other clip while the pointer is on that. True when it is pressed.
+pub fn star(ui: &mut Ui, place: Rect, path: &Path, on: bool, near: bool, plate: bool) -> bool {
+    if !on && !near {
+        return false;
+    }
+    // Tab and the arrow keys go past it: they have B
+    let response = ui.interact(place, Id::unique(("star", path)), Sense::CLICK);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, "Favourite"));
+    if plate {
+        ui.painter().rect_filled(place, 6.0, theme::shade(62.0));
+    }
+    ui.painter().rect_filled(place, 6.0, theme::veiled(ui, &response, 0.0, 14.0, 22.0));
+    icons::star(ui.painter(), place.center(), T1, on);
+    theme::tip(response, "Favourite", "B").clicked()
+}
+
+/// Around a clip that is selected, with a tick in its corner.
+pub fn picked_mark(ui: &Ui, picture: Rect) {
+    let p = ui.painter();
+    p.rect_filled(picture, 6.0, theme::veil(12.0));
+    p.rect_stroke(picture, 6.0, Stroke::new(2.0, T1), StrokeKind::Inside);
+    let small = picture.width() < 120.0;
+    let (away, r) = if small { (11.0, 7.5) } else { (15.0, 9.0) };
+    let middle = pos2(picture.right() - away, picture.top() + away);
+    p.circle_filled(middle, r, T1);
+    icons::tick(p, middle + vec2(0.1, 0.1), theme::INK, 1.8);
 }
 
 /// Where the menu of something was asked for: with the right button, or with the keyboard's own key while it has the focus.
@@ -166,16 +289,24 @@ pub fn menu_asked(ui: &Ui, response: &Response, rect: Rect) -> Option<Pos2> {
     (response.has_focus() && super::menu::key(ui.ctx())).then(|| rect.left_bottom() + vec2(8.0, -8.0))
 }
 
-/// The arrow keys go from one to the next, also to what is out of view, and start with the `first`.
-pub fn reach(ui: &Ui, response: &Response, rect: Rect, first: bool) {
+/// The arrow keys go from one to the next, also to what is out of view, and start with the `first`. Whether they have just
+/// come here.
+pub fn reach(ui: &Ui, response: &Response, rect: Rect, first: bool) -> bool {
     if first {
         response.request_focus();
         // or it would go one further at once
         ui.memory_mut(|m| m.move_focus(FocusDirection::None));
     }
-    if response.gained_focus() {
+    // egui moves the focus between two frames, and calls it nothing new in the next
+    let reached = response.has_focus() && {
+        let now = ui.ctx().cumulative_pass_nr();
+        let was = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(Id::unique("reached"), (Id::NULL, 0)), (response.id, now)));
+        was.0 != response.id || was.1 + 1 < now
+    };
+    if reached || first {
         ui.scroll_to_rect(rect.expand(8.0), None);
     }
+    reached
 }
 
 /// "12 min ago". Clips are told apart by when they were made more than by the names recorders give them.
@@ -242,11 +373,13 @@ impl Player {
         }
         if self.settings.recent && !self.settings.browsing {
             let dirs = self.clip_folders();
-            self.start.look(&ctx, dirs);
+            if self.start.look(&ctx, dirs, &self.library) {
+                let shown = if self.start.starred { &self.start.shown.clips } else { &self.start.newest };
+                self.picked.keep(shown.iter().map(|e| e.path.as_path()));
+            }
         }
-        // the arrow keys go from clip to clip
-        let arrows = [Key::ArrowDown, Key::ArrowRight, Key::ArrowUp, Key::ArrowLeft];
-        let start = !f.menu && self.panel.is_none() && ctx.memory(|m| m.focused()).is_none() && ctx.input(|i| arrows.iter().any(|k| i.key_pressed(*k)));
+        let start = std::mem::take(&mut self.start.go);
+        self.start.aim = None;
 
         let shelf = Shelf::of(room.width(), 0, 0);
         let bar = Rect::from_min_size(corner(room) + vec2(0.0, if room.height() < 360.0 { 4.0 } else { 16.0 }), vec2(shelf.width(), BAR));
@@ -255,6 +388,9 @@ impl Player {
         let chosen = if self.settings.browsing {
             self.start_bar(ui, bar, lines > 1.0 && self.settings.recent);
             self.directory_page(ui, under(if self.settings.recent { lines } else { 1.0 }), start)
+        } else if self.settings.recent && self.start.starred {
+            self.start_bar(ui, bar, lines > 1.0);
+            self.starred_page(ui, under(lines), start)
         } else {
             let page = under(lines);
             let rows = shelf.rows_in(page.height() - MARGIN);
@@ -264,7 +400,7 @@ impl Player {
             }
             let newest: Vec<Entry> = newest.into_iter().cloned().collect();
             self.start_bar(ui, bar, lines > 1.0);
-            self.newest_page(ui, corner(page), &newest, start)
+            self.newest_page(ui, page.with_max_y(f.window.bottom()), newest, start)
         };
         if let Some(path) = chosen {
             self.open(&ctx, &path);
@@ -314,12 +450,62 @@ impl Player {
             let switched = ui.scope_builder(UiBuilder::new().max_rect(place), |ui| theme::segmented(ui, &mut browsing, &[(false, "Recent"), (true, "Directory")])).inner;
             if switched {
                 self.settings.browsing = browsing;
+                self.picked.clear();
                 self.start.refresh();
             }
             left = if two_lines { left } else { place.right() };
+            // a directory has it among its own tools
+            if !self.settings.browsing {
+                let at = Rect::from_center_size(pos2(place.right() + 8.0 + 14.0, place.center().y), Vec2::splat(28.0));
+                self.star_filter(ui, at);
+                left = if two_lines { left } else { at.right() };
+            }
         }
-        if free - left > 130.0 {
-            ui.painter().text(pos2(free - 14.0, line), Align2::RIGHT_CENTER, "Drop a video", theme::text(13.0), T2);
+        let picked = self.picked.len();
+        let (says, color) = if picked > 0 { (format!("{picked} selected"), T1) } else { ("Drop a video".into(), T2) };
+        if free - left > 130.0 && (picked == 0 || !self.settings.browsing) {
+            theme::figures(ui.painter(), pos2(free - 14.0 - theme::figures_width(ui.painter(), &says, &theme::text(13.0)), line), &says, &theme::text(13.0), color);
+        }
+    }
+
+    /// Favourites only.
+    pub(super) fn star_filter(&mut self, ui: &mut Ui, rect: Rect) {
+        let on = self.start.starred;
+        let response = ui.interact(rect, Id::unique("starred"), Sense::click());
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, "Favourites"));
+        let rest = if on { 14.0 } else { 0.0 };
+        ui.painter().rect_filled(rect, 6.0, theme::veiled(ui, &response, rest, rest + 10.0, rest + 14.0));
+        icons::star(ui.painter(), rect.center(), if on { T1 } else { T2 }, on);
+        theme::focus_ring(ui, &response, rect, 6.0);
+        if theme::tip(response, "Favourites", "").clicked() {
+            self.start.starred = !on;
+            self.picked.clear();
+            self.start.changed();
+        }
+    }
+
+    /// All favourites, from wherever they are.
+    fn starred_page(&mut self, ui: &mut Ui, body: Rect, go: bool) -> Option<PathBuf> {
+        let mut shown = std::mem::take(&mut self.start.shown);
+        let before = shown.clips.len();
+        if !self.folder.leaving().is_empty() {
+            let stays: Vec<bool> = shown.clips.iter().map(|e| !self.folder.is_leaving(&e.path)).collect();
+            let mut stay = stays.iter();
+            shown.lines.retain(|_| *stay.next().unwrap_or(&true));
+            shown.clips.retain(|e| !self.folder.is_leaving(&e.path));
+        }
+        if shown.clips.is_empty() {
+            if self.start.stars.get().is_some() || before > 0 {
+                ui.painter().text(body.center(), Align2::CENTER_CENTER, "No favourites", theme::text(13.0), T2);
+            }
+            self.start.shown = shown;
+            return None;
+        }
+        let chose = self.shelf(ui, body, "favourites", &shown, go);
+        self.start.shown = shown;
+        match chose {
+            Some(Chose::Clip(path)) => Some(path),
+            _ => None,
         }
     }
 
@@ -337,23 +523,12 @@ impl Player {
     }
 
     /// The clip that was clicked.
-    fn newest_page(&mut self, ui: &mut Ui, first: Pos2, newest: &[Entry], start: bool) -> Option<PathBuf> {
-        let shelf = Shelf::of(ui.max_rect().width(), 0, newest.len());
-        let ages = ages(newest.iter().map(|e| e.made), SystemTime::now());
-        let mut chosen = None;
-        for (i, (entry, age)) in newest.iter().zip(&ages).enumerate() {
-            let tile = Tile { path: &entry.path, age, picture: self.start.pictures.get(&entry.path) };
-            let does = tile.show(ui, shelf.clip(i).translate(first.to_vec2()), shelf.tile, start && i == 0, self.about.is(&entry.path));
-            if let Some(at) = does.menu {
-                self.about.ask(&entry.path, at);
-            }
-            if does.chosen {
-                chosen = Some(entry.path.clone());
-            }
+    fn newest_page(&mut self, ui: &mut Ui, body: Rect, newest: Vec<Entry>, go: bool) -> Option<PathBuf> {
+        let lines = ages(newest.iter().map(|e| e.made), SystemTime::now());
+        match self.shelf(ui, body, "newest", &Shown { dirs: Vec::new(), clips: newest, lines }, go) {
+            Some(Chose::Clip(path)) => Some(path),
+            _ => None,
         }
-        let in_view = newest.iter().map(|e| e.path.clone()).collect();
-        self.start.want(&ui.ctx().clone(), &self.peek, in_view, shelf.tile);
-        chosen
     }
 
     fn failure(&mut self, ui: &mut Ui, room: Rect, why: &str) {

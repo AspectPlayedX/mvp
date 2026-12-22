@@ -5,12 +5,14 @@
 //! on that first track, and with it everything would be heard twice. The names say which it is, or the sound itself.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use recoder::MediaInfo;
 
 use super::Player;
-use crate::mpv::{Choose, Kind, Track};
+use crate::library::rebased;
+use crate::mpv::{Choose, Kind, Track, Voice};
 use crate::scan::Scan;
 
 /// What there is to choose from: a name, and mpv's numbers of the tracks behind it.
@@ -46,6 +48,8 @@ struct Taste {
     mixes: HashMap<String, bool>,
     /// to be heard once more, as a clip is opened again
     again: Option<Vec<i64>>,
+    /// clips with tracks that have been made louder or quieter: how loud each is, 1 being as it was recorded
+    levels: HashMap<PathBuf, Vec<f32>>,
 }
 
 impl Taste {
@@ -92,6 +96,27 @@ impl Hearing {
         self.lock().again = None;
     }
 
+    /// How loud each audio track of this clip is to be; empty where all are as they were recorded.
+    pub fn levels(&self, file: &Path) -> Vec<f32> {
+        self.lock().levels.get(file).cloned().unwrap_or_default()
+    }
+
+    pub fn set_levels(&self, file: &Path, levels: Vec<f32>) {
+        let mut taste = self.lock();
+        if levels.iter().all(|level| *level == 1.0) {
+            taste.levels.remove(file);
+        } else {
+            taste.levels.insert(file.to_path_buf(), levels);
+        }
+    }
+
+    /// A clip, or a folder, is somewhere else now.
+    pub fn moved(&self, old: &Path, new: &Path) {
+        let mut taste = self.lock();
+        let all = std::mem::take(&mut taste.levels);
+        taste.levels = all.into_iter().map(|(file, levels)| (rebased(&file, old, new).unwrap_or(file), levels)).collect();
+    }
+
     /// What would be heard of a clip that isn't open, if it was opened now.
     pub fn of(&self, info: &MediaInfo) -> Heard {
         let track = |(i, a): (usize, &recoder::Audio)| Track { kind: Kind::Audio, id: i as i64 + 1, title: a.title.clone(), language: a.language.clone(), selected: i == 0 };
@@ -108,17 +133,29 @@ impl Hearing {
     /// The answer for mpv's thread.
     pub fn choose(&self) -> Choose {
         let taste = self.clone();
-        Box::new(move |tracks| {
+        Box::new(move |file, tracks| {
             let mut taste = taste.lock();
             let audio = audio(tracks);
             let known = |again: &Vec<i64>| again.iter().all(|id| audio.iter().any(|t| t.id == *id));
-            taste.again.take().filter(known).unwrap_or_else(|| taste.usual(&audio))
+            let mut heard = taste.again.take().filter(known).unwrap_or_else(|| taste.usual(&audio));
+            let levels = taste.levels.get(file).map(Vec::as_slice).unwrap_or_default();
+            if heard.is_empty() && levels.first().is_some_and(|level| *level != 1.0) {
+                // left to itself, mpv would play it as it was recorded
+                heard.extend(audio.first().map(|t| t.id));
+            }
+            voices(&audio, &heard, levels)
         })
     }
 }
 
 fn audio(tracks: &[Track]) -> Vec<&Track> {
     tracks.iter().filter(|t| t.kind == Kind::Audio).collect()
+}
+
+/// These tracks, each as loud as it is to be.
+fn voices(audio: &[&Track], heard: &[i64], levels: &[f32]) -> Vec<Voice> {
+    let level = |id: i64| audio.iter().position(|t| t.id == id).and_then(|place| levels.get(place)).copied().unwrap_or(1.0);
+    heard.iter().map(|id| (*id, level(*id))).collect()
 }
 
 fn signature(tracks: &[&Track]) -> String {
@@ -206,14 +243,34 @@ impl Player {
     /// One track, or several mixed together.
     fn hear(&mut self, tracks: Vec<i64>) {
         let Some(clip) = self.clip.as_mut().filter(|c| c.heard != tracks) else { return };
-        self.transport.mpv.hear(&tracks);
         clip.heard = tracks;
-        let heard = self.heard_places();
+        self.sound_changed();
+    }
+
+    /// Have mpv play what is to be heard now, as loud as it is to be.
+    fn sound_changed(&mut self) {
+        let Some(clip) = &self.clip else { return };
+        let levels = self.hearing.levels(&clip.path);
+        self.transport.mpv.hear(&voices(&audio(&self.transport.mpv.state().tracks), &clip.heard, &levels));
+        let heard = self.heard_levels();
         if let Some(clip) = &mut self.clip {
             // the ridge shows what is heard
             clip.scan.take_if(|scan| !scan.show(&heard));
             self.timeline.forget_ridge();
         }
+    }
+
+    /// The tracks of a clip get louder or quieter, here and in whatever is made of it.
+    pub(super) fn set_levels(&mut self, file: &Path, levels: Vec<f32>) {
+        self.hearing.set_levels(file, levels);
+        if self.is_open(file) {
+            self.sound_changed();
+        }
+    }
+
+    /// Names for the audio tracks of the open clip, all of them and in their order.
+    pub(super) fn track_names(&self) -> Vec<String> {
+        names(audio(&self.transport.mpv.state().tracks).into_iter())
     }
 
     /// The setting has changed. The clip that is open follows it too, unless there is nothing to choose there.
@@ -257,6 +314,11 @@ impl Player {
         audio(&state.tracks).iter().enumerate().filter(|(_, t)| heard.contains(&t.id)).map(|(i, _)| i).collect()
     }
 
+    fn heard_levels(&self) -> Vec<(usize, f32)> {
+        let levels = self.clip.as_ref().map(|c| self.hearing.levels(&c.path)).unwrap_or_default();
+        self.heard_places().into_iter().map(|place| (place, levels.get(place).copied().unwrap_or(1.0))).collect()
+    }
+
     pub(super) fn heard_now(&self) -> Heard {
         let places = self.heard_places();
         Heard { names: told(&audio(&self.transport.mpv.state().tracks), &places), places }
@@ -287,7 +349,7 @@ impl Player {
             let one = || audio.iter().find(|t| t.selected).or(audio.first()).map(|t| t.id).into_iter().collect();
             self.hear(if usual.is_empty() { one() } else { usual });
         }
-        let heard = self.heard_places();
+        let heard = self.heard_levels();
         if let Some(scan) = self.clip.as_mut().and_then(|c| c.scan.as_mut()) {
             scan.show(&heard);
         }
@@ -363,12 +425,31 @@ mod tests {
     #[test]
     fn a_clip_opened_again_sounds_as_before() {
         let hearing = Hearing::new(true);
-        let clip = recording(&["Game", "Mic"]);
+        let (clip, file) = (recording(&["Game", "Mic"]), Path::new("a.mp4"));
         hearing.keep(vec![2]);
         let choose = hearing.choose();
-        assert_eq!(choose(&clip), [2]);
-        assert_eq!(choose(&clip), [1, 2], "only that once");
+        assert_eq!(choose(file, &clip), [(2, 1.0)]);
+        assert_eq!(choose(file, &clip), [(1, 1.0), (2, 1.0)], "only that once");
         hearing.keep(vec![7]);
-        assert_eq!(choose(&clip), [1, 2], "not in a clip without that track");
+        assert_eq!(choose(file, &clip), [(1, 1.0), (2, 1.0)], "not in a clip without that track");
+    }
+
+    #[test]
+    fn a_track_stays_as_loud_as_it_was_set() {
+        let hearing = Hearing::new(true);
+        let (clip, file, moved) = (recording(&["Game", "Mic"]), Path::new("C:\\Clips\\a.mp4"), Path::new("C:\\Best\\a.mp4"));
+        let choose = hearing.choose();
+        hearing.set_levels(file, vec![1.0, 0.4]);
+        assert_eq!(choose(file, &clip), [(1, 1.0), (2, 0.4)]);
+        assert_eq!(choose(Path::new("b.mp4"), &clip), [(1, 1.0), (2, 1.0)], "only that clip");
+        hearing.moved(Path::new("C:\\Clips"), Path::new("C:\\Best"));
+        assert_eq!((hearing.levels(file), hearing.levels(moved)), (vec![], vec![1.0, 0.4]));
+        // where mpv chooses by itself there is nothing to set
+        hearing.together(false);
+        assert_eq!(choose(moved, &clip), []);
+        hearing.set_levels(moved, vec![1.5, 0.4]);
+        assert_eq!(choose(moved, &clip), [(1, 1.5)]);
+        hearing.set_levels(moved, vec![1.0, 1.0]);
+        assert_eq!(hearing.levels(moved), []);
     }
 }

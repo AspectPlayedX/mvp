@@ -26,10 +26,16 @@ use crate::upload::{Expiry, Host, Shared};
 use crate::work::{file_name, EncoderInfo};
 
 mod blur;
+mod merge;
 mod upscale;
+mod vertical;
+mod volume;
 
 pub use blur::{blur, BlurAction, BlurForm};
+pub use merge::{merge, MergeAction, MergeForm, Piece};
 pub use upscale::{upscale, UpscaleAction, UpscaleForm};
+pub use vertical::{vertical, VerticalAction, VerticalForm};
+pub use volume::{volume, VolumeAction, VolumeForm};
 
 // Layout
 
@@ -37,8 +43,10 @@ pub use upscale::{upscale, UpscaleAction, UpscaleForm};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Width {
     Usual,
-    /// Uploads and Shortcuts
+    /// Uploads, Shortcuts and Merge
     Wide,
+    /// around one picture, larger in a larger window
+    Picture,
     /// lying: the rows on the left, and a picture as big as it gets beside them, where the window has room for that
     Broad,
 }
@@ -65,7 +73,12 @@ impl Sheet {
             let height = (beside - rows_width(beside) - ASIDE) * 9.0 / 16.0 + BELOW + 24.0 + ROW + 2.0 * padding;
             return Sheet { width, height: height.max(560.0).min(highest), padding };
         }
-        let width: f32 = if width == Width::Usual { 440.0 } else { 560.0 };
+        let width: f32 = match width {
+            Width::Usual => 440.0,
+            // no wider than the picture gets high in this window
+            Width::Picture => ((highest - 212.0) * 16.0 / 9.0 + 48.0).min(window.x * 0.5).clamp(560.0, 960.0),
+            _ => 560.0,
+        };
         Sheet { width: width.min(widest), height: highest, padding }
     }
 
@@ -231,7 +244,7 @@ enum Pressed {
 /// Lays out a dialog. `second` is the line under the title: a name, which gives way where there isn't room for all of it,
 /// what comes after it, and the colour. `rows` draws the controls and then says what the foot is, which may depend on them.
 fn page(ui: &mut Ui, title: &str, second: Option<(&str, &str, Color32)>, rows: impl FnOnce(&mut Ui) -> Foot) -> Option<Pressed> {
-    page_with(ui, title, second, &mut (), |ui, ()| rows(ui), |_, ()| {})
+    page_with(ui, title, second, &mut (), |ui, ()| rows(ui), None::<fn(&mut Ui, &mut ())>)
 }
 
 /// The same, with a `side` that stays put while the rows scroll, as high as everything over the foot. It is only there in
@@ -242,7 +255,7 @@ fn page_with<S>(
     second: Option<(&str, &str, Color32)>,
     state: &mut S,
     rows: impl FnOnce(&mut Ui, &mut S) -> Foot,
-    side: impl FnOnce(&mut Ui, &mut S),
+    side: Option<impl FnOnce(&mut Ui, &mut S)>,
 ) -> Option<Pressed> {
     let id = Id::unique(("dialog", title));
     let up_for = up_for(ui.ctx(), id);
@@ -263,7 +276,7 @@ fn page_with<S>(
         };
         ui.painter().text(at + vec2(0.0, 8.7), Align2::LEFT_CENTER, title, theme::heading(), T1);
         // read out in this place, though what it says is only known when the rows are
-        let beside_them = has_side(ui);
+        let beside_them = side.is_some() && has_side(ui);
         let wide = if beside_them { rows_width(room.x) } else { room.x };
         let line = Rect::from_min_size(at + vec2(0.0, if low { 21.0 } else { 24.8 }), vec2(wide, 16.0));
         let second_line = ui.interact(line, id.with("second"), Sense::hover());
@@ -316,7 +329,7 @@ fn page_with<S>(
                 theme::hairline(ui.painter(), egui::Rangef::new(at.x, at.x + wide), y, theme::veil(12.0));
             }
         }
-        if beside_them {
+        if let Some(side) = side.filter(|_| beside_them) {
             let place = Rect::from_min_max(pos2(at.x + wide + ASIDE, at.y), pos2(at.x + room.x, view.bottom() - RING));
             side(&mut ui.new_child(UiBuilder::new().scope_id(id.with("side")).max_rect(place)), state);
         }
@@ -517,7 +530,7 @@ fn pick(ui: &mut Ui, name: &str, shown: &str, detail: &str, add: impl FnOnce(&mu
 
 /// Puts the cursor in a field with all of it selected, ready to be typed over. The cursor goes to the front, or a long
 /// name would show its tail.
-fn select_all(ctx: &Context, id: Id, text: &str) {
+pub fn select_all(ctx: &Context, id: Id, text: &str) {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(CCursor::end_of_str(text), CCursor::default())));
     state.store(ctx, id);
@@ -779,7 +792,7 @@ fn lacks_length(facts: &Facts, action: &FitAction) -> bool {
 // Export
 
 /// `recoder::file_name` cuts off what is longer.
-const LONGEST: usize = 230;
+pub const LONGEST: usize = 230;
 
 fn clip_folder(source: &Path, settings: &Settings) -> PathBuf {
     settings.export_folder.clone().unwrap_or_else(|| source.parent().map(Path::to_path_buf).unwrap_or_default())
@@ -958,9 +971,14 @@ fn name_field(ui: &mut Ui, name: &mut String, ext: &str, fresh: &mut bool) -> bo
 
 // Rename
 
+/// For a clip or a folder that is to be called something else, or for a folder that is yet to be.
 pub struct RenameForm {
-    source: PathBuf,
-    /// without the extension
+    /// None: there is no such folder yet
+    source: Option<PathBuf>,
+    dir: PathBuf,
+    /// what stays as it is after the name, with its dot
+    ext: String,
+    /// without that
     name: String,
     /// typed by hand: a click beside the dialog mustn't throw it away
     pub edited: bool,
@@ -970,25 +988,53 @@ pub struct RenameForm {
 }
 
 impl RenameForm {
+    fn of(source: Option<PathBuf>, dir: &Path, name: String, ext: String) -> Self {
+        RenameForm { source, dir: dir.to_path_buf(), ext, name, edited: false, fresh: true, taken: (String::new(), false) }
+    }
+
+    /// A clip stays in its folder, and the kind of file it is.
     pub fn new(source: &Path) -> Self {
         let name = source.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        RenameForm { source: source.to_path_buf(), name, edited: false, fresh: true, taken: (String::new(), false) }
+        Self::of(Some(source.to_path_buf()), source.parent().unwrap_or(Path::new("")), name, extension(source))
+    }
+
+    pub fn folder(source: &Path) -> Self {
+        Self::of(Some(source.to_path_buf()), source.parent().unwrap_or(Path::new("")), file_name(source), String::new())
+    }
+
+    pub fn new_folder(dir: &Path) -> Self {
+        let name = file_name(&recoder::unique_path(dir.join("New folder")));
+        Self::of(None, dir, name, String::new())
+    }
+
+    /// Without the extension.
+    pub fn name(&mut self) -> &mut String {
+        &mut self.name
+    }
+
+    pub fn extension(&self) -> &str {
+        &self.ext
+    }
+
+    /// Where it will be.
+    pub fn target(&self) -> PathBuf {
+        self.dir.join(recoder::file_name(&self.name, &self.ext))
     }
 
     /// The disk is only asked when the name has changed.
     fn is_taken(&mut self) -> bool {
         if self.taken.0 != self.name {
-            let new = renamed(&self.source, &self.name);
-            let same = new.to_string_lossy().to_lowercase() == self.source.to_string_lossy().to_lowercase();
+            let new = self.target();
+            let same = self.source.as_ref().is_some_and(|source| new.to_string_lossy().to_lowercase() == source.to_string_lossy().to_lowercase());
             self.taken = (self.name.clone(), !same && new.exists());
         }
         self.taken.1
     }
-}
 
-/// What a clip is called with this name: it stays in its folder and the kind of file it is.
-pub fn renamed(file: &Path, name: &str) -> PathBuf {
-    file.with_file_name(recoder::file_name(name, &extension(file)))
+    /// What is wrong with the name, if anything, and more about it.
+    pub fn problem(&mut self) -> Option<(&'static str, &'static str)> {
+        name_problem(&self.name).or_else(|| self.is_taken().then_some(("Name taken", "")))
+    }
 }
 
 /// With its dot, as it is written.
@@ -996,17 +1042,20 @@ fn extension(file: &Path) -> String {
     file.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default()
 }
 
-/// None as long as nothing is decided, and then the name, unless it was cancelled.
-pub fn rename(ui: &mut Ui, form: &mut RenameForm) -> Option<Option<String>> {
-    let old = file_name(&form.source);
-    let pressed = page(ui, "Rename", Some((&old, "", T2)), |ui| {
-        let ext = extension(&form.source);
-        row(ui, "File name", COLUMN, |ui| form.edited |= name_field(ui, &mut form.name, &ext, &mut form.fresh));
-        let problem = name_problem(&form.name).or_else(|| form.is_taken().then_some(("Name taken", "")));
+/// None as long as nothing is decided, and then what it will be called, with its folder, unless it was cancelled.
+pub fn rename(ui: &mut Ui, form: &mut RenameForm) -> Option<Option<PathBuf>> {
+    let (title, about, does) = match &form.source {
+        Some(source) => ("Rename", file_name(source), "Rename"),
+        None => ("New folder", crate::folder::dir_name(&form.dir), "Create"),
+    };
+    let pressed = page(ui, title, Some((&about, "", T2)), |ui| {
+        let ext = form.ext.clone();
+        row(ui, if ext.is_empty() { "Name" } else { "File name" }, COLUMN, |ui| form.edited |= name_field(ui, &mut form.name, &ext, &mut form.fresh));
+        let problem = form.problem();
         let outcome = problem.map_or(Outcome::new("", ""), |(says, detail)| Outcome::error(says, detail));
-        Foot { enabled: problem.is_none(), ..Foot::new("Rename", outcome) }
+        Foot { enabled: problem.is_none(), ..Foot::new(does, outcome) }
     });
-    pressed.map(|pressed| (pressed == Pressed::Bright).then(|| form.name.clone()))
+    pressed.map(|pressed| (pressed == Pressed::Bright).then(|| form.target()))
 }
 
 /// "1 video · 2 audio", and what this format leaves out.
@@ -1034,7 +1083,7 @@ pub fn quick_cut(source: &Path, start: f64, end: f64, settings: &Settings) -> Cu
 
 fn cut_to(target: PathBuf, source: &Path, start: f64, end: f64, settings: &Settings) -> CutOptions {
     let (source, exact) = (source.to_path_buf(), settings.exact_cut);
-    CutOptions { source, target, start, end, exact, overwrite: false, audio_only: false, keyframes: None }
+    CutOptions { source, target, start, end, exact, overwrite: false, audio_only: false, keyframes: None, levels: Vec::new() }
 }
 
 // After a cut
@@ -1332,12 +1381,16 @@ impl Number<'_> {
 
 pub struct FitForm {
     source: PathBuf,
+    /// so many clips at once; what is said here is about the longest of them then
+    several: usize,
     /// only this much of it
     pub part: Option<CutOptions>,
     /// the tracks that will be heard, e.g. "Game + Mic"; None when there aren't several to mix
     heard: Option<String>,
     /// the same for `FitOptions::heard`, counted from 0: what is promised here is worked out for these
     pub tracks: Vec<usize>,
+    /// how loud each track of the clip is to be, where that isn't as it was recorded
+    levels: Vec<f32>,
     height: Option<Typed>,
     fps: Option<Typed>,
 }
@@ -1345,7 +1398,7 @@ pub struct FitForm {
 impl FitForm {
     /// The first track is the one heard, unless `hearing` says otherwise.
     pub fn new(source: PathBuf, heard: Option<String>) -> Self {
-        FitForm { source, part: None, heard, tracks: vec![0], height: None, fps: None }
+        FitForm { source, several: 1, part: None, heard, tracks: vec![0], levels: Vec::new(), height: None, fps: None }
     }
 
     pub fn of(self, part: Option<CutOptions>) -> Self {
@@ -1354,6 +1407,14 @@ impl FitForm {
 
     pub fn hearing(self, tracks: Vec<usize>) -> Self {
         FitForm { tracks, ..self }
+    }
+
+    pub fn at_levels(self, levels: Vec<f32>) -> Self {
+        FitForm { levels, ..self }
+    }
+
+    pub fn of_several(self, several: usize) -> Self {
+        FitForm { several, ..self }
     }
 
     /// Which tracks are heard was only found out now.
@@ -1414,8 +1475,12 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
     let facts = known.and_then(|k| k.as_ref().ok()).filter(|_| problem.is_none());
     let length = facts.map(|f| f.info.duration).filter(|d| *d > 0.0).map(|d| format!(" · {}", length_text(d)));
     let after = facts.map(|f| size_text(f.info.size)).unwrap_or_default() + &length.unwrap_or_default();
-    let (name, after, color) = about(&form.source, form.part.as_ref(), after);
-    let clip = facts.map(|f| f.fit.clone().hearing(&form.tracks)).map(|clip| match &form.part {
+    let (name, after, color) = match form.several {
+        1 => about(&form.source, form.part.as_ref(), after),
+        n => (format!("{n} clips"), facts.map(|f| format!(" · longest {}", length_text(f.info.duration))).unwrap_or_default(), T2),
+    };
+    let as_loud = |f: &Facts| if form.levels.is_empty() { f.fit.clone() } else { FitSource::new(&f.info.clone().at_levels(&form.levels)) };
+    let clip = facts.map(|f| as_loud(f).hearing(&form.tracks)).map(|clip| match &form.part {
         Some(cut) => clip.stretch(cut.end - cut.start),
         None => clip,
     });
@@ -1481,6 +1546,7 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
             (Some((says, detail)), ..) => Outcome::error(says, detail),
             (_, Some(limits), _) => Outcome::error("Out of range", limits),
             (.., None) => Outcome::UNKNOWN,
+            (.., Some((_, FitAction::AlreadyFits | FitAction::Remux))) if form.several > 1 => Outcome::new(format!("Under {} MB each", settings.fit_mb), ""),
             (.., Some((_, FitAction::AlreadyFits))) => Outcome::new("Already fits", ""),
             (.., Some((clip, FitAction::Remux))) => Outcome::new(format!("{}p · {} fps", clip.height(), clip.fps().round()), UNTOUCHED),
             (.., Some((_, FitAction::Encode(e)))) => encoding_outcome(e),
@@ -1491,11 +1557,11 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
             }
         };
         let possible = problem.is_none() && wrong.is_none() && !matches!(action, Some(FitAction::TooLong { .. }));
-        let bright = if matches!(action, Some(FitAction::AlreadyFits)) { "Copy file" } else { "Fit" };
+        let bright = if form.several == 1 && matches!(action, Some(FitAction::AlreadyFits)) { "Copy file" } else { "Fit" };
         Foot { enabled: possible, ..Foot::new(bright, outcome) }
     });
     pressed.map(|pressed| match (pressed, plan.map(|p| p.action)) {
-        (Pressed::Bright, Some(FitAction::AlreadyFits)) => FitChoice::CopyOriginal,
+        (Pressed::Bright, Some(FitAction::AlreadyFits)) if form.several == 1 => FitChoice::CopyOriginal,
         (Pressed::Bright, _) => FitChoice::Fit { target_bytes: settings.fit_mb * MB, prefs: prefs(settings) },
         _ => FitChoice::Cancel,
     })
@@ -1846,12 +1912,17 @@ const SHORTCUTS: [&[Group]; 2] = [
                 ("Play or pause", &["Space", "K"]),
                 ("Seek, hold to glide", &["←", "→"]),
                 ("Start or end", &["Ctrl+←", "Ctrl+→"]),
+                ("Previous or next, twice", &["Ctrl+←", "Ctrl+→"]),
                 ("Frame by frame", &[",", "."]),
                 ("Slower or faster", &["J", "L"]),
             ],
         ),
         ("Sound", &[("Volume", &["↑", "↓", "Wheel"]), ("Mute", &["M"]), ("Audio track", &["A"])]),
         ("View", &[("Fullscreen", &["F", "F11", "Enter"]), ("Subtitles", &["S"]), ("Shortcuts", &["F1"]), ("Back", &["Esc"])]),
+        (
+            "Browse",
+            &[("Move", &["Arrows", "WASD"]), ("Play", &["Enter"]), ("Select", &["Shift+Arrows"]), ("Select all", &["Ctrl+A"]), ("Search", &["Ctrl+F"])],
+        ),
     ],
     &[
         (
@@ -1873,6 +1944,8 @@ const SHORTCUTS: [&[Group]; 2] = [
                 ("Newest", &["N"]),
                 ("Copy file", &["Ctrl+C"]),
                 ("Copy frame", &["Ctrl+Shift+C"]),
+                ("Rename", &["F2"]),
+                ("Favourite", &["B"]),
                 ("Recycle", &["Delete"]),
                 ("Undo", &["Ctrl+Z"]),
             ],
@@ -2076,11 +2149,27 @@ mod tests {
         fn click(&mut self, name: &str) {
             let at = self.find(name).rect.center();
             assert!(at.is_finite(), "{name} is not something to click on");
-            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-            self.frame(vec![Event::PointerMoved(at)], 0.02);
-            self.frame(vec![button(true)], 0.02);
-            self.frame(vec![button(false)], 0.02);
+            self.click_at(at);
+        }
+
+        fn click_at(&mut self, at: Pos2) {
+            self.pull(at, at);
+        }
+
+        /// Pressed here, let go of there.
+        fn pull(&mut self, from: Pos2, to: Pos2) {
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(from)], 0.02);
+            self.frame(vec![button(from, true)], 0.02);
+            if from != to {
+                for step in 1..=4 {
+                    self.frame(vec![Event::PointerMoved(from + (to - from) * (step as f32 / 4.0))], 0.02);
+                }
+            }
+            self.frame(vec![button(to, false)], 0.02);
             self.frame(vec![Event::PointerGone], 0.4);
+            // it may be of another height now, and egui puts it back into the middle a frame later
+            self.frame(vec![], 0.02);
         }
 
         fn press(&mut self, key: Key) {
@@ -2209,6 +2298,15 @@ mod tests {
             let broad = Room::open(window, Width::Broad, |ui| drop(blur(ui, &mut form, known, &mut s, Some(&encoders), None)));
             look("Blur", broad.rested());
         }
+        let mut s = settings();
+        let mut form = VerticalForm::new(source(), 1.0).of(part());
+        look("Vertical crop", Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), None))));
+        let (mut s, piece) = (settings(), |range| Piece { source: source(), range, heard: None });
+        let mut form = MergeForm::new(vec![piece(None), piece(Some((2.0, 9.5))), piece(None)], true);
+        look("Merge", Room::new(window, Width::Wide, |ui| drop(merge(ui, &mut form, |_| known, &mut s, Some(&encoders)))));
+        let names = ["Game", LONG, "Voice chat"].map(String::from).to_vec();
+        let mut form = VolumeForm::new(source(), names, &[1.0, 0.4], &[0, 1]);
+        look("Track volume", Room::new(window, Width::Usual, |ui| drop(volume(ui, &mut form))));
         let list = uploads();
         look("Uploads", Room::new(window, Width::Wide, |ui| drop(shared(ui, &list, "abc", NOW))));
         let mut s = settings();
@@ -2218,6 +2316,8 @@ mod tests {
         }));
         let mut form = RenameForm::new(&source());
         look("Rename", Room::new(window, Width::Usual, |ui| drop(rename(ui, &mut form))));
+        let mut form = RenameForm::new_folder(Path::new("C:\\Clips"));
+        look("New folder", Room::new(window, Width::Usual, |ui| drop(rename(ui, &mut form))));
         look("Still working", Room::new(window, Width::Usual, |ui| {
             leaving(ui, "Uploading to Catbox");
         }));
@@ -2280,7 +2380,12 @@ mod tests {
     fn only_a_field_to_type_in_has_the_focus_at_first() {
         each(HIGH, None, |dialog, room| {
             let focused = room.focused().map(|n| n.name);
-            assert_eq!(focused.as_deref(), matches!(dialog, "Export" | "Rename").then_some("File name"), "{dialog}");
+            let field = match dialog {
+                "Export" | "Rename" => Some("File name"),
+                "New folder" => Some("Name"),
+                _ => None,
+            };
+            assert_eq!(focused.as_deref(), field, "{dialog}");
         });
     }
 
@@ -2574,9 +2679,11 @@ mod tests {
         for name in ["Ace.MP4", "Taken.MP4"] {
             std::fs::write(dir.join(name), "x").unwrap();
         }
-        assert_eq!(renamed(&dir.join("Ace.MP4"), "Clutch 1.5k"), dir.join("Clutch 1.5k.MP4"));
-        assert_eq!(renamed(&dir.join("Ace.MP4"), "Clutch.mp4"), dir.join("Clutch.MP4"));
         let mut form = RenameForm::new(&dir.join("Ace.MP4"));
+        for (name, file) in [("Clutch 1.5k", "Clutch 1.5k.MP4"), ("Clutch.mp4", "Clutch.MP4")] {
+            form.name = name.into();
+            assert_eq!(form.target(), dir.join(file));
+        }
         for (name, taken) in [("Ace", false), ("ace", false), ("taken", true), ("Free", false)] {
             form.name = name.into();
             assert_eq!(form.is_taken(), taken, "{name}");
@@ -2588,10 +2695,17 @@ mod tests {
             }
         });
         room.click("Rename");
-        assert_eq!(last.take(), Some(Some("Free".to_owned())));
+        assert_eq!(last.take(), Some(Some(dir.join("Free.MP4"))));
         room.click("Cancel");
         assert_eq!(last.take(), Some(None));
         drop(room);
+        // a folder's name has no extension, whatever it looks like
+        std::fs::create_dir_all(dir.join("New folder")).unwrap();
+        let mut form = RenameForm::folder(&dir.join("Season 1.5"));
+        assert_eq!((form.name.as_str(), form.target()), ("Season 1.5", dir.join("Season 1.5")));
+        form.name = "new folder".into();
+        assert_eq!(form.problem(), Some(("Name taken", "")));
+        assert_eq!(RenameForm::new_folder(&dir).target(), dir.join("New folder (2)"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2674,6 +2788,109 @@ mod tests {
         assert_eq!(size(&room), None, "nothing is said about settings not tried yet");
         room.press(Key::ArrowRight);
         assert_eq!(size(&room), first, "and what was found out is remembered");
+    }
+
+    #[test]
+    fn clips_are_put_in_order_before_they_are_merged() {
+        let settings = RefCell::new(Settings::default());
+        let form = RefCell::new(MergeForm::new(["a", "b", "c"].map(|name| PathBuf::from(format!("C:\\v\\{name}.mp4")).into()).to_vec(), true));
+        assert_eq!(form.borrow().target(), Path::new("C:\\v\\a - Merged.mp4"));
+        let order = || form.borrow().pieces().iter().map(|p| p.source.file_stem().unwrap().to_string_lossy().into_owned()).collect::<String>();
+        let asked = RefCell::new(None);
+        let mut room = Room::new(HIGH, Width::Wide, |ui| {
+            let answer = merge(ui, &mut form.borrow_mut(), |_| facts(), &mut settings.borrow_mut(), None);
+            *asked.borrow_mut() = answer.or(asked.take());
+        });
+        assert!(room.has("3 clips") && room.has("1 min 12 s · 2560 × 1440, 60 fps"), "{:?}", room.nodes);
+        let button = |room: &Room, name: &str, n: usize| room.controls().iter().filter(|c| c.name == name).nth(n).unwrap().rect.center();
+        // the first can't go up, so the first of these is the one of the second clip
+        let at = button(&room, "Move up", 0);
+        room.click_at(at);
+        assert_eq!(order(), "bac");
+        // pulled past the last one
+        let rows: Vec<Pos2> = room.nodes.iter().filter(|n| n.role == Role::ListItem).map(|n| n.rect.left_center() + vec2(60.0, 0.0)).collect();
+        room.pull(rows[0], rows[2]);
+        assert_eq!(order(), "acb");
+        let at = button(&room, "Remove", 0);
+        room.click_at(at);
+        assert_eq!(order(), "cb");
+        room.click("Merge");
+        assert!(matches!(asked.take(), Some(MergeAction::Merge)));
+        let at = button(&room, "Remove", 1);
+        room.click_at(at);
+        assert!(room.has("Add another clip") && !room.find("Merge").usable, "{:?}", room.nodes);
+    }
+
+    #[test]
+    fn a_clip_that_cannot_be_read_is_named() {
+        let (mut settings, mut form) = (Settings::default(), MergeForm::new(["a", "gone"].map(|name| PathBuf::from(format!("{name}.mp4")).into()).to_vec(), false));
+        let gone = Err("File not found".to_string());
+        let known = |file: &Path| if file == Path::new("gone.mp4") { Some(&gone) } else { facts() };
+        let room = Room::new(HIGH, Width::Wide, |ui| drop(merge(ui, &mut form, known, &mut settings, None)));
+        assert!(room.has("Can't read file, gone.mp4") && !room.find("Merge").usable, "{:?}", room.nodes);
+    }
+
+    #[test]
+    fn the_frame_goes_where_it_is_pulled() {
+        let (settings, form) = (RefCell::new(Settings::default()), RefCell::new(VerticalForm::new("C:\\v\\a.mp4".into(), 1.0)));
+        let mut room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, None)));
+        assert!(room.has("1080 × 1920 · 60 fps, From 810 × 1440"), "{:?}", room.nodes);
+        let place = room.nodes.iter().find(|n| n.name == "Frame" || n.role == Role::Slider).unwrap().rect;
+        assert!((place.width() / place.height() - 16.0 / 9.0).abs() < 0.02 && place.width() > 400.0, "{place:?}");
+        assert_eq!(form.borrow().at, 0.5);
+        room.pull(place.center(), place.center() + vec2(place.width() / 8.0, 0.0));
+        let at = form.borrow().at;
+        // an eighth of the picture, of a way that is as long as the picture less the frame
+        assert!((at - (0.5 + 0.125 / (1.0 - 810.0 / 2560.0))).abs() < 0.01, "{at}");
+        room.pull(place.center() + vec2(20.0, 0.0), place.right_center() + vec2(300.0, 0.0));
+        assert_eq!(form.borrow().at, 1.0);
+        // nearly the middle is the middle
+        room.click_at(place.center() + vec2(3.0, 0.0));
+        assert_eq!(form.borrow().at, 0.5);
+        room.press(Key::Tab);
+        room.press(Key::ArrowLeft);
+        assert!((form.borrow().at - 0.48).abs() < 1e-9, "{:?} {}", room.focused(), form.borrow().at);
+        assert_eq!(form.borrow().target(), Path::new("C:\\v\\a - Vertical.mp4"));
+    }
+
+    #[test]
+    fn the_picture_is_as_large_as_the_window_allows() {
+        for window in [vec2(960.0, 540.0), vec2(1280.0, 720.0), vec2(1600.0, 900.0), vec2(2560.0, 1440.0)] {
+            let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
+            let room = Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, facts(), &mut settings, None, None)));
+            let (place, sheet) = (room.find("Frame").rect, room.sheet);
+            assert!(place.width() > sheet.width() - 60.0 && sheet.height() - place.height() < 240.0, "{window}: {place:?} in {sheet:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_upright_already_stays() {
+        let tall = recording(|info| info.video.iter_mut().for_each(|v| (v.width, v.height) = (1080, 1920)));
+        let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
+        let room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form, Some(&tall), &mut settings, None, None)));
+        assert!(room.has("Already vertical") && !room.find("Crop").usable, "{:?}", room.nodes);
+    }
+
+    #[test]
+    fn a_track_is_heard_as_it_is_set_once_the_slider_rests() {
+        let form = RefCell::new(VolumeForm::new("a.mp4".into(), vec!["Game".into(), "Mic".into()], &[], &[0, 1]));
+        let said = RefCell::new(Vec::new());
+        let mut room = Room::new(HIGH, Width::Usual, |ui| said.borrow_mut().extend(volume(ui, &mut form.borrow_mut())));
+        assert!(!room.has("Reset"));
+        room.press(Key::Tab);
+        room.press(Key::Tab);
+        for _ in 0..4 {
+            room.press(Key::ArrowLeft);
+        }
+        assert_eq!((form.borrow().levels(), said.borrow().len()), (vec![1.0, 0.8], 0), "not yet");
+        room.wait(0.4);
+        assert_eq!(said.take(), [VolumeAction::Hear], "once");
+        room.press(Key::Space);
+        assert_eq!(said.take(), [VolumeAction::Play]);
+        room.click("Reset");
+        assert_eq!((form.borrow().levels(), said.take()), (vec![1.0, 1.0], vec![VolumeAction::Hear]));
+        room.click("Close");
+        assert_eq!(said.take(), [VolumeAction::Close]);
     }
 
     #[test]

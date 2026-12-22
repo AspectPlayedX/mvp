@@ -324,8 +324,11 @@ unsafe impl Sync for Renderer {}
 struct Shared(*mut Handle);
 unsafe impl Send for Shared {}
 
-/// Says which audio tracks of a file are to be heard, by mpv's numbers; none to leave it to mpv, which goes by language.
-pub type Choose = Box<dyn Fn(&[Track]) -> Vec<i64> + Send>;
+/// An audio track that is heard, by mpv's number, and how loud: 1 is as it was recorded.
+pub type Voice = (i64, f32);
+
+/// Says which audio tracks of a file are to be heard; none to leave it to mpv, which goes by language.
+pub type Choose = Box<dyn Fn(&Path, &[Track]) -> Vec<Voice> + Send>;
 
 /// mpv set up and running, but not yet able to show anything: that takes the window's GL context.
 /// Starting it is slow enough (its DLL is large) to be worth doing while the window is still being made.
@@ -458,8 +461,8 @@ impl Mpv {
     }
 
     /// Have these audio tracks heard, several of them mixed together.
-    pub fn hear(&self, tracks: &[i64]) {
-        for (name, value) in mix(tracks) {
+    pub fn hear(&self, voices: &[Voice]) {
+        for (name, value) in mix(voices) {
             self.set(name, &value);
         }
     }
@@ -619,13 +622,25 @@ fn load(handle: *mut Handle, board: &Board, path: &Path, start: f64, looped: boo
 
 /// What to set in mpv for these tracks to be heard. An empty mix comes first: one that names a track the file lacks would
 /// keep it from playing.
-fn mix(tracks: &[i64]) -> [(&'static str, String); 2] {
-    match tracks {
+fn mix(voices: &[Voice]) -> [(&'static str, String); 2] {
+    let as_it_is = |level: f32| (level - 1.0).abs() < 0.005;
+    // what is made louder must not crackle, here or in what is exported
+    let tamed = if voices.iter().any(|(_, level)| *level > 1.005) { ",alimiter=limit=0.89:level=0:latency=1" } else { "" };
+    match voices {
         [] => [("lavfi-complex", String::new()), ("aid", "auto".into())],
-        [one] => [("lavfi-complex", String::new()), ("aid", one.to_string())],
+        [(one, level)] if as_it_is(*level) => [("lavfi-complex", String::new()), ("aid", one.to_string())],
+        [(one, level)] => [("aid", "auto".into()), ("lavfi-complex", format!("[aid{one}]volume={level:.3}{tamed}[ao]"))],
         several => {
-            let inputs: String = several.iter().map(|id| format!("[aid{id}]")).collect();
-            [("aid", "auto".into()), ("lavfi-complex", format!("{inputs}amix=inputs={}:normalize=0[ao]", several.len()))]
+            let (mut set, mut inputs) = (String::new(), String::new());
+            for (id, level) in several {
+                if as_it_is(*level) {
+                    inputs += &format!("[aid{id}]");
+                } else {
+                    set += &format!("[aid{id}]volume={level:.3}[v{id}];");
+                    inputs += &format!("[v{id}]");
+                }
+            }
+            [("aid", "auto".into()), ("lavfi-complex", format!("{set}{inputs}amix=inputs={}:normalize=0{tamed}[ao]", several.len()))]
         }
     }
 }
@@ -738,14 +753,15 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
 /// starts over with them, and the clip stutters at its beginning.
 fn get_ready(handle: *mut Handle, board: &Board, leaving: &AtomicBool, choose: &Choose, named: &mut Named) {
     let tracks = named.tracks(handle, board);
-    let heard = choose(&tracks);
+    let path = board.lock().path.clone();
+    let heard = choose(&path, &tracks);
     let choices = mix(&heard).into_iter().chain([("sid", "auto".to_owned())]);
     for (name, value) in choices {
         unsafe { ffi::mpv_set_property_string(handle, cstr(name).as_ptr(), cstr(&value).as_ptr()) };
     }
     let size = size(handle);
     let mut r = board.lock();
-    (r.tracks, r.heard) = (tracks.into(), heard);
+    (r.tracks, r.heard) = (tracks.into(), heard.into_iter().map(|(id, _)| id).collect());
     r.size = size.unwrap_or(r.size);
     board.changed.notify_all();
     // the first file is opened before there is a window to show it in
@@ -943,7 +959,7 @@ mod tests {
     fn a_pause_stands_however_long_mpv_takes_to_answer() {
         let Some(clip) = std::env::var_os("MVP_TEST_CLIP").map(PathBuf::from) else { return };
         // nothing is heard from mpv for as long as the tracks are being chosen
-        let choose: Choose = Box::new(|_| {
+        let choose: Choose = Box::new(|_, _| {
             thread::sleep(Duration::from_millis(700));
             Vec::new()
         });
@@ -961,12 +977,43 @@ mod tests {
     }
 
     #[test]
+    fn mpv_takes_every_mix() {
+        let one = |voices: &[Voice]| mix(voices).map(|(_, value)| value);
+        assert_eq!(one(&[]), ["", "auto"]);
+        assert_eq!(one(&[(2, 1.0)]), ["", "2"]);
+        assert_eq!(one(&[(2, 0.4)]), ["auto", "[aid2]volume=0.400[ao]"]);
+        assert_eq!(one(&[(1, 1.0), (2, 0.0)]), ["auto", "[aid2]volume=0.000[v2];[aid1][v2]amix=inputs=2:normalize=0[ao]"]);
+        let Some(clip) = std::env::var_os("MVP_TEST_CLIP").map(PathBuf::from) else { return };
+        // it opens with one of them, and goes on with the others
+        let choose: Choose = Box::new(|_, _| vec![(1, 1.5)]);
+        let mpv = Mpv::new(Started::new(&[("ao", "null"), ("vid", "no")], choose, None).unwrap(), &egui::Context::default());
+        mpv.core.board.lock().window = true;
+        mpv.load(&clip, 0.0, false);
+        let plays_on = |what: &str| {
+            let (since, from) = (Instant::now(), mpv.state().position);
+            while mpv.state().position < from + 0.15 {
+                assert!(since.elapsed() < Duration::from_secs(10), "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            // the sound as it comes out of the mix: what mpv can't make of a graph, it plays without
+            assert!(get_string(mpv.handle(), "audio-out-params/format").is_some(), "{what}: silent");
+        };
+        plays_on("one louder");
+        for voices in [vec![(1, 0.4)], vec![(1, 1.0)], vec![(1, 2.0), (2, 0.5)], vec![(1, 1.0), (2, 1.0)], vec![(2, 0.0)]] {
+            mpv.hear(&voices);
+            thread::sleep(Duration::from_millis(150));
+            assert_eq!(get_string(mpv.handle(), "lavfi-complex").unwrap_or_default(), mix(&voices).into_iter().find(|(name, _)| *name == "lavfi-complex").unwrap().1);
+            plays_on(&format!("{voices:?}"));
+        }
+    }
+
+    #[test]
     fn subtitles_added_by_hand_are_listed() {
         let Some(clip) = std::env::var_os("MVP_TEST_CLIP").map(PathBuf::from) else { return };
         let file = std::env::temp_dir().join(format!("mvp-next-added-{}.srt", std::process::id()));
         std::fs::write(&file, "1\n00:00:00,000 --> 00:00:09,000\nHello\n").unwrap();
         let options = [("ao", "null"), ("vid", "no"), ("pause", "yes")];
-        let mpv = Mpv::new(Started::new(&options, Box::new(|_| Vec::new()), None).unwrap(), &egui::Context::default());
+        let mpv = Mpv::new(Started::new(&options, Box::new(|_, _| Vec::new()), None).unwrap(), &egui::Context::default());
         mpv.core.board.lock().window = true;
         mpv.load(&clip, 0.0, false);
         let until = |what: &str, there: &dyn Fn() -> bool| {

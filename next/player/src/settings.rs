@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use recoder::{CodecKey, Container, Scaler};
 
+use crate::folder::Sort;
 use crate::upload::{self, Expiry, Host, Shared};
 
 /// The sizes Fit for Discord aims under, in MB.
@@ -85,6 +86,11 @@ pub struct Settings {
     pub browsing: bool,
     /// the one that was selected; None for the Videos folder
     pub directory: Option<PathBuf>,
+    /// what its clips are sorted by, and whether the other way round
+    pub sort: Sort,
+    pub sort_back: bool,
+    /// hidden folders are there all the same, but told apart
+    pub show_hidden: bool,
     /// the seek bar rises where the clip is loud
     pub spectrograph: bool,
 
@@ -128,6 +134,9 @@ impl Default for Settings {
             recent: true,
             browsing: false,
             directory: None,
+            sort: Sort::Date,
+            sort_back: false,
+            show_hidden: false,
             spectrograph: true,
             unknown: Vec::new(),
         }
@@ -137,6 +146,8 @@ impl Default for Settings {
 const CODEC_KEYS: [(&str, CodecKey); 4] = [("h265", CodecKey::H265), ("h264", CodecKey::H264), ("av1", CodecKey::Av1), ("vp9", CodecKey::Vp9)];
 const CONTAINER_KEYS: [(&str, Container); 4] =
     [("same", Container::Same), ("mp4", Container::Mp4), ("mkv", Container::Mkv), ("mov", Container::Mov)];
+
+const SORT_KEYS: [(&str, Sort); 4] = [("date", Sort::Date), ("name", Sort::Name), ("size", Sort::Size), ("length", Sort::Length)];
 
 fn scaler(name: &str) -> Option<Scaler> {
     Scaler::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
@@ -203,6 +214,9 @@ impl Settings {
                 "recent" => s.recent = flag(s.recent),
                 "browsing" => s.browsing = flag(s.browsing),
                 "directory" => s.directory = Some(value.trim_matches('"')).filter(|v| !v.is_empty()).map(PathBuf::from),
+                "sort" => s.sort = by_name(&SORT_KEYS, value).unwrap_or(s.sort),
+                "sort_back" => s.sort_back = flag(s.sort_back),
+                "show_hidden" => s.show_hidden = flag(s.show_hidden),
                 "spectrograph" => s.spectrograph = flag(s.spectrograph),
                 _ => s.unknown.push(line.into()),
             }
@@ -260,6 +274,9 @@ impl Settings {
             format!("recent={}", self.recent),
             format!("browsing={}", self.browsing),
             format!("directory={}", path(&self.directory)),
+            format!("sort={}", name_of(&SORT_KEYS, self.sort)),
+            format!("sort_back={}", self.sort_back),
+            format!("show_hidden={}", self.show_hidden),
             format!("spectrograph={}", self.spectrograph),
         ];
         lines.extend(self.unknown.iter().cloned());
@@ -377,7 +394,7 @@ fn line(upload: &Shared) -> String {
 }
 
 /// None when there is no such file.
-fn read(path: &Path) -> io::Result<Option<String>> {
+pub fn read(path: &Path) -> io::Result<Option<String>> {
     match patiently(|| fs::read(path), pause) {
         Ok(bytes) => Ok(Some(decode(&bytes))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -514,6 +531,9 @@ mod tests {
             recent: false,
             browsing: true,
             directory: Some("E:\\".into()),
+            sort: Sort::Length,
+            sort_back: true,
+            show_hidden: true,
             spectrograph: false,
             upscale_filter: Scaler::Xbr,
             upscale_lines: 4320,
@@ -531,7 +551,7 @@ mod tests {
     #[test]
     fn nonsense_is_left_at_its_default() {
         let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\n\
-            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nspectrograph=2\nloop=on\n\
+            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
             upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\nblur_tied=?\nblur_card=one\n";
         assert!(Settings::parse(odd) == Settings::default());
         let s = Settings::parse("glass = False\nloop=TRUE\n");

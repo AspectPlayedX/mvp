@@ -7,6 +7,7 @@
 //! `directory C:\\clips`: that one is selected; `leave`, `size 960 540`, `shot name.png`, `state`, `settle` (until nothing is under way, or for as many seconds), `say anything`, `close`;
 //! `sweep 900 2`: the pointer goes there evenly in two seconds, and what is shown over it is told for every frame;
 //! `tap Copy`: a click on what is written there, `menu Copy`: a right-click, `point Copy`: only the pointer goes there;
+//! `with Ctrl` or `with Shift`: held during the clicks that follow, until `with`;
 //! `open fit`, or another dialog from the menu; `look name`: a picture, and what the frame in it is made of (see `write_look`); `over C:\\a.mp4`: a file is held over the window, or
 //! `over nothing`; `drop C:\\a.mp4`: it is dropped there; `away` and `here`: whether this is the window in use.
 
@@ -47,6 +48,8 @@ pub struct Robot {
     /// a file to drop on the window
     dropped: Option<PathBuf>,
     away: bool,
+    /// held during a click
+    with: Modifiers,
     /// what is written where, read when the next step asks for it
     texts: Vec<(String, egui::Rect)>,
 }
@@ -89,6 +92,7 @@ impl Robot {
             directory: None,
             dropped: None,
             away: false,
+            with: Modifiers::NONE,
             texts: Vec::new(),
         })
     }
@@ -152,7 +156,8 @@ impl Robot {
         let what = words.next().unwrap_or_default();
         let rest: Vec<&str> = words.collect();
         let number = |i: usize| rest.get(i).and_then(|w| w.parse::<f32>().ok());
-        let button = |pressed, button, pos| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        let with = self.with;
+        let button = |pressed, button, pos| Event::PointerButton { pos, button, pressed, modifiers: with };
         if let ("move" | "click" | "quick" | "double" | "right" | "down", Some(x), Some(y)) = (what, number(0), number(1)) {
             let size = ctx.content_rect().size();
             // from the right or the lower edge when negative
@@ -219,6 +224,10 @@ impl Robot {
                         self.down.retain(|(k, _)| *k != key);
                     }
                 }
+            }
+            "with" => {
+                self.with = rest.first().and_then(|name| chord(&format!("{name}+A"))).map_or(Modifiers::NONE, |(modifiers, _)| modifiers);
+                raw.events.push(Event::ModifiersChanged(self.with));
             }
             "copy" => raw.events.push(Event::Copy),
             // what is in this file, as if it had been on the clipboard
@@ -293,6 +302,9 @@ impl super::Player {
             Some("recode") => self.open_recode(ctx, at),
             Some("blur") => self.open_blur(ctx, at),
             Some("upscale") => self.open_upscale(ctx, at),
+            Some("vertical") => self.open_vertical(ctx, at),
+            Some("merge") => self.show_merge(ctx),
+            Some("volume") => self.show_volume_of_tracks(),
             Some("uploads") => self.panel = Some(super::dialogs::Panel::Uploads),
             Some("settings") => self.panel = Some(super::dialogs::Panel::Settings),
             _ => {}
@@ -305,8 +317,14 @@ impl super::Player {
         let subtitles = self.transport.mpv.state().tracks.iter().filter(|t| t.kind == crate::mpv::Kind::Subtitle && t.selected).count();
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map_or("null".to_owned(), |r| format!("[{:.0}, {:.0}]", r.rect.center().x, r.rect.center().y));
+        let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let cursor = if self.clip.is_none() { &self.start.cursor } else { &self.clips.cursor };
+        let picked: Vec<String> = self.picked.files().iter().map(|file| name(file)).collect();
+        let listed = if self.clip.is_none() { self.start.listed(self.settings.browsing) } else if self.clips.is_open() { self.clips.listed(&self.folder) } else { Vec::new() };
+        let listed: Vec<String> = listed.iter().map(|e| name(&e.path)).collect();
+        let dirs: Vec<String> = if self.clip.is_none() && self.settings.browsing { self.start.browse.shown.dirs.iter().map(|dir| format!("{}{}", name(&dir.path), if dir.hidden { " (hidden)" } else { "" })).collect() } else { Vec::new() };
         eprintln!(
-            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
+            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"cursor\": {:?}, \"aim\": {:?}, \"picked\": {picked:?}, \"listed\": {listed:?}, \"dirs\": {dirs:?}, \"list\": {}, \"naming\": {}, \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
             self.clip.as_ref().map_or("", |c| c.name.as_str()),
             now.loaded,
             now.position,
@@ -322,6 +340,10 @@ impl super::Player {
             self.jobs.is_running(),
             self.jobs.says(),
             if self.clip.is_none() && self.settings.browsing { self.start.browse.name() } else { String::new() },
+            cursor.as_deref().map(name).unwrap_or_default(),
+            self.start.aim.as_ref().map(|(path, _)| name(path)).unwrap_or_default(),
+            self.clips.is_open(),
+            self.naming.is_some(),
         );
     }
 }

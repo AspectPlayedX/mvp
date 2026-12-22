@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -15,10 +16,10 @@ use std::time::Duration;
 use eframe::egui::{ColorImage, Context};
 use windows::core::{implement, w, Ref, Result as Answer, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, HGLOBAL, HWND,
+    GlobalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, HGLOBAL, HWND,
 };
 use windows::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, LCS_GM_IMAGES};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
@@ -80,11 +81,48 @@ pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
     if !same && new.exists() {
         return Err("The name is taken".into());
     }
-    std::fs::rename(old, new).map_err(|e| match e.raw_os_error() {
+    std::fs::rename(old, new).map_err(|e| why(&e))
+}
+
+/// In few words.
+pub fn why(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
         Some(32) => "The file is in use".into(),
         Some(5) => "No access".into(),
-        _ => e.to_string(),
-    })
+        Some(183) => "The name is taken".into(),
+        _ => error.to_string(),
+    }
+}
+
+/// Moves a file into a folder, which may be on another disk. A number is added to its name where that is taken. Returns where it is
+/// from then on.
+pub fn move_into(file: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let to = recoder::unique_path(dir.join(file.file_name().ok_or("Not a file")?));
+    move_to(file, &to).map(|()| to)
+}
+
+/// Never over another file. On another disk it is whole before it gets its name, and only then does the original go.
+pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
+    let within = |from: &Path, to: &Path| unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVEFILE_WRITE_THROUGH) };
+    let Err(why) = within(from, to) else { return Ok(()) };
+    if why.code() != ERROR_NOT_SAME_DEVICE.to_hresult() {
+        return Err(reason(why.code()));
+    }
+    // the dot in front keeps the player from offering it meanwhile
+    let half = to.with_file_name(format!(".{}.{}.moving", to.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let copied = std::fs::copy(from, &half).and_then(|_| {
+        let was = std::fs::metadata(from)?;
+        let times = std::fs::FileTimes::new().set_modified(was.modified()?).set_created(was.created()?);
+        let copy = std::fs::File::options().write(true).open(&half)?;
+        copy.set_times(times).and_then(|()| copy.sync_all())
+    });
+    let there = copied.map_err(|e| e.to_string()).and_then(|()| within(&half, to).map_err(|e| reason(e.code())));
+    if let Err(why) = there {
+        let _ = std::fs::remove_file(&half);
+        return Err(why);
+    }
+    // both are there, which is better than neither
+    std::fs::remove_file(from).map_err(|_| "Copied, original in use".into())
 }
 
 /// COM on this thread, for as long as it is held.
@@ -149,12 +187,12 @@ pub fn show_in_folder(file: &Path) {
 }
 
 /// Puts the file itself on the clipboard, as Copy in Explorer does, so that pasting in Discord attaches it.
-pub fn copy_file(file: &Path) -> Result<(), String> {
-    let file = std::path::absolute(file).map_err(|e| e.to_string())?;
-    if !file.exists() {
+pub fn copy_files(files: &[PathBuf]) -> Result<(), String> {
+    let files = files.iter().map(std::path::absolute).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    if !files.iter().all(|file| file.exists()) {
         return Err("File not found".into());
     }
-    fill_clipboard(&[(CF_HDROP.0 as u32, file_list(&file))])
+    fill_clipboard(&[(CF_HDROP.0 as u32, file_list(&files))])
 }
 
 /// Puts a picture on the clipboard: as PNG for the programs that know it, and as a bitmap for the rest.
@@ -163,11 +201,12 @@ pub fn copy_image(image: &ColorImage) -> Result<(), String> {
     fill_clipboard(&[(png, as_png(image)?), (CF_DIBV5.0 as u32, as_bitmap(image))])
 }
 
-/// A list of one file, the way Explorer writes it: where the names start, a point and a flag that nobody uses, and that the names
+/// A list of files, the way Explorer writes it: where the names start, a point and a flag that nobody uses, and that the names
 /// are in UTF-16. Each name ends with a zero, and the list with another.
-fn file_list(file: &Path) -> Vec<u8> {
+fn file_list(files: &[PathBuf]) -> Vec<u8> {
     let head = [20_u32, 0, 0, 0, 1].into_iter().flat_map(u32::to_le_bytes);
-    head.chain(file.as_os_str().encode_wide().chain([0, 0]).flat_map(u16::to_le_bytes)).collect()
+    let names = files.iter().flat_map(|file| file.as_os_str().encode_wide().chain([0]));
+    head.chain(names.chain([0]).flat_map(u16::to_le_bytes)).collect()
 }
 
 fn as_png(image: &ColorImage) -> Result<Vec<u8>, String> {
@@ -515,15 +554,37 @@ mod tests {
         drop(open);
         assert_eq!(trash(&scratch.0.join("gone.mp4")), Err("File not found".into()));
         assert_eq!(trash(&scratch.0), Err("Not a file".into()));
-        assert_eq!(copy_file(&scratch.0.join("gone.mp4")), Err("File not found".into()));
+        assert_eq!(copy_files(&[scratch.0.join("gone.mp4")]), Err("File not found".into()));
+    }
+
+    #[test]
+    fn a_clip_that_is_moved_never_takes_the_place_of_another() {
+        let scratch = Scratch::new("move");
+        let file = scratch.file("first");
+        let dir = scratch.0.join("Best");
+        std::fs::create_dir(&dir).unwrap();
+        let written = file.metadata().unwrap().modified().unwrap();
+        let there = move_into(&file, &dir).unwrap();
+        assert_eq!((there.clone(), file.exists()), (dir.join(file.file_name().unwrap()), false));
+        assert_eq!(there.metadata().unwrap().modified().unwrap(), written);
+        // another one of that name gets a number
+        let second = scratch.file("second");
+        let numbered = move_into(&second, &dir).unwrap();
+        assert_ne!(numbered, there);
+        assert_eq!([&there, &numbered].map(|file| std::fs::read_to_string(file).unwrap()), ["first", "second"]);
+        // and back, as long as nobody has taken the place
+        assert_eq!(move_to(&there, &file), Ok(()));
+        assert_eq!(move_to(&numbered, &file), Err("File name taken".into()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+        assert_eq!(move_into(&scratch.0.join("gone.mp4"), &dir), Err("File not found".into()));
     }
 
     #[test]
     fn windows_finds_the_file_in_the_list() {
         let file = Path::new("C:\\Clips\\Clip #1 日本.mp4");
-        let list = Memory::with(&file_list(file)).unwrap();
+        let list = Memory::with(&file_list(&[file.to_path_buf(), "D:\\b.mkv".into()])).unwrap();
         let list = HDROP(list.0 .0);
-        assert_eq!(unsafe { DragQueryFileW(list, u32::MAX, None) }, 1);
+        assert_eq!(unsafe { DragQueryFileW(list, u32::MAX, None) }, 2);
         let mut name = [0; 260];
         let length = unsafe { DragQueryFileW(list, 0, Some(&mut name)) } as usize;
         assert_eq!(OsString::from_wide(&name[..length]), file.as_os_str());

@@ -64,6 +64,11 @@ pub(crate) fn extended(name: &str, added: &str) -> String {
     format!("{}{added}", beginning(name, room))
 }
 
+/// A new video beside a clip, called after it.
+pub fn beside(clip: &Path, added: &str) -> PathBuf {
+    clip.with_file_name(extended(&clip.file_stem().unwrap_or_default().to_string_lossy(), added) + ".mp4")
+}
+
 fn is_device(name: &str) -> bool {
     let name = name.to_uppercase();
     let numbered = |prefix: &str| name.strip_prefix(prefix).is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_ascii_digit() || "¹²³".contains(c)));
