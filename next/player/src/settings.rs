@@ -8,12 +8,15 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use recoder::{CodecKey, Container};
+use recoder::{CodecKey, Container, Scaler};
 
 use crate::upload::{self, Expiry, Host, Shared};
 
 /// The sizes Fit for Discord aims under, in MB.
 pub const FIT_MB: [u64; 3] = [20, 50, 100];
+
+/// What there is to upscale to: 1440p, 4K, 5K and 8K.
+pub const UPSCALE_LINES: [u32; 4] = [1440, 2160, 2880, 4320];
 
 /// Not `Debug`: the userhash has no business in a log.
 #[derive(Clone, PartialEq)]
@@ -40,6 +43,20 @@ pub struct Settings {
     /// fit on the graphics card: much faster, a little softer
     pub fit_fast: bool,
 
+    pub upscale_filter: Scaler,
+    /// the shorter side, one of `UPSCALE_LINES`
+    pub upscale_lines: u32,
+    /// H.264 or H.265
+    pub upscale_codec: CodecKey,
+    pub upscale_gpu: bool,
+
+    /// the Blur preset that was chosen last; empty when it was none that has a name
+    pub blur_preset: String,
+    /// the blur grows and shrinks with its output frame rate
+    pub blur_tied: bool,
+    /// the graphics card for RIFE; None for the one chosen in Blur
+    pub blur_card: Option<i32>,
+
     pub share_host: Host,
     /// shrink under 100 MB before uploading, so that Discord shows a player instead of a link
     pub share_fit_first: bool,
@@ -64,6 +81,12 @@ pub struct Settings {
     pub movable_dialogs: bool,
     /// the newest clips on the start screen
     pub recent: bool,
+    /// the start screen shows a directory rather than the newest clips
+    pub browsing: bool,
+    /// the one that was selected; None for the Videos folder
+    pub directory: Option<PathBuf>,
+    /// the seek bar rises where the clip is loud
+    pub spectrograph: bool,
 
     /// lines this version makes nothing of, handed back as they came
     pub unknown: Vec<String>,
@@ -84,6 +107,13 @@ impl Default for Settings {
             fit_height: None,
             fit_fps: None,
             fit_fast: false,
+            upscale_filter: Scaler::Point,
+            upscale_lines: 2160,
+            upscale_codec: CodecKey::H264,
+            upscale_gpu: true,
+            blur_preset: String::new(),
+            blur_tied: true,
+            blur_card: None,
             share_host: Host::Catbox,
             share_fit_first: true,
             catbox_userhash: String::new(),
@@ -96,6 +126,9 @@ impl Default for Settings {
             ambient: true,
             movable_dialogs: false,
             recent: true,
+            browsing: false,
+            directory: None,
+            spectrograph: true,
             unknown: Vec::new(),
         }
     }
@@ -104,6 +137,10 @@ impl Default for Settings {
 const CODEC_KEYS: [(&str, CodecKey); 4] = [("h265", CodecKey::H265), ("h264", CodecKey::H264), ("av1", CodecKey::Av1), ("vp9", CodecKey::Vp9)];
 const CONTAINER_KEYS: [(&str, Container); 4] =
     [("same", Container::Same), ("mp4", Container::Mp4), ("mkv", Container::Mkv), ("mov", Container::Mov)];
+
+fn scaler(name: &str) -> Option<Scaler> {
+    Scaler::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
+}
 
 fn by_name<T: Copy>(names: &[(&str, T)], name: &str) -> Option<T> {
     names.iter().find(|(n, _)| *n == name).map(|(_, value)| *value)
@@ -143,6 +180,15 @@ impl Settings {
                 "fit_height" => s.fit_height = value.parse().ok().filter(|h| (144..=4320).contains(h) && h % 2 == 0),
                 "fit_fps" => s.fit_fps = value.parse().ok().filter(|f| (1..=240).contains(f)),
                 "fit_fast" => s.fit_fast = flag(s.fit_fast),
+                "upscale_filter" => s.upscale_filter = scaler(value).unwrap_or(s.upscale_filter),
+                "upscale_lines" => s.upscale_lines = value.parse().ok().filter(|n| UPSCALE_LINES.contains(n)).unwrap_or(s.upscale_lines),
+                "upscale_codec" => {
+                    s.upscale_codec = by_name(&CODEC_KEYS, value).filter(|c| matches!(c, CodecKey::H264 | CodecKey::H265)).unwrap_or(s.upscale_codec);
+                }
+                "upscale_gpu" => s.upscale_gpu = flag(s.upscale_gpu),
+                "blur_preset" => s.blur_preset = value.into(),
+                "blur_tied" => s.blur_tied = flag(s.blur_tied),
+                "blur_card" => s.blur_card = value.parse().ok().filter(|n| (0..32).contains(n)),
                 "share_host" => s.share_host = host(value).unwrap_or(s.share_host),
                 "share_fit_first" => s.share_fit_first = flag(s.share_fit_first),
                 "catbox_userhash" => s.catbox_userhash = value.chars().filter(char::is_ascii_alphanumeric).collect(),
@@ -155,6 +201,9 @@ impl Settings {
                 "ambient" => s.ambient = flag(s.ambient),
                 "movable_dialogs" => s.movable_dialogs = flag(s.movable_dialogs),
                 "recent" => s.recent = flag(s.recent),
+                "browsing" => s.browsing = flag(s.browsing),
+                "directory" => s.directory = Some(value.trim_matches('"')).filter(|v| !v.is_empty()).map(PathBuf::from),
+                "spectrograph" => s.spectrograph = flag(s.spectrograph),
                 _ => s.unknown.push(line.into()),
             }
         }
@@ -171,7 +220,7 @@ impl Settings {
     }
 
     fn to_text(&self) -> String {
-        let folder = self.export_folder.as_ref().map(|f| f.to_string_lossy()).unwrap_or_default();
+        let path = |path: &Option<PathBuf>| path.as_ref().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
         let host = match self.share_host {
             Host::Catbox => "catbox".into(),
@@ -182,7 +231,7 @@ impl Settings {
             format!("quality={}", self.quality),
             format!("hardware={}", self.hardware),
             format!("container={}", name_of(&CONTAINER_KEYS, self.container)),
-            format!("export_folder={folder}"),
+            format!("export_folder={}", path(&self.export_folder)),
             format!("exact_cut={}", self.exact_cut),
             format!("trash_original={}", self.trash_original),
             format!("convert_after_export={}", self.convert_after_export),
@@ -190,6 +239,13 @@ impl Settings {
             format!("fit_height={}", number(self.fit_height)),
             format!("fit_fps={}", number(self.fit_fps)),
             format!("fit_fast={}", self.fit_fast),
+            format!("upscale_filter={}", self.upscale_filter.name().to_lowercase()),
+            format!("upscale_lines={}", self.upscale_lines),
+            format!("upscale_codec={}", name_of(&CODEC_KEYS, self.upscale_codec)),
+            format!("upscale_gpu={}", self.upscale_gpu),
+            format!("blur_preset={}", self.blur_preset),
+            format!("blur_tied={}", self.blur_tied),
+            format!("blur_card={}", self.blur_card.map(|n| n.to_string()).unwrap_or_default()),
             format!("share_host={host}"),
             format!("share_fit_first={}", self.share_fit_first),
             format!("catbox_userhash={}", self.catbox_userhash),
@@ -202,6 +258,9 @@ impl Settings {
             format!("ambient={}", self.ambient),
             format!("movable_dialogs={}", self.movable_dialogs),
             format!("recent={}", self.recent),
+            format!("browsing={}", self.browsing),
+            format!("directory={}", path(&self.directory)),
+            format!("spectrograph={}", self.spectrograph),
         ];
         lines.extend(self.unknown.iter().cloned());
         lines.join("\n") + "\n"
@@ -231,6 +290,12 @@ pub fn save_uploads(list: &[Shared]) -> bool {
     Files::of_user().is_some_and(|mut files| files.save_uploads(list).is_ok())
 }
 
+/// Where the player keeps what is its own.
+pub fn folder() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|data| Path::new(&data).join(OWN))
+}
+
+const OWN: &str = "Mvp Next";
 const SETTINGS: &str = "settings.txt";
 const UPLOADS: &str = "shared.txt";
 
@@ -248,7 +313,7 @@ struct Files {
 impl Files {
     /// `data` is what %APPDATA% stands for.
     fn new(data: &Path) -> Files {
-        Files { own: data.join("Mvp Next"), original: data.join("Mpv"), unread: false, seen: Vec::new() }
+        Files { own: data.join(OWN), original: data.join("Mpv"), unread: false, seen: Vec::new() }
     }
 
     fn of_user() -> Option<MutexGuard<'static, Files>> {
@@ -337,7 +402,7 @@ fn decode(bytes: &[u8]) -> String {
 
 /// Writes a new file beside the old one, then puts it in its place in one step: whatever goes wrong half-way, a crash
 /// included, one of the two is there whole.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub fn replace(path: &Path, text: &str) -> io::Result<()> {
     if fs::read(path).is_ok_and(|now| now == text.as_bytes()) {
         return Ok(());
     }
@@ -447,6 +512,16 @@ mod tests {
             ambient: false,
             movable_dialogs: true,
             recent: false,
+            browsing: true,
+            directory: Some("E:\\".into()),
+            spectrograph: false,
+            upscale_filter: Scaler::Xbr,
+            upscale_lines: 4320,
+            upscale_codec: CodecKey::H265,
+            upscale_gpu: false,
+            blur_preset: "Jörg = 60 fps".into(),
+            blur_tied: false,
+            blur_card: Some(1),
             unknown: vec!["later=1".into()],
         };
         assert!(Settings::parse(&s.to_text()) == s);
@@ -456,7 +531,8 @@ mod tests {
     #[test]
     fn nonsense_is_left_at_its_default() {
         let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\n\
-            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nambient=0\nmovable_dialogs=no\nrecent=ja\nloop=on\n";
+            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nspectrograph=2\nloop=on\n\
+            upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\nblur_tied=?\nblur_card=one\n";
         assert!(Settings::parse(odd) == Settings::default());
         let s = Settings::parse("glass = False\nloop=TRUE\n");
         assert!(!s.glass && s.loop_playback);

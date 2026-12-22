@@ -20,9 +20,12 @@ mod native;
 mod panels;
 mod peek;
 mod pick;
+mod presets;
+mod reel;
 mod scan;
 mod scene;
 mod settings;
+mod shader;
 mod shell;
 mod theme;
 mod timeline;
@@ -62,8 +65,11 @@ fn main() -> eframe::Result {
     let (choose, first) = (hearing.choose(), file.clone().map(|file| (file, settings.loop_playback)));
     let mpv = thread::spawn(move || {
         let mut options = vec![("volume", volume.as_str()), ("audio-client-name", app::NAME)];
+        // a player under test makes no sound, and can be told more, as in MVP_MPV="vd-lavc-threads=2;cache=no"
+        let more = if robot { std::env::var("MVP_MPV").unwrap_or_default() } else { String::new() };
         if robot {
             options.push(("ao", "null"));
+            options.extend(more.split(';').filter_map(|option| option.split_once('=')));
         }
         mpv::Started::new(&options, choose, first)
     });

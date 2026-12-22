@@ -108,6 +108,10 @@ impl Folder {
         }
     }
 
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     /// Which one `path` is, counted from 1, and how many there are.
     pub fn place(&self, path: &Path) -> Option<(usize, usize)> {
         self.entries.iter().position(|e| e.path == path).map(|i| (i + 1, self.entries.len()))
@@ -143,6 +147,49 @@ impl Folder {
     pub fn leaving(&self) -> Vec<PathBuf> {
         self.leaving.clone()
     }
+}
+
+/// What a directory holds: its folders in Explorer's order, and its clips, newest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listing {
+    pub folders: Vec<PathBuf>,
+    pub clips: Vec<Entry>,
+}
+
+pub fn list(dir: &Path) -> Result<Listing, &'static str> {
+    if let Err(e) = std::fs::read_dir(dir) {
+        return Err(match e.kind() {
+            std::io::ErrorKind::NotFound => "Directory not found",
+            std::io::ErrorKind::PermissionDenied => "No access",
+            _ => "Can't read this directory",
+        });
+    }
+    let (mut folders, mut clips) = (folders_in(dir), videos_in(dir));
+    folders.sort_by(|a, b| by_name(a, b));
+    clips.sort_by(|a, b| b.made.cmp(&a.made).then_with(|| by_name(&a.path, &b.path)));
+    Ok(Listing { folders, clips })
+}
+
+/// The folders in a folder, without those that Windows hides from Explorer as well.
+fn folders_in(dir: &Path) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let folder = |e: std::fs::DirEntry| {
+        let meta = e.metadata().ok()?;
+        let shown = meta.file_attributes() & HIDDEN_OR_SYSTEM == 0 && !e.file_name().to_string_lossy().starts_with('.');
+        // a link to a folder is one as well
+        let is_folder = meta.is_dir() || (meta.is_symlink() && e.path().is_dir());
+        (shown && is_folder).then(|| e.path())
+    };
+    read.flatten().filter_map(folder).collect()
+}
+
+/// How many clips and how many folders lie right in this one.
+pub fn count(dir: &Path) -> [usize; 2] {
+    let Ok(read) = std::fs::read_dir(dir) else { return [0, 0] };
+    let clips = read.flatten().filter(|e| is_video(&e.path()) && e.file_type().is_ok_and(|t| t.is_file())).count();
+    [clips, folders_in(dir).len()]
 }
 
 /// The newest video of one folder, apart from those that are `leaving`.
@@ -224,6 +271,18 @@ mod tests {
         folder.has_left(&nine);
         read(&mut folder, &dir.join("Clip 10.mp4"));
         assert_eq!(folder.place(&nine), Some((2, 3)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_shows_its_folders_and_then_its_newest_clips() {
+        let dir = place("list", &[("Game 10/a.mp4", 5), ("Game 9/b.mp4", 1), ("Game 9/c.mkv", 1), ("Game 9/Old/d.mkv", 1), (".thumbs/e.mp4", 1), ("old.mp4", 90), ("new.MKV", 2), ("notes.txt", 0)]);
+        let listing = list(&dir).unwrap();
+        let names = |paths: Vec<&PathBuf>| paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(names(listing.folders.iter().collect()), ["Game 9", "Game 10"]);
+        assert_eq!(names(listing.clips.iter().map(|e| &e.path).collect()), ["new.MKV", "old.mp4"]);
+        assert_eq!([count(&dir.join("Game 9")), count(&dir.join("Game 10")), count(&dir.join("nowhere"))], [[2, 1], [1, 0], [0, 0]]);
+        assert_eq!(list(&dir.join("nowhere")), Err("Directory not found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

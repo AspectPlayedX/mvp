@@ -56,7 +56,7 @@ impl Player {
                 self.transport.play_pause();
                 self.wake.show_row(f.now);
             }
-            let louder = repeated(ctx, Key::ArrowUp) as f64 - repeated(ctx, Key::ArrowDown) as f64 + f64::from(wheel(ctx));
+            let louder = repeated(ctx, Key::ArrowUp) as f64 - repeated(ctx, Key::ArrowDown) as f64 + if self.clips.is_under(f.pointer) { 0.0 } else { f64::from(wheel(ctx)) };
             if louder != 0.0 {
                 self.transport.change_volume(louder);
                 self.show_volume(f.now);
@@ -68,6 +68,9 @@ impl Player {
         }
         if !now.loaded {
             self.glide = None;
+            if self.clip.is_none() {
+                self.directory_keys(ctx);
+            }
             // past a clip that can't be played, or one that is still on its way
             return self.folder_keys(ctx, f.now);
         }
@@ -122,7 +125,7 @@ impl Player {
         }
     }
 
-    /// One step back: a held marker or playhead, then the selection, then fullscreen. Never the player.
+    /// One step back: a held marker or playhead, then the list of clips, then the selection, then fullscreen. Never the player.
     fn back(&mut self, ctx: &Context, f: &Facts) {
         let marker = self.timeline.is_marker_held();
         if let Some(origin) = self.timeline.cancel() {
@@ -130,6 +133,8 @@ impl Player {
                 self.trim = self.past.pop().or(self.trim);
             }
             self.transport.seek(origin);
+        } else if self.clips.close() {
+            // one thing at a time
         } else if self.trim.is_some() {
             if !self.jobs.cancel_cut() {
                 self.end_trim();
@@ -147,17 +152,9 @@ impl Player {
                 // a third of a replay at once would be past the moment
                 let step = if now.duration < 60.0 { 1.0 } else { 5.0 };
                 Some(now.position + if forward { step } else { -step })
-            } else if fresh_with(ctx, Modifiers::SHIFT, key) {
+            } else if fresh_with(ctx, Modifiers::CTRL, key) {
                 let ends = self.trim.map_or([0.0, f64::MAX], |t| [t.start, t.end]);
                 Some(ends[usize::from(forward)])
-            } else if fresh_with(ctx, Modifiers::CTRL, key) {
-                let ridge = self.clip.as_ref().and_then(|c| c.scan.as_ref()).and_then(|s| s.ridge.as_ref());
-                self.wake.show_row(f.now);
-                let loud = ridge.and_then(|r| r.burst(now.position, forward));
-                if loud.is_none() {
-                    self.say("No loud moment".into(), f.now);
-                }
-                loud
             } else {
                 None
             };

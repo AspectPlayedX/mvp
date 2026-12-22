@@ -1,12 +1,18 @@
-//! The right-click menu. While a stretch is marked, it is about that stretch; before a clip is open, about the player.
+//! The right-click menus. The one of the window: while a stretch is marked, it is about that stretch; before a clip is open,
+//! about the player. And the one of a clip in a list, which is about that file, whatever is open.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::egui::containers::menu::{MenuConfig, SubMenu};
-use eframe::egui::{self, pos2, Context, FocusDirection, Id, Key, Modifiers, Order, Popup, Response, SetOpenCommand, Ui, Vec2, ViewportCommand};
+use eframe::egui::{
+    self, pos2, Context, FocusDirection, Id, Key, LayerId, Modifiers, Order, Popup, PopupKind, Pos2, Rect, Response, SetOpenCommand, Stroke, StrokeKind, Ui, Vec2,
+    ViewportCommand,
+};
 
 use super::{dialogs::Panel, jobs::Do, sound, Facts, Player};
 use crate::chrome::{speed_text, TITLE};
+use crate::clock::length;
 use crate::input::{fresh, fresh_with};
 use crate::motion;
 use crate::mpv::Kind;
@@ -22,10 +28,13 @@ enum Choice {
     CutAndCopy,
     Export,
     Fit,
+    Blur,
+    Upscale,
     Share,
     Recode,
     Copy,
     CopyFrame,
+    Rename,
     /// something about a file, as the buttons in a toast do it
     Do(Do),
     Recycle,
@@ -35,18 +44,119 @@ enum Choice {
     Loop,
     OnTop,
     Open,
+    Directory,
     Newest,
     Uploads,
     Shortcuts,
     Settings,
 }
 
+/// The clip in a list whose menu is open.
+#[derive(Default)]
+pub struct About {
+    file: Option<PathBuf>,
+    at: Pos2,
+    /// asked for in this frame
+    fresh: bool,
+    by_key: bool,
+}
+
+impl About {
+    pub fn is(&self, file: &Path) -> bool {
+        self.file.as_deref() == Some(file)
+    }
+
+    pub fn ask(&mut self, file: &Path, at: Pos2) {
+        (self.file, self.at, self.fresh) = (Some(file.to_path_buf()), at, true);
+    }
+}
+
+/// The keyboard's own key for a menu.
+pub fn key(ctx: &Context) -> bool {
+    fresh(ctx, Key::Menu) || fresh_with(ctx, Modifiers::SHIFT, Key::F10)
+}
+
 impl Player {
+    /// What can be done with a clip that isn't necessarily the open one.
+    pub(super) fn clip_menu(&mut self, ctx: &Context, f: &Facts) {
+        let id = Id::unique("clip-menu");
+        let asked = std::mem::take(&mut self.about.fresh);
+        if asked {
+            self.about.by_key = key(ctx);
+            ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+        } else if f.menu && self.about.file.is_some() && self.about.by_key && ctx.memory(|m| m.focused()).is_none() && !ctx.input(|i| i.pointer.is_moving()) {
+            ctx.memory_mut(|m| m.move_focus(FocusDirection::Down));
+        }
+        let room = f.window.shrink(EDGE);
+        let size = ctx.read_response(id).map_or(Vec2::ZERO, |r| r.rect.size());
+        let at = self.about.at.min(room.max - size).max(room.min);
+        let most = f.window.height() - 2.0 * (EDGE + 5.0);
+        let file = self.about.file.clone();
+        let shown = file.as_ref().and_then(|file| {
+            Popup::new(id, ctx.clone(), at, LayerId::background())
+                .kind(PopupKind::Menu)
+                .open_memory(asked.then_some(SetOpenCommand::Bool(true)))
+                .frame(theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN))
+                .width(theme::MENU_WIDTH)
+                .show(|ui| menu_list(ui, most, |ui| self.clip_items(ui, file)))
+        });
+        motion::ghost(ctx, Id::unique("clip-menu-ghost"), shown.as_ref().map(|s| s.response.layer_id), 0.10);
+        let chosen = shown.map(|s| s.inner);
+        if !Popup::is_id_open(ctx, id) {
+            self.about = About::default();
+        }
+        if let (Some(file), Some(choice)) = (file, chosen.flatten()) {
+            self.choose_for(ctx, choice, file, f);
+        }
+    }
+
+    fn clip_items(&self, ui: &mut Ui, file: &Path) -> Option<Choice> {
+        let mut choice = None;
+        let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| {
+            if menu_item(ui, name, key, on, true).clicked() {
+                choice = Some(what);
+            }
+        };
+        if self.clip.as_ref().is_none_or(|c| c.path != file) {
+            item(ui, "Play", "", false, Choice::Do(Do::Play(file.to_path_buf())));
+            menu_rule(ui);
+        }
+        on_the_clip(ui, &mut item);
+        menu_rule(ui);
+        item(ui, "Copy", "", false, Choice::Copy);
+        item(ui, "Rename", "", false, Choice::Rename);
+        item(ui, "Show in folder", "", false, Choice::Do(Do::Show(file.to_path_buf())));
+        item(ui, "Recycle", "", false, Choice::Recycle);
+        choice
+    }
+
+    /// All of it, also of the open clip while a stretch of that is marked.
+    fn choose_for(&mut self, ctx: &Context, choice: Choice, file: PathBuf, f: &Facts) {
+        match choice {
+            Choice::Fit => self.show_fit_of(ctx, file),
+            Choice::Blur => self.show_blur(ctx, file, None),
+            Choice::Upscale => self.show_upscale(ctx, file, None),
+            Choice::Share => self.show_share_of(ctx, file),
+            Choice::Recode => self.show_recode(ctx, file, None),
+            Choice::Copy => {
+                let heard = if self.is_open(&file) { self.heard_now() } else { sound::Heard::default() };
+                self.copy_file(ctx, file, heard);
+            }
+            Choice::Rename => self.show_rename(ctx, file),
+            Choice::Recycle if self.clip.as_ref().is_some_and(|c| c.path == file) => self.recycle(ctx),
+            Choice::Recycle => self.put_away(ctx, file, None),
+            what => self.choose(ctx, what, f),
+        }
+        ctx.request_repaint_after(Duration::from_millis(1));
+    }
+
     pub(super) fn context_menu(&mut self, ctx: &Context, picture: &Response, f: &Facts) {
         // anywhere on the window's own surface: the picture, the controls, the start screen. The title strip has Windows' own
         let title = !f.fullscreen && f.pointer.is_some_and(|at| at.y < f.window.top() + TITLE);
         let right = self.panel.is_none()
             && ctx.input(|i| i.pointer.secondary_clicked())
+            && !self.clips.is_under(f.pointer)
+            && !self.about.fresh
             && f.pointer.is_some_and(|at| ctx.layer_id_at(at).is_none_or(|layer| layer.order == Order::Background));
         if let Some(at) = f.pointer.filter(|_| right && title) {
             Popup::close_all(ctx);
@@ -54,7 +164,7 @@ impl Player {
         }
         let asked = right && !title;
         // the keyboard's own menu key, which closes it as well
-        let key = self.panel.is_none() && (fresh(ctx, Key::Menu) || fresh_with(ctx, Modifiers::SHIFT, Key::F10));
+        let key = self.panel.is_none() && self.about.file.is_none() && key(ctx);
         if asked || (key && !f.menu) {
             let top = pos2(f.window.center().x - theme::MENU_WIDTH / 2.0, f.window.top() + 24.0);
             self.menu_at = (f.pointer.unwrap_or(top), key);
@@ -101,14 +211,19 @@ impl Player {
             item(ui, "Cut", "Enter", false, Choice::Cut);
             item(ui, "Cut and copy", "Ctrl+C", false, Choice::CutAndCopy);
             item(ui, "Export", "E", false, Choice::Export);
-            menu_rule(ui);
+            ui.add_space(4.0);
+            let top = ui.cursor().min;
+            theme::menu_note(ui, "Selection only", &self.trim.map_or(String::new(), |t| length(t.length())));
+            on_the_clip(ui, &mut item);
+            // in the colour of the marks: these are about what lies between them
+            let group = Rect::from_min_max(top, pos2(top.x + theme::MENU_WIDTH, ui.min_rect().bottom()));
+            ui.painter().rect_stroke(group, 7.0, Stroke::new(1.5, theme::MARKER), StrokeKind::Outside);
+            ui.add_space(4.0);
             item(ui, "Copy frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
             menu_rule(ui);
         } else if now.loaded {
             item(ui, "Trim", "T", false, Choice::Trim);
-            item(ui, "Fit for Discord", "", false, Choice::Fit);
-            item(ui, "Share", "", false, Choice::Share);
-            item(ui, "Re-encode", "", false, Choice::Recode);
+            on_the_clip(ui, &mut item);
             menu_rule(ui);
             item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
             item(ui, "Copy frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
@@ -173,7 +288,10 @@ impl Player {
         item(ui, "Always on top", "", self.on_top, Choice::OnTop);
         menu_rule(ui);
         item(ui, "Open", if trimming { "Ctrl+O" } else { "O" }, false, Choice::Open);
-        if self.clip.is_some() || self.start.newest().is_some() {
+        if self.clip.is_none() {
+            item(ui, "Select directory", "", false, Choice::Directory);
+        }
+        if self.clip.is_some() || self.start.has_clips() {
             item(ui, "Newest clip", if trimming { "" } else { "N" }, false, Choice::Newest);
         }
         item(ui, "Uploads", "", false, Choice::Uploads);
@@ -189,9 +307,11 @@ impl Player {
             Choice::Cut => self.cut(ctx, &now, f.now),
             Choice::CutAndCopy => self.cut_and_copy(ctx, &now, f.now),
             Choice::Export => self.export(ctx, &now, f.now),
-            Choice::Fit => self.open_fit(ctx),
-            Choice::Share => self.open_share(ctx),
-            Choice::Recode => self.open_recode(ctx),
+            Choice::Fit => self.open_fit(ctx, f.now),
+            Choice::Blur => self.open_blur(ctx, f.now),
+            Choice::Upscale => self.open_upscale(ctx, f.now),
+            Choice::Share => self.open_share(ctx, f.now),
+            Choice::Recode => self.open_recode(ctx, f.now),
             Choice::Copy => self.copy_clip(ctx),
             Choice::CopyFrame => self.copy_frame(ctx),
             Choice::Do(what) => self.act(ctx, what),
@@ -212,6 +332,9 @@ impl Player {
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
             }
             Choice::Open => self.pick_file(ctx),
+            Choice::Directory => self.pick_directory(ctx),
+            // only a clip in a list has that
+            Choice::Rename => {}
             Choice::Newest => self.open_newest(ctx),
             Choice::Uploads => self.panel = Some(Panel::Uploads),
             Choice::Shortcuts => self.panel = Some(Panel::Shortcuts),
@@ -219,4 +342,13 @@ impl Player {
         }
         ctx.request_repaint_after(Duration::from_millis(1));
     }
+}
+
+/// What can be made of the clip, or of the part of it that is marked.
+fn on_the_clip(ui: &mut Ui, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) {
+    item(ui, "Fit for Discord", "", false, Choice::Fit);
+    item(ui, "Blur", "", false, Choice::Blur);
+    item(ui, "CTT upscale", "", false, Choice::Upscale);
+    item(ui, "Share", "", false, Choice::Share);
+    item(ui, "Re-encode", "", false, Choice::Recode);
 }

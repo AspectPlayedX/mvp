@@ -4,25 +4,28 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::emath::TSTransform;
-use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, Rect, Sense, Ui, Vec2, ViewportCommand};
-use recoder::{Canceller, Keyframes, Tools};
+use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand};
+use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Tools};
 
 use super::jobs::{Do, Then};
 use super::sound::Heard;
+use super::start::MOMENT;
 use super::{Clip, Facts, Player};
 use crate::input::fresh;
 use crate::later::Later;
 use crate::panels::{
-    self, AfterAction, AfterExport, ExportAction, ExportForm, FitChoice, FitForm, Known, RecodeAction, RecodeForm, SettingsAction, ShareChoice, ShareForm,
-    SharedChoice, Sheet, EMBED_BYTES,
+    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, RecodeAction, RecodeForm, RenameForm, SettingsAction,
+    ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, Width, EMBED_BYTES,
 };
+use crate::presets::Presets;
 use crate::transport::Now;
 use crate::trim::Trim;
 use crate::work::{self, Step};
-use crate::{motion, shell, theme, upload};
+use crate::{motion, shader, shell, theme, upload};
 
 /// The part of a dialog it can be moved by, if that is wanted: down to below its title.
 const HANDLE: f32 = 56.0;
+const GET_BLUR: &str = "https://github.com/f0e/blur/releases/latest";
 
 pub enum Panel {
     Export(ExportForm, PathBuf),
@@ -30,9 +33,12 @@ pub enum Panel {
     Recode(RecodeForm, PathBuf),
     Fit(FitForm, PathBuf),
     Share(ShareForm, PathBuf),
+    Blur(Box<BlurForm>, PathBuf),
+    Upscale(UpscaleForm, PathBuf),
     Uploads,
     Settings,
     Shortcuts,
+    Rename(RenameForm, PathBuf),
     /// the window was to close while something was running
     Leaving,
 }
@@ -45,10 +51,33 @@ impl Panel {
             Panel::Recode(..) => "recode",
             Panel::Fit(..) => "fit",
             Panel::Share(..) => "share",
+            Panel::Blur(..) => "blur",
+            Panel::Upscale(..) => "upscale",
             Panel::Uploads => "uploads",
             Panel::Settings => "settings",
             Panel::Shortcuts => "shortcuts",
+            Panel::Rename(..) => "rename",
             Panel::Leaving => "leaving",
+        }
+    }
+
+    /// The marked stretch, if it is about that and not about the whole clip.
+    fn part(&self) -> Option<&CutOptions> {
+        match self {
+            Panel::Recode(form, _) => form.part.as_ref(),
+            Panel::Fit(form, _) => form.part.as_ref(),
+            Panel::Share(form, _) => form.part.as_ref(),
+            Panel::Blur(form, _) => form.part.as_ref(),
+            Panel::Upscale(form, _) => form.part.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn width(&self) -> Width {
+        match self {
+            Panel::Uploads | Panel::Shortcuts => Width::Wide,
+            Panel::Blur(..) => Width::Broad,
+            _ => Width::Usual,
         }
     }
 }
@@ -58,12 +87,8 @@ impl Panel {
 pub struct Other {
     file: PathBuf,
     facts: Later<Result<panels::Facts, String>>,
-}
-
-impl Other {
-    pub fn poll(&mut self) {
-        self.facts.poll();
-    }
+    /// which of its tracks the dialog counts on is yet to be worked out from them
+    unheard: bool,
 }
 
 fn known<'a>(clip: &'a Option<Clip>, other: &'a Other, file: &Path) -> Known<'a> {
@@ -81,36 +106,125 @@ impl Player {
             work::warm_up(ctx, tools, &self.encoders);
             if self.clip.as_ref().is_none_or(|c| c.path != file) {
                 let (tools, path): (Tools, PathBuf) = (tools.clone(), file.to_path_buf());
-                self.other = Other { file: path.clone(), facts: Later::default() };
+                self.other = Other { file: path.clone(), facts: Later::default(), unheard: false };
                 self.other.facts.ask(ctx, move || panels::Facts::read(&tools, &path, &Canceller::default()));
             }
         }
         self.panel = Some(panel);
     }
 
-    pub(super) fn open_fit(&mut self, ctx: &Context) {
-        if let Some(path) = self.current().map(Path::to_path_buf) {
+    /// What a dialog opened now is about: the clip, and which part of it if one is marked. None: there is no clip, or
+    /// the marks are too close together to be a part.
+    fn subject(&mut self, at: f64) -> Option<(PathBuf, Option<CutOptions>)> {
+        let path = self.current()?.to_path_buf();
+        if self.trim.is_none() {
+            return Some((path, None));
+        }
+        let now = self.transport.now();
+        let trim = self.close_trim(&now, at).then_some(self.trim)??;
+        let mut cut = panels::quick_cut(&path, trim.start, trim.end, &self.settings);
+        // the very part that is marked, whatever cuts are set to: it is encoded anew anyway
+        (cut.exact, cut.keyframes) = (true, self.keyframes_of(&path));
+        Some((path, Some(cut)))
+    }
+
+    pub(super) fn open_fit(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
             let heard = self.heard_now();
-            self.open_fit_for(ctx, path, heard);
+            self.show_fit(ctx, path, part, heard);
         }
     }
 
     pub(super) fn open_fit_for(&mut self, ctx: &Context, path: PathBuf, heard: Heard) {
-        let form = FitForm::new(path.clone(), heard.names).hearing(heard.places);
+        self.show_fit(ctx, path, None, heard);
+    }
+
+    fn show_fit(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>, heard: Heard) {
+        let form = FitForm::new(path.clone(), heard.names).hearing(heard.places).of(part);
         self.show_about(ctx, Panel::Fit(form, path.clone()), &path);
     }
 
-    pub(super) fn open_share(&mut self, ctx: &Context) {
-        if let Some(path) = self.current().map(Path::to_path_buf) {
-            let form = ShareForm::new(path.clone(), &self.settings).hearing(self.heard_places());
-            self.show_about(ctx, Panel::Share(form, path.clone()), &path);
+    /// It is open and plays, rather than being just a file.
+    pub(super) fn is_open(&self, file: &Path) -> bool {
+        self.current() == Some(file)
+    }
+
+    /// The whole of any clip, as it sounds or would sound here.
+    pub(super) fn show_fit_of(&mut self, ctx: &Context, path: PathBuf) {
+        let open = self.is_open(&path);
+        let heard = if open { self.heard_now() } else { Heard::default() };
+        self.show_fit(ctx, path, None, heard);
+        self.other.unheard = !open;
+    }
+
+    pub(super) fn show_share_of(&mut self, ctx: &Context, path: PathBuf) {
+        let open = self.is_open(&path);
+        let places = if open { self.heard_places() } else { Heard::default().places };
+        self.show_share(ctx, path, None, places);
+        self.other.unheard = !open;
+    }
+
+    /// Now that its tracks are known, the dialog about a clip that isn't open can say which are heard.
+    pub(super) fn hear_other(&mut self) {
+        if !self.other.facts.poll() || !std::mem::take(&mut self.other.unheard) {
+            return;
+        }
+        let Some(Ok(facts)) = self.other.facts.get() else { return };
+        let heard = self.hearing.of(facts.info());
+        match &mut self.panel {
+            Some(Panel::Fit(form, file)) if *file == self.other.file => form.hear(heard.names, heard.places),
+            Some(Panel::Share(form, file)) if *file == self.other.file => form.tracks = heard.places,
+            _ => {}
         }
     }
 
-    pub(super) fn open_recode(&mut self, ctx: &Context) {
-        if let Some(path) = self.current().map(Path::to_path_buf) {
-            self.show_about(ctx, Panel::Recode(RecodeForm::new(path.clone()), path.clone()), &path);
+    pub(super) fn open_share(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
+            let places = self.heard_places();
+            self.show_share(ctx, path, part, places);
         }
+    }
+
+    fn show_share(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>, places: Vec<usize>) {
+        let form = ShareForm::new(path.clone(), &self.settings).hearing(places).of(part);
+        self.show_about(ctx, Panel::Share(form, path.clone()), &path);
+    }
+
+    pub(super) fn open_recode(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
+            self.show_recode(ctx, path, part);
+        }
+    }
+
+    pub(super) fn show_recode(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
+        self.show_about(ctx, Panel::Recode(RecodeForm::new(path.clone()).of(part), path.clone()), &path);
+    }
+
+    pub(super) fn open_blur(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
+            self.show_blur(ctx, path, part);
+        }
+    }
+
+    pub(super) fn show_blur(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
+        // of one that isn't open, the moment its picture in the list is from
+        let position = if self.is_open(&path) { self.transport.now().position } else { MOMENT };
+        let form = BlurForm::new(path.clone(), position, BlurEngine::find(), Presets::of_user(), &mut self.settings).of(part);
+        self.show_about(ctx, Panel::Blur(Box::new(form), path.clone()), &path);
+    }
+
+    pub(super) fn open_upscale(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
+            self.show_upscale(ctx, path, part);
+        }
+    }
+
+    pub(super) fn show_upscale(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
+        self.show_about(ctx, Panel::Upscale(UpscaleForm::new(path.clone()).of(part), path.clone()), &path);
+    }
+
+    pub(super) fn show_rename(&mut self, ctx: &Context, path: PathBuf) {
+        self.show_about(ctx, Panel::Rename(RenameForm::new(&path), path.clone()), &path);
     }
 
     pub(super) fn open_after(&mut self, ctx: &Context, source: PathBuf, cut: PathBuf) {
@@ -158,7 +272,7 @@ impl Player {
         let id = Id::unique(("dialog", name));
         let frame = theme::pane(self.glass(), theme::Pane::Dialog).inner_margin(0);
         let area = Modal::default_area(id).anchor(Align2::CENTER_CENTER, self.moved);
-        let sheet = Sheet::of(f.window.size(), matches!(panel, Panel::Uploads | Panel::Shortcuts));
+        let sheet = Sheet::of(f.window.size(), panel.width());
         let shown = Modal::new(id).area(area).frame(frame).backdrop_color(Color32::TRANSPARENT).show(ctx, |ui| {
             ui.set_opacity(come);
             let movable = self.settings.movable_dialogs;
@@ -176,12 +290,23 @@ impl Player {
         self.moved = self.moved.clamp(-room, room);
 
         let layer = shown.response.layer_id;
+        if panel.part().is_some() {
+            // in the colour of the marks: it is about what lies between them, and nothing else
+            let edge = Stroke::new(1.5, theme::MARKER.gamma_multiply(come));
+            ctx.layer_painter(layer).rect_stroke(shown.inner.1, 14.0, edge, StrokeKind::Outside);
+        }
         if come < 1.0 && !motion::reduced(ctx) {
             ctx.transform_layer_shapes(layer, TSTransform::from_translation(vec2(0.0, 8.0 * (1.0 - come))));
         }
         motion::ghost(ctx, ghost, Some(layer), 0.11);
         // a name typed by hand isn't thrown away by a click beside the dialog
-        let keep = shown.backdrop_response.clicked() && matches!(&panel, Panel::Export(form, _) if form.name_edited);
+        let typed = match &panel {
+            Panel::Export(form, _) => form.name_edited,
+            Panel::Blur(form, _) => form.is_naming(),
+            Panel::Rename(form, _) => form.edited,
+            _ => false,
+        };
+        let keep = typed && shown.backdrop_response.clicked();
         // the key that opened it closes it as well
         let key = again && matches!(panel, Panel::Shortcuts) && fresh(ctx, Key::F1);
         let closed = shown.inner.0 || key || (!keep && shown.should_close());
@@ -228,6 +353,11 @@ impl Player {
                 match panels::recode(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, tools) {
                     None => return false,
                     Some(RecodeAction::Cancel) => {}
+                    Some(RecodeAction::Convert { .. }) if form.part.is_some() => {
+                        let s = &self.settings;
+                        let step = Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, heard: None, replace: false };
+                        self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Recode);
+                    }
                     Some(RecodeAction::Convert { replace }) => self.recode(ctx, file.clone(), replace),
                 }
             }
@@ -237,7 +367,7 @@ impl Player {
                 Some(FitChoice::CopyOriginal) => self.copy_file(ctx, file.clone(), Heard::default()),
                 Some(FitChoice::Fit { target_bytes, prefs }) => {
                     let fit = Step::Fit { target_bytes, prefs, heard: form.tracks.clone() };
-                    self.run(ctx, Some(file.clone()), vec![fit], Then::Fit);
+                    self.run_on(ctx, file.clone(), form.part.take(), vec![fit], Then::Fit);
                 }
             },
             Panel::Share(form, file) => match panels::share(ui, form, known(&self.clip, &self.other, file), &mut self.settings) {
@@ -249,7 +379,44 @@ impl Player {
                     let upload = Step::Upload { host: s.share_host, userhash: Some(s.catbox_userhash.clone()).filter(|h| !h.is_empty()) };
                     let fit = Step::Fit { target_bytes: EMBED_BYTES, prefs, heard: form.tracks.clone() };
                     let steps = shrink.then_some(fit).into_iter().chain([upload]).collect();
-                    self.run(ctx, Some(file.clone()), steps, Then::Share);
+                    self.run_on(ctx, file.clone(), form.part.take(), steps, Then::Share);
+                }
+            },
+            Panel::Blur(form, file) => {
+                match panels::blur(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, self.tools.get()) {
+                    None => return false,
+                    Some(BlurAction::Get) => {
+                        self.act(ctx, Do::OpenLink(GET_BLUR.into()));
+                        return false;
+                    }
+                    Some(BlurAction::Copy(config)) => {
+                        ctx.copy_text(config);
+                        return false;
+                    }
+                    Some(BlurAction::Recycle(preset)) => {
+                        self.recycle_preset(ctx, preset);
+                        return false;
+                    }
+                    Some(BlurAction::Cancel) => {}
+                    Some(BlurAction::Blur) => {
+                        let step = Step::Blur { config: Box::new(form.config.clone()), rife_card: self.settings.blur_card };
+                        self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Blur);
+                    }
+                }
+            }
+            Panel::Upscale(form, file) => match panels::upscale(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders) {
+                None => return false,
+                Some(UpscaleAction::Cancel) => {}
+                Some(UpscaleAction::Upscale) => {
+                    let s = &self.settings;
+                    let step = Step::Upscale {
+                        scaler: s.upscale_filter,
+                        lines: s.upscale_lines,
+                        codec: s.upscale_codec,
+                        hardware: s.upscale_gpu,
+                        shader: shader::file(),
+                    };
+                    self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Upscale);
                 }
             },
             Panel::Uploads => {
@@ -282,6 +449,11 @@ impl Player {
                 return false;
             }
             Panel::Shortcuts => return panels::shortcuts(ui),
+            Panel::Rename(form, file) => match panels::rename(ui, form) {
+                None => return false,
+                Some(None) => {}
+                Some(Some(name)) => self.rename(ctx, file, &name),
+            },
             Panel::Leaving => {
                 let close = match self.jobs.long() {
                     Some(job) => match panels::leaving(ui, &job) {
@@ -316,6 +488,14 @@ impl Player {
         } else {
             let heard = self.heard_now();
             self.run(ctx, None, vec![Step::Cut(cut)], Then::Cut { source, trim, copy: false, heard });
+        }
+    }
+
+    /// Do it to the clip, or to the part of it that is marked: that is cut out first.
+    fn run_on(&mut self, ctx: &Context, file: PathBuf, part: Option<CutOptions>, steps: Vec<Step>, then: Then) {
+        match part {
+            Some(cut) => self.run(ctx, None, [Step::Cut(cut)].into_iter().chain(steps).collect(), then),
+            None => self.run(ctx, Some(file), steps, then),
         }
     }
 

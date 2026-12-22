@@ -1,4 +1,4 @@
-//! Slow jobs, off the UI thread: cutting, fitting, re-encoding, uploading, replacing.
+//! Slow jobs, off the UI thread: cutting, fitting, blurring, upscaling, re-encoding, uploading, replacing.
 //! A job is a list of steps run one after another; each works on what the one before it has made. It says what it is
 //! doing in messages, needs nothing from the window but to be let at a file that is open, and stops at once when told to.
 
@@ -14,7 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
-use recoder::{Canceller, CodecKey, ConvertOptions, CutOptions, Event, FitEvent, FitOptions, FitPrefs, MediaInfo, Scratch, Tools};
+use recoder::{
+    BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions, CutOptions, Event, FitEvent, FitOptions, FitPrefs, MediaInfo, Picture, Scaler,
+    Scratch, Tools, UpscaleOptions,
+};
 
 use crate::shell;
 use crate::upload::{self, Host, Shared};
@@ -49,7 +52,9 @@ pub fn warm_up(ctx: &Context, tools: &Tools, encoders: &Encoders) {
 
 #[derive(Clone)]
 pub enum Step {
-    /// Right before a `Fit` no file is written for it: the stretch is encoded straight from the source, once.
+    /// Right before a `Fit` no file is written for it: the stretch is encoded straight from the source, once. Before
+    /// any other step but `Replace` it is only made for that one and goes away again; what comes of it lies where the cut
+    /// would have.
     Cut(CutOptions),
     /// The whole file in another codec, beside the original or, with `replace`, instead of it (see `Replace`).
     /// `heard`: audio tracks to mix into one, counted from 0; None keeps every track.
@@ -57,6 +62,11 @@ pub enum Step {
     /// Shrink under a size Discord plays; a file that fits already stays as it is. `heard`: the audio tracks that go
     /// in, mixed into one. Right before an `Upload` the result is only made to be sent and goes away again.
     Fit { target_bytes: u64, prefs: FitPrefs, heard: Vec<usize> },
+    /// Motion blur, in a new file beside the original.
+    /// `rife_card`: the graphics card for RIFE, if it isn't the one chosen in Blur.
+    Blur { config: Box<BlurConfig>, rife_card: Option<i32> },
+    /// A larger picture, in a new file beside the original. `shader` is for `Scaler::Fsrcnnx`.
+    Upscale { scaler: Scaler, lines: u32, codec: CodecKey, hardware: bool, shader: Option<PathBuf> },
     Upload { host: Host, userhash: Option<String> },
     /// The original goes to the Recycle Bin, and what the step before has made next to it gets its name.
     Replace { original: PathBuf },
@@ -89,6 +99,8 @@ pub enum Msg {
     /// a new step began, with this file
     Stage { title: String, file: String },
     Progress(f64),
+    /// what is being made looks like this by now
+    Picture(Picture),
     /// a step is done
     Made(Made),
     /// a clip went up; the player keeps the list. It counts even if the job was cancelled in the same moment
@@ -126,7 +138,7 @@ fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, i
             let _ = tx.send(m);
             ctx.request_repaint();
         };
-        let mut job = Job { world, tools: &tools, encoders: &encoders, cancel: &cancel, send: &send, file: input, made: None, stretch: None, parcel: None };
+        let mut job = Job { world, tools: &tools, encoders: &encoders, cancel: &cancel, send: &send, file: input, made: None, stretch: None, aside: None, parcel: None };
         // whatever happens in there, the player hears that it is over
         let done = catch_unwind(AssertUnwindSafe(|| job.run(steps))).unwrap_or_else(|_| Err("Unexpected error".into()));
         if let Err(why) = done {
@@ -139,6 +151,7 @@ fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, i
 
 const CANCELLED: &str = "Cancelled";
 const IN_USE: &str = "File in use";
+const NO_SCRATCH: &str = "Temporary folder not writable";
 
 struct Job<'a> {
     world: World,
@@ -152,8 +165,19 @@ struct Job<'a> {
     made: Option<Made>,
     /// a cut that is left to the fit after it
     stretch: Option<CutOptions>,
+    /// a cut that is only made for the step after it
+    aside: Option<Aside>,
     /// what goes up instead of the file itself
     parcel: Option<Parcel>,
+}
+
+/// A stretch in a file of its own, for a step that wants a whole one. It goes away with its folder.
+struct Aside {
+    /// where the result goes
+    beside: PathBuf,
+    /// the clip it is from
+    source: PathBuf,
+    _folder: Scratch,
 }
 
 /// A file that is only made to be sent. It goes away with its folder.
@@ -170,7 +194,10 @@ impl Job<'_> {
         while let Some(step) = steps.next() {
             match step {
                 Step::Cut(options) if matches!(steps.peek(), Some(Step::Fit { .. })) && has_picture(self.tools, &options) => self.stretch = Some(options),
+                Step::Cut(options) if matches!(steps.peek(), Some(Step::Convert { .. } | Step::Blur { .. } | Step::Upscale { .. } | Step::Upload { .. })) => self.cut_aside(options)?,
                 Step::Cut(options) => self.cut(&options)?,
+                Step::Blur { config, rife_card } => self.blur(*config, rife_card)?,
+                Step::Upscale { scaler, lines, codec, hardware, shader } => self.upscale(scaler, lines, codec, hardware, shader)?,
                 Step::Convert { codec, quality, hardware, heard, replace } => {
                     let source = self.source()?;
                     self.convert(source.clone(), codec, quality, hardware, heard)?;
@@ -233,10 +260,52 @@ impl Job<'_> {
         Ok(())
     }
 
+    fn cut_aside(&mut self, mut options: CutOptions) -> Result<(), String> {
+        let folder = Scratch::new().map_err(|_| NO_SCRATCH)?;
+        let beside = options.target.parent().map(Path::to_path_buf).unwrap_or_default();
+        options.target = folder.join(file_name(&options.target));
+        self.begin("Cutting", file_name(&options.target))?;
+        let cut = recoder::cut_probed(self.tools, &options, self.cancel, |share| self.progress(share))?;
+        self.file = Some(cut.path);
+        self.aside = Some(Aside { beside, source: options.source, _folder: folder });
+        Ok(())
+    }
+
+    /// Where the result goes if that isn't beside what is worked on.
+    fn destination(&self) -> Option<PathBuf> {
+        self.aside.as_ref().map(|aside| aside.beside.clone())
+    }
+
+    fn blur(&mut self, config: BlurConfig, rife_card: Option<i32>) -> Result<(), String> {
+        let source = self.source()?;
+        self.begin("Blurring", file_name(&source))?;
+        let engine = BlurEngine::find().ok_or("Blur isn't installed")?.on_card(rife_card);
+        let encoders = if config.gpu_encoding { self.usable_encoders()? } else { Vec::new() };
+        let dated = config.copy_dates.then(|| fs::metadata(self.aside.as_ref().map_or(&source, |aside| &aside.source)).ok()).flatten();
+        let options = BlurOptions { source, config, destination: self.destination(), encoders };
+        let made = recoder::blur(self.tools, &engine, &options, self.cancel, &mut |event| match event {
+            BlurEvent::Progress(share) => self.progress(share),
+            BlurEvent::Picture(picture) => (self.send)(Msg::Picture(picture)),
+        })?;
+        keep_date(&made.path, dated);
+        self.finish(Made::of(made));
+        Ok(())
+    }
+
+    fn upscale(&mut self, scaler: Scaler, lines: u32, codec: CodecKey, hardware: bool, shader: Option<PathBuf>) -> Result<(), String> {
+        let source = self.source()?;
+        self.begin("Upscaling", file_name(&source))?;
+        let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
+        let options = UpscaleOptions { source, scaler, lines, codec, hardware, encoders, shader, destination: self.destination() };
+        let made = recoder::upscale(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
+        self.finish(Made::of(made));
+        Ok(())
+    }
+
     fn convert(&mut self, source: PathBuf, codec: CodecKey, quality: u8, hardware: bool, heard: Option<Vec<usize>>) -> Result<(), String> {
         self.begin("Re-encoding", file_name(&source))?;
         let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
-        let options = ConvertOptions { sources: vec![source], codec, slider: quality, hardware, encoders, heard, destination: None };
+        let options = ConvertOptions { sources: vec![source], codec, slider: quality, hardware, encoders, heard, destination: self.destination() };
         let mut result = Err(CANCELLED.into());
         recoder::convert(self.tools, &options, self.cancel, |event| match event {
             Event::Started { .. } => self.progress(0.0),
@@ -262,7 +331,7 @@ impl Job<'_> {
             }
             None => options.source = self.source()?,
         }
-        let folder = to_be_sent.then(Scratch::new).transpose().map_err(|_| "Temporary folder not writable")?;
+        let folder = to_be_sent.then(Scratch::new).transpose().map_err(|_| NO_SCRATCH)?;
         if let Some(folder) = &folder {
             options.target = Some(folder.join("clip.mp4"));
         }
@@ -447,7 +516,7 @@ mod tests {
                 player(&msg);
                 heard.said.extend(match msg {
                     Msg::Stage { title, file } => Some(format!("{title}: {file}")),
-                    Msg::Progress(_) => None,
+                    Msg::Progress(_) | Msg::Picture(_) => None,
                     Msg::Made(made) => {
                         heard.made.push(made.clone());
                         Some(format!("made {}", file_name(&made.file)))
@@ -608,6 +677,51 @@ mod tests {
         let again = Room { clip: small, folder: room.folder.join("again"), tools: room.tools.clone() };
         let heard = again.run(WORLD, vec![fit(100_000_000)], &Canceller::default(), |_| {});
         assert!(heard.made[0].unchanged && heard.made[0].file == again.clip);
+    }
+
+    #[test]
+    fn what_is_made_of_a_part_lands_beside_the_clip_and_the_part_itself_does_not_stay() {
+        let Some(room) = Room::new("part") else { return };
+        let upscale = || Step::Upscale { scaler: recoder::Scaler::Point, lines: 720, codec: CodecKey::H264, hardware: false, shader: None };
+        let heard = room.run(WORLD, vec![Step::Cut(room.cut("ace.mp4")), upscale()], &Canceller::default(), |_| {});
+        assert_eq!(room.files(), ["ace - Upscaled.mp4", "clip.mp4"], "{:?}", heard.said);
+        let made = heard.made.last().unwrap();
+        assert_eq!((made.width, made.height), (1280, 720));
+        assert!((made.length - 1.5).abs() < 0.05, "{made:?}");
+        // all of it, for comparison
+        let heard = room.run(WORLD, vec![upscale()], &Canceller::default(), |_| {});
+        assert!((heard.made[0].length - 3.0).abs() < 0.05, "{:?}", heard.made);
+        fs::remove_file(&heard.made[0].file).unwrap();
+
+        let heard = room.run(WORLD, vec![Step::Cut(room.cut("ace.mp4")), recode(false)], &Canceller::default(), |_| {});
+        assert_eq!(room.files(), ["ace - Upscaled.mp4", "ace.mp4", "clip.mp4"], "{:?}", heard.said);
+        assert!((heard.made.last().unwrap().length - 1.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_part_is_blurred_where_blur_is_installed() {
+        if recoder::BlurEngine::find().is_none() {
+            return;
+        }
+        let Some(room) = Room::new("blur") else { return };
+        let config = recoder::BlurConfig { interpolated_fps: "2x".into(), output_fps: 30, ..Default::default() };
+        let blur = |config: &recoder::BlurConfig| Step::Blur { config: Box::new(config.clone()), rife_card: None };
+        let mut pictures = 0;
+        let heard = room.run(WORLD, vec![Step::Cut(room.cut("ace.mp4")), blur(&config)], &Canceller::default(), |msg| {
+            pictures += usize::from(matches!(msg, Msg::Picture(_)));
+        });
+        assert_eq!(room.files(), ["ace - blur.mp4", "clip.mp4"], "{:?}", heard.said);
+        let made = heard.made.last().unwrap();
+        assert!((made.length - 1.5).abs() < 0.1 && made.fps == 30.0 && pictures > 0, "{made:?}, {pictures} pictures");
+        // called off while it renders: nothing is left of it
+        let cancel = Canceller::default();
+        let heard = room.run(WORLD, vec![Step::Cut(room.cut("two.mp4")), blur(&config)], &cancel, |msg| {
+            if matches!(msg, Msg::Stage { title, .. } if title.starts_with("Blur")) {
+                cancel.cancel();
+            }
+        });
+        assert!(heard.said.contains(&"failed: Cancelled".to_owned()), "{:?}", heard.said);
+        assert_eq!(room.files(), ["ace - blur.mp4", "clip.mp4"]);
     }
 
     #[test]

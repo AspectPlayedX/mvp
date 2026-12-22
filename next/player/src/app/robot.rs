@@ -3,8 +3,10 @@
 //!
 //! MVP_ROBOT names the script. One step per line: `wait 0.5`, `move 100 200`, `down`, `up`, `click 100 200`,
 //! `double 100 200`, `right 100 200`, `key Space`, `hold Right`, `release Right`, `text abc`, `wheel 1`, `copy`,
-//! `leave`, `size 960 540`, `shot name.png`, `state`, `settle` (until nothing is under way, or for as many seconds), `say anything`, `close`;
-//! `tap Copy`: a click on what is written there, `point Copy`: only the pointer goes there;
+//! `paste C:\\a.txt` (what is written in that file),
+//! `directory C:\\clips`: that one is selected; `leave`, `size 960 540`, `shot name.png`, `state`, `settle` (until nothing is under way, or for as many seconds), `say anything`, `close`;
+//! `sweep 900 2`: the pointer goes there evenly in two seconds, and what is shown over it is told for every frame;
+//! `tap Copy`: a click on what is written there, `menu Copy`: a right-click, `point Copy`: only the pointer goes there;
 //! `open fit`, or another dialog from the menu; `look name`: a picture, and what the frame in it is made of (see `write_look`); `over C:\\a.mp4`: a file is held over the window, or
 //! `over nothing`; `drop C:\\a.mp4`: it is dropped there; `away` and `here`: whether this is the window in use.
 
@@ -32,12 +34,16 @@ pub struct Robot {
     sent: Vec<Event>,
     /// waits for the player to come to rest, at most until then
     patient: Option<Instant>,
+    /// the pointer is on its way: from, to, since, for so many seconds
+    sweep: Option<(f32, f32, Instant, f32)>,
     /// where to write down what the frame is made of
     pub(super) look: Option<PathBuf>,
     /// as if it was held over the window
     pub(super) held: Option<PathBuf>,
     /// a dialog from the menu
     open: Option<String>,
+    /// as if it had been chosen in Windows' dialog
+    directory: Option<PathBuf>,
     /// a file to drop on the window
     dropped: Option<PathBuf>,
     away: bool,
@@ -76,9 +82,11 @@ impl Robot {
             frames: 0,
             sent: Vec::new(),
             patient: None,
+            sweep: None,
             look: None,
             held: None,
             open: None,
+            directory: None,
             dropped: None,
             away: false,
             texts: Vec::new(),
@@ -88,7 +96,7 @@ impl Robot {
     /// What the frame says, for a step that goes by what is written.
     pub fn read(&mut self, output: &egui::FullOutput) {
         self.sent.clear();
-        if !self.steps.front().is_some_and(|step| step.starts_with("tap ") || step.starts_with("point ")) {
+        if !self.steps.front().is_some_and(|step| ["tap ", "point ", "menu "].iter().any(|what| step.starts_with(what))) {
             return;
         }
         fn walk(shape: &egui::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
@@ -125,6 +133,13 @@ impl Robot {
         if !self.sent.is_empty() {
             return raw.events.extend(self.sent.iter().cloned());
         }
+        if let Some((from, to, since, seconds)) = self.sweep {
+            let part = (since.elapsed().as_secs_f32() / seconds).min(1.0);
+            self.at.x = from + (to - from) * part;
+            raw.events.push(Event::PointerMoved(self.at));
+            self.sweep = self.sweep.filter(|_| part < 1.0);
+            return;
+        }
         if self.patient.is_some_and(|most| !at_rest && Instant::now() < most) {
             return;
         }
@@ -146,7 +161,7 @@ impl Robot {
             self.inside = true;
             raw.events.push(Event::PointerMoved(self.at));
         }
-        if let "tap" | "point" = what {
+        if let "tap" | "point" | "menu" = what {
             match self.find(&rest.join(" ")) {
                 Some(at) => {
                     (self.at, self.inside) = (at, true);
@@ -160,6 +175,7 @@ impl Robot {
             "wait" => self.until = Instant::now() + Duration::from_secs_f32(number(0).unwrap_or(0.1)),
             "settle" => self.patient = Some(Instant::now() + Duration::from_secs_f32(number(0).unwrap_or(15.0))),
             "move" | "point" => {}
+            "sweep" => self.sweep = Some((self.at.x, number(0).unwrap_or(0.0), Instant::now(), number(1).unwrap_or(1.0))),
             "down" => raw.events.push(button(true, PointerButton::Primary, self.at)),
             "up" => raw.events.push(button(false, PointerButton::Primary, self.at)),
             "click" | "tap" => {
@@ -172,7 +188,7 @@ impl Robot {
                 raw.events.push(button(true, PointerButton::Primary, self.at));
                 later(&mut self.steps, &["up", "wait 0.08", "down", "up"]);
             }
-            "right" => {
+            "right" | "menu" => {
                 raw.events.push(button(true, PointerButton::Secondary, self.at));
                 later(&mut self.steps, &["rightup"]);
             }
@@ -205,6 +221,8 @@ impl Robot {
                 }
             }
             "copy" => raw.events.push(Event::Copy),
+            // what is in this file, as if it had been on the clipboard
+            "paste" => raw.events.push(Event::Paste(std::fs::read_to_string(rest.join(" ")).unwrap_or_default())),
             "text" => raw.events.push(Event::Text(rest.join(" "))),
             "size" => {
                 if let (Some(w), Some(h)) = (number(0), number(1)) {
@@ -218,6 +236,7 @@ impl Robot {
             }
             "open" => self.open = rest.first().map(|name| (*name).to_owned()),
             "over" => self.held = Some(PathBuf::from(rest.join(" "))).filter(|p| p.is_file()),
+            "directory" => self.directory = Some(PathBuf::from(rest.join(" "))),
             "drop" => self.dropped = Some(PathBuf::from(rest.join(" "))),
             "shot" | "look" => {
                 let path = self.folder.join(rest.first().copied().unwrap_or("shot.png"));
@@ -255,15 +274,25 @@ impl super::Player {
             && !self.jobs.is_running()
             && self.asked.is_empty();
         let Some(robot) = &mut self.robot else { return };
+        if robot.sweep.is_some() {
+            eprintln!("OVER {{\"at\": {:.4}, {}, \"position\": {:.4}, \"drawn\": {}}}", robot.began.elapsed().as_secs_f64(), self.timeline.told_over(), self.transport.mpv.state().position, crate::mpv::DRAWN.load(std::sync::atomic::Ordering::Relaxed));
+        }
         robot.play(ctx, raw, at_rest);
         let (curious, open, dropped) = (std::mem::take(&mut robot.curious), robot.open.take(), robot.dropped.take());
+        let directory = robot.directory.take();
         if let Some(file) = dropped {
             self.dropped(ctx, file);
         }
+        if let Some(dir) = directory {
+            self.browse(dir);
+        }
+        let at = ctx.input(|i| i.time);
         match open.as_deref() {
-            Some("fit") => self.open_fit(ctx),
-            Some("share") => self.open_share(ctx),
-            Some("recode") => self.open_recode(ctx),
+            Some("fit") => self.open_fit(ctx, at),
+            Some("share") => self.open_share(ctx, at),
+            Some("recode") => self.open_recode(ctx, at),
+            Some("blur") => self.open_blur(ctx, at),
+            Some("upscale") => self.open_upscale(ctx, at),
             Some("uploads") => self.panel = Some(super::dialogs::Panel::Uploads),
             Some("settings") => self.panel = Some(super::dialogs::Panel::Settings),
             _ => {}
@@ -277,7 +306,7 @@ impl super::Player {
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map_or("null".to_owned(), |r| format!("[{:.0}, {:.0}]", r.rect.center().x, r.rect.center().y));
         eprintln!(
-            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
+            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
             self.clip.as_ref().map_or("", |c| c.name.as_str()),
             now.loaded,
             now.position,
@@ -292,6 +321,7 @@ impl super::Player {
             self.error.as_deref().unwrap_or(""),
             self.jobs.is_running(),
             self.jobs.says(),
+            if self.clip.is_none() && self.settings.browsing { self.start.browse.name() } else { String::new() },
         );
     }
 }

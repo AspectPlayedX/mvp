@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, pos2, vec2, Align2, Area, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Ui};
+use eframe::egui::epaint::RectShape;
+use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, ColorImage, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui};
 use recoder::Canceller;
 
 use super::sound::Heard;
@@ -43,6 +44,8 @@ pub enum Then {
     Fit,
     Share,
     Recode,
+    Blur,
+    Upscale,
     /// What came out has taken the place of this file, and is opened if that one was.
     Replace(PathBuf),
 }
@@ -56,8 +59,9 @@ pub struct Errand {
 }
 
 impl Errand {
+    /// Whether a cut is what was asked for, and not just the first step of something else.
     fn is_cut(&self) -> bool {
-        matches!(self.steps.first(), Some(Step::Cut(_)))
+        matches!(self.then, Then::Cut { .. } | Then::Replace(_)) && matches!(self.steps.first(), Some(Step::Cut(_)))
     }
 
     /// Whether it encodes, which can take minutes.
@@ -77,6 +81,8 @@ struct Job {
     since: Instant,
     began: Instant,
     share: Option<f64>,
+    /// what it is making, as far as that shows by now
+    look: Option<TextureHandle>,
     error: Option<String>,
     made: Option<Made>,
     uploaded: Option<Shared>,
@@ -86,8 +92,8 @@ struct Job {
 }
 
 impl Job {
-    /// Take in what the worker has said.
-    fn poll(&mut self) {
+    /// Take in what the worker has said. No `ctx`: nobody is looking any more.
+    fn poll(&mut self, ctx: Option<&Context>) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Stage { title, file } => {
@@ -96,6 +102,14 @@ impl Job {
                     (self.title, self.file, self.since) = (title, file, Instant::now());
                 }
                 Msg::Progress(share) => self.share = Some(share),
+                Msg::Picture(picture) => {
+                    let Some(ctx) = ctx else { continue };
+                    let image = ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba);
+                    match &mut self.look {
+                        Some(look) => look.set(image, TextureOptions::LINEAR),
+                        None => self.look = Some(ctx.load_texture("job-look", image, TextureOptions::LINEAR)),
+                    }
+                }
                 Msg::Made(made) => self.made = Some(made),
                 Msg::Failed(why) => self.error = Some(why),
                 Msg::Uploaded(shared) => self.uploaded = Some(shared),
@@ -356,7 +370,7 @@ impl Player {
         let cancel = Canceller::default();
         let rx = work::spawn(ctx, tools, &self.encoders, errand.input.clone(), errand.steps.clone(), &cancel);
         let (title, now) = (String::new(), Instant::now());
-        Some(Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, error: None, made: None, uploaded: None, let_go: None, over: false })
+        Some(Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, error: None, made: None, uploaded: None, let_go: None, over: false })
     }
 
     // What the keys, the buttons and the dialogs ask for
@@ -410,7 +424,7 @@ impl Player {
         for cut in [true, false] {
             let slot = if cut { &mut self.jobs.cut } else { &mut self.jobs.long };
             let Some(job) = slot else { continue };
-            job.poll();
+            job.poll(Some(ctx));
             if let Some((file, closed)) = job.let_go.take() {
                 self.let_go(file, closed);
                 continue;
@@ -434,7 +448,7 @@ impl Player {
     }
 
     /// `file` is about to go to the Recycle Bin, and something else to take its name: nobody here may have it open then.
-    fn let_go(&mut self, file: PathBuf, closed: Sender<()>) {
+    pub(super) fn let_go(&mut self, file: PathBuf, closed: Sender<()>) {
         let now = self.transport.now();
         if now.loaded && self.clip.as_ref().is_some_and(|c| c.path == file) {
             self.stopped = Some(Stopped { at: now.position, playing: !now.paused && !now.ended, trim: self.trim });
@@ -445,6 +459,8 @@ impl Player {
             clip.let_go();
         }
         self.peek.let_go();
+        self.clips.ask_again();
+        self.start.ask_again();
         std::thread::spawn(move || {
             files::wait_until_free(&file);
             drop(closed);
@@ -452,7 +468,7 @@ impl Player {
     }
 
     /// The clip had to be closed for its file to be replaced. On with what is there now.
-    fn come_back(&mut self, ctx: &Context, original: &Path, made: Option<&Path>, replaced: bool, from_start: bool) {
+    pub(super) fn come_back(&mut self, ctx: &Context, original: &Path, made: Option<&Path>, replaced: bool, from_start: bool) {
         let Some(was) = self.stopped.take() else { return self.look_again(ctx) };
         let old = Some(original).filter(|path| !replaced && path.exists());
         match old.or(made.filter(|path| path.exists())) {
@@ -470,6 +486,9 @@ impl Player {
         match &self.clip {
             Some(clip) => self.folder.read(ctx, &clip.path),
             None => self.start.refresh(),
+        }
+        if self.clips.is_open() {
+            self.clips.refresh();
         }
     }
 
@@ -518,6 +537,10 @@ impl Player {
                 self.done(if made.unchanged { "Already fits" } else { "Fitted" }, facts(&made), Some(("Copy", copy)), Some(made.file));
             }
             Then::Recode => self.done("Re-encoded", change(made.size, was), Some(("Show in folder", Do::Show(made.file.clone()))), Some(made.file)),
+            then @ (Then::Blur | Then::Upscale) => {
+                let title = if matches!(then, Then::Blur) { "Blurred" } else { "Upscaled" };
+                self.done(title, facts(&made), Some(("Play", Do::Play(made.file.clone()))), Some(made.file));
+            }
             Then::Replace(_) => self.done("Original replaced", recoder::human_size(made.size), None, None),
             // it would have ended with a link
             Then::Share => {}
@@ -539,6 +562,8 @@ impl Player {
             (_, "Cutting") => CUT_FAILED,
             (_, "Fitting") => FIT_FAILED,
             (_, "Re-encoding") => "Re-encode failed",
+            (_, "Blurring") => "Blur failed",
+            (_, "Upscaling") => "Upscale failed",
             _ => "Replace failed",
         };
         // a cut is still marked, and one key away; whatever was to be replaced is to be looked at first
@@ -570,7 +595,7 @@ impl Player {
         let began = Instant::now();
         let running = |job: &mut Option<Job>, most: u64| {
             job.as_mut().is_some_and(|job| {
-                job.poll();
+                job.poll(None);
                 job.let_go = None;
                 !job.over && began.elapsed() < Duration::from_secs(most)
             })
@@ -653,7 +678,14 @@ impl Player {
         if theme::button_at(ui, button, Id::unique("job-cancel"), "Cancel", Fill::Quiet, !stopping).clicked() {
             job.cancel.cancel();
         }
-        let line = |y: f32| Rect::from_min_max(pos2(rect.left() + 14.0, rect.top() + y), pos2(button.left() - 10.0, rect.top() + y + 18.0));
+        let mut left = rect.left() + 14.0;
+        if let Some(look) = &job.look {
+            // what comes out of it, while it does
+            let place = Rect::from_min_size(rect.min + vec2(10.0, 9.0), vec2(64.0, 36.0));
+            ui.painter().add(RectShape::filled(place, 4.0, Color32::WHITE).with_texture(look.id(), theme::crop(look.resolution_vec2(), place.size())));
+            left = place.right() + 10.0;
+        }
+        let line = |y: f32| Rect::from_min_max(pos2(left, rect.top() + y), pos2(button.left() - 10.0, rect.top() + y + 18.0));
         let title = if stopping { "Cancelling" } else { job.title.as_str() };
         theme::fading_text(ui.painter(), line(9.0), title, theme::strong(13.0), T1);
         let facts = job.progress() + &self.jobs.behind();

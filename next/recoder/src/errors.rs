@@ -96,7 +96,7 @@ fn untagged(line: &str) -> &str {
 }
 
 /// Cut at a word, never in the middle of one.
-fn shorten(text: &str, longest: usize) -> String {
+pub(crate) fn shorten(text: &str, longest: usize) -> String {
     if text.chars().count() <= longest {
         return text.to_string();
     }

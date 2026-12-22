@@ -1,6 +1,7 @@
 //! The look of everything that isn't the picture. A dark cutting room: panels are dark glass lit by the clip behind
 //! them, and nothing has a colour of its own except the yellow that marks the cut.
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use eframe::egui::epaint::text::{FontData, FontDefinitions, FontInsert, FontPriority, FontTweak, InsertFontFamily, VariationCoords};
@@ -465,7 +466,8 @@ pub fn segmented_some<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: 
 pub fn combo(ui: &mut Ui, name: &str, shown: &str, detail: &str, add: impl FnOnce(&mut Ui)) -> Response {
     let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 32.0));
     let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), format!("{name}: {shown}")));
+    let told = if detail.is_empty() { format!("{name}: {shown}") } else { format!("{name}: {shown}, {detail}") };
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), told.clone()));
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
     ui.painter().rect_filled(rect, 6.0, if open { veil(12.0) } else { veiled(ui, &response, 7.0, 12.0, 16.0) });
     let inside = Rect::from_min_max(rect.min + vec2(10.0, 0.0), rect.max - vec2(30.0, 0.0));
@@ -555,30 +557,47 @@ pub fn check(ui: &mut Ui, on: &mut bool, string: impl Into<String>) -> Response 
 
 /// A plain slider from 0 to 100 for things that aren't loudness.
 pub fn slider(ui: &mut Ui, name: &str, value: &mut u8, width: f32) -> Response {
+    let mut at = f64::from(*value);
+    let response = slide(ui, name, &mut at, 0.0..=100.0, 1.0, 5.0, width);
+    *value = at as u8;
+    response
+}
+
+/// The same for any numbers. It stops at every `step`; an arrow key goes `leap` far. A value from beyond the range stays as
+/// it is until the slider is moved.
+pub fn slide(ui: &mut Ui, name: &str, value: &mut f64, range: RangeInclusive<f64>, step: f64, leap: f64, width: f32) -> Response {
     const KNOB: f32 = 6.0;
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click_and_drag());
     // as long as every other control in the column; the knob stays within its ends
     let line = Rect::from_center_size(rect.center(), vec2(width, 3.0));
     let travel = line.x_range().shrink(KNOB);
+    let (first, last) = (*range.start(), *range.end());
+    let stop = |v: f64| {
+        // what steps of 0.01 add up to isn't quite a hundredth
+        let stop = (((v - first) / step).round() * step + first).clamp(first, last);
+        (stop * 1e6).round() / 1e6
+    };
+    let mut new = *value;
     if let Some(p) = response.interact_pointer_pos() {
-        let new = (egui::remap_clamp(p.x, travel, 0.0..=100.0)).round() as u8;
-        if new != *value {
-            *value = new;
-            response.mark_changed();
-        }
+        let share = f64::from(egui::remap_clamp(p.x, travel, 0.0..=1.0));
+        new = stop(first + (last - first) * share);
     }
     if response.has_focus() {
         ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
-        let step = ui.input_mut(|i| {
+        let steps = ui.input_mut(|i| {
             i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as i32 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as i32
         });
-        if step != 0 {
-            *value = (*value as i32 + step * 5).clamp(0, 100) as u8;
-            response.mark_changed();
+        if steps != 0 {
+            new = stop(*value + f64::from(steps) * leap);
         }
     }
-    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), *value as f64, name));
-    let knob = pos2(travel.min + travel.span() * *value as f32 / 100.0, line.center().y);
+    if new != *value {
+        *value = new;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::slider(ui.is_enabled(), *value, name));
+    let share = ((*value - first) / (last - first).max(1e-9)).clamp(0.0, 1.0) as f32;
+    let knob = pos2(travel.min + travel.span() * share, line.center().y);
     // it ends at the knob on both sides: dimmed, it would shine through
     let (before, after) = (line.with_max_x(knob.x - KNOB + 0.5), line.with_min_x(knob.x + KNOB - 0.5));
     ui.painter().rect_filled(before, CornerRadius { nw: 2, sw: 2, ne: 0, se: 0 }, T1);
@@ -667,6 +686,15 @@ pub fn menu_item(ui: &mut Ui, string: &str, key: &str, on: bool, enabled: bool) 
     let whole = ui.painter().layout_no_wrap(string.to_owned(), text(13.0), T1).size().x <= room.width();
     fading_text(ui.painter(), room, string, text(13.0), T1.gamma_multiply(dim));
     if whole { response } else { tip(response, string, "") }
+}
+
+/// Over the rows that are about the marked stretch, in the colour of the marks: what they are about and how long it is.
+pub fn menu_note(ui: &mut Ui, string: &str, detail: &str) {
+    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH, 22.0));
+    ui.interact(rect, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{string}, {detail}")));
+    let y = rect.center().y + 1.0;
+    ui.painter().text(pos2(rect.left() + 28.0, y), Align2::LEFT_CENTER, string, text(12.0), MARKER);
+    ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, detail, text(12.0), MARKER);
 }
 
 /// A row that opens another menu; `now` is what is chosen there.

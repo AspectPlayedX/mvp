@@ -3,7 +3,7 @@
 
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,11 +16,12 @@ use super::sound::Heard;
 use super::{Facts, Player};
 use crate::shell::{self, Trashed};
 use crate::theme::{self, T1, T2};
-use crate::{folder, motion, mpv, upload};
+use crate::{folder, motion, mpv, panels, upload};
 
 /// What Windows' own dialog was opened for.
 pub enum Purpose {
     Open,
+    Directory,
     ClipFolder,
 }
 
@@ -32,9 +33,12 @@ pub enum Answer {
     /// with its size
     Copied(PathBuf, Heard, Result<u64, String>),
     CopiedFrame(Result<[u32; 2], String>),
-    /// None: it was deleted for good, because Windows has no bin for it and asked
-    Recycled(Instant, PathBuf, Result<Option<Trashed>, String>),
-    Restored(Instant, Trashed, Result<(), String>),
+    /// Whether it was the open clip. None: it was deleted for good, because Windows has no bin for it and asked
+    Recycled(Instant, PathBuf, bool, Result<Option<Trashed>, String>),
+    Restored(Binned, Result<(), String>),
+    /// from this name to that one
+    Renamed(PathBuf, PathBuf, Result<(), String>),
+    PresetGone(Result<(), String>),
     /// an upload was deleted from its host
     Unshared(String, Result<(), String>),
 }
@@ -45,6 +49,14 @@ pub struct Asked {
     /// "Restoring", for when it takes longer than `SOON`
     pub what: &'static str,
     pub since: Instant,
+}
+
+/// A clip in the Recycle Bin.
+pub struct Binned {
+    when: Instant,
+    trashed: Trashed,
+    /// it was the open one: brought back, it is opened again
+    was_open: bool,
 }
 
 const RECYCLING: &str = "Recycling";
@@ -79,6 +91,7 @@ impl Player {
     pub(super) fn answers(&mut self, ctx: &Context) {
         match self.picker.chosen() {
             Some((Purpose::Open, path)) => self.open(ctx, &path),
+            Some((Purpose::Directory, path)) => self.browse(path),
             Some((Purpose::ClipFolder, path)) => self.settings.export_folder = Some(path),
             None => {}
         }
@@ -122,14 +135,14 @@ impl Player {
             Answer::Copied(_, _, Err(why)) => self.regret("Copy failed", &why),
             Answer::CopiedFrame(Ok([w, h])) => self.tell(format!("Frame copied · {w} × {h}")),
             Answer::CopiedFrame(Err(why)) => self.regret("Copy failed", &why),
-            Answer::Recycled(when, path, result) => {
+            Answer::Recycled(when, path, was_open, result) => {
                 self.folder.has_left(&path);
                 self.look_again(ctx);
                 // there is nothing to bring back of what is still there, or gone for good
                 self.undo_next &= matches!(result, Ok(Some(_)));
                 match result {
                     Ok(Some(trashed)) => {
-                        self.keep_trashed(when, trashed);
+                        self.keep_trashed(Binned { when, trashed, was_open });
                         self.offer("Moved to Recycle Bin", vec![("Undo", Do::Undo)]);
                     }
                     Ok(None) => self.tell("Deleted"),
@@ -137,14 +150,39 @@ impl Player {
                     Err(why) => self.regret("Recycling failed", &why),
                 }
             }
-            Answer::Restored(_, trashed, Ok(())) => {
-                self.open(ctx, &trashed.file);
+            Answer::Restored(binned, Ok(())) => {
+                if binned.was_open {
+                    self.open(ctx, &binned.trashed.file);
+                } else {
+                    self.look_again(ctx);
+                }
                 self.tell("Restored");
             }
-            Answer::Restored(when, trashed, Err(why)) => {
-                self.keep_trashed(when, trashed);
+            Answer::Restored(binned, Err(why)) => {
+                self.keep_trashed(binned);
                 self.regret("Restoring failed", &why);
             }
+            Answer::Renamed(old, new, result) => {
+                // the marks stay with it, and so does the moment it was at
+                self.come_back(ctx, &old, Some(&new), result.is_ok(), false);
+                match result {
+                    Ok(()) => {
+                        for file in self.last_cut.iter_mut().flat_map(|cut| [&mut cut.file, &mut cut.source]).filter(|file| **file == old) {
+                            file.clone_from(&new);
+                        }
+                        // one that couldn't be played was not closed, and has nothing to come back to
+                        if self.clip.as_ref().is_some_and(|c| c.path == old) {
+                            self.open(ctx, &new);
+                        }
+                        self.clips.renamed(&old, &new);
+                        self.start.renamed(&old, &new);
+                        self.tell("Renamed");
+                    }
+                    Err(why) => self.regret("Rename failed", &why),
+                }
+            }
+            Answer::PresetGone(Ok(())) => {}
+            Answer::PresetGone(Err(why)) => self.regret("Preset not deleted", &why),
             Answer::Unshared(url, Ok(())) => {
                 self.forget_upload(&url);
                 self.tell("Deleted from Catbox");
@@ -162,6 +200,14 @@ impl Player {
         }
         let folder = Some(Path::new(&self.settings.last_folder)).filter(|f| !f.as_os_str().is_empty());
         self.picker.video(ctx, Purpose::Open, folder);
+    }
+
+    /// Which directory the start screen shows.
+    pub(super) fn pick_directory(&mut self, ctx: &Context) {
+        if cfg!(feature = "robot") {
+            return self.tell("Directory dialog");
+        }
+        self.picker.folder(ctx, Purpose::Directory, self.directory().as_deref());
     }
 
     /// Where clips are saved from now on.
@@ -289,8 +335,12 @@ impl Player {
     pub(super) fn put_away(&mut self, ctx: &Context, path: PathBuf, next: Option<PathBuf>) {
         self.folder.leaves(&path);
         self.last_cut.take_if(|last| last.file == path);
-        if self.clip.as_ref().is_some_and(|c| c.path == path) {
-            self.peek.let_go();
+        // its picture may be being made just now
+        self.peek.let_go();
+        self.clips.ask_again();
+        self.start.ask_again();
+        let was_open = self.clip.as_ref().is_some_and(|c| c.path == path);
+        if was_open {
             let now = self.transport.now();
             match next {
                 // playing or paused, as it was
@@ -302,28 +352,51 @@ impl Player {
         self.ask(ctx, RECYCLING, move || {
             wait_until_free(&path);
             let recycled = shell::trash(&path);
-            Answer::Recycled(when, path, recycled)
+            Answer::Recycled(when, path, was_open, recycled)
         });
     }
 
-    /// In the order in which they were deleted, which isn't always the one in which they arrive.
-    fn keep_trashed(&mut self, when: Instant, trashed: Trashed) {
-        self.trashed.push((when, trashed));
-        self.trashed.sort_by_key(|(when, _)| *when);
+    /// A preset that was deleted. Nothing more is said about it unless it stays.
+    pub(super) fn recycle_preset(&mut self, ctx: &Context, file: PathBuf) {
+        self.ask(ctx, "Deleting", move || Answer::PresetGone(shell::trash(&file).map(drop)));
     }
 
-    /// The clip recycled last comes back, and is opened.
+    /// In the order in which they were deleted, which isn't always the one in which they arrive.
+    fn keep_trashed(&mut self, binned: Binned) {
+        self.trashed.push(binned);
+        self.trashed.sort_by_key(|binned| binned.when);
+    }
+
+    /// The clip recycled last comes back, and is opened if it was open.
     pub(super) fn undo_recycle(&mut self, ctx: &Context) {
         // the last one is still on its way there: it comes back as soon as it has arrived
         self.undo_next = self.is_recycling();
         if self.undo_next {
             return;
         }
-        let Some((when, trashed)) = self.trashed.pop() else { return };
+        let Some(binned) = self.trashed.pop() else { return };
         self.toast = None;
         self.ask(ctx, "Restoring", move || {
-            let restored = shell::restore(&trashed);
-            Answer::Restored(when, trashed, restored)
+            let restored = shell::restore(&binned.trashed);
+            Answer::Restored(binned, restored)
+        });
+    }
+
+    // Renaming
+
+    /// `name` is what it is to be called, without the extension.
+    pub(super) fn rename(&mut self, ctx: &Context, file: &Path, name: &str) {
+        let (old, new) = (file.to_path_buf(), panels::renamed(file, name));
+        if new == old {
+            return;
+        }
+        // whoever has it open here closes it first, and the open clip comes back under its new name
+        let (closed, wait) = channel();
+        self.let_go(old.clone(), closed);
+        self.ask(ctx, "Renaming", move || {
+            let _ = wait.recv();
+            let renamed = shell::rename(&old, &new);
+            Answer::Renamed(old, new, renamed)
         });
     }
 

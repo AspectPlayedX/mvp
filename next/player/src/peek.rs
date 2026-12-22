@@ -1,5 +1,5 @@
-//! Small pictures of any moment of any clip: above the pointer on the timeline, along the filmstrip while trimming and on
-//! the start screen. They come from a second, silent libmpv on a thread of its own. It starts with the first question and
+//! Small pictures of any moment of any clip: above the pointer on the timeline, along the filmstrip while trimming, on the
+//! start screen and in the list of clips. They come from a second, silent libmpv on a thread of its own. It starts with the first question and
 //! closes when nobody has asked for a while, so someone who only watches never pays for it.
 //!
 //! A replay's keyframes are seconds apart, but mpv jumps to one in some 15 ms, and takes 50 to 150 ms to decode on to the
@@ -29,6 +29,14 @@ const SLOW: [Duration; 2] = [Duration::from_millis(60), Duration::from_millis(20
 /// A file or a jump that takes longer than this is given up on.
 const PATIENCE: Duration = Duration::from_secs(4);
 
+/// What a picture is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum For {
+    Pointer,
+    Film,
+    Clips,
+}
+
 /// One small picture.
 pub struct Picture {
     pub path: PathBuf,
@@ -36,8 +44,7 @@ pub struct Picture {
     pub asked: f64,
     /// whether it is the very frame asked for, rather than the keyframe before
     pub exact: bool,
-    /// asked for by `hover` rather than `row`
-    pub hover: bool,
+    pub what: For,
     /// how long the clip is, 0 when unknown
     pub duration: f64,
     pub image: ColorImage,
@@ -59,13 +66,24 @@ struct Asked {
     hover_since: Option<Instant>,
     /// the one before, if its very frame is up: a pointer that rests asks again with every frame of the window
     answered: Option<Question>,
-    /// everything else, in order
-    queue: VecDeque<Question>,
+    /// everything else, in order: the filmstrip's, then those of clips
+    film: VecDeque<Question>,
+    clips: VecDeque<Question>,
     /// the worker must drop its file now, because it is about to be moved, replaced or deleted
     let_go: bool,
     /// the worker thread is alive and will look at this again
     running: bool,
     quit: bool,
+}
+
+impl Asked {
+    fn queue(&mut self, what: For) -> &mut VecDeque<Question> {
+        if what == For::Film { &mut self.film } else { &mut self.clips }
+    }
+
+    fn next_in_row(&mut self) -> Option<(Question, For)> {
+        [For::Film, For::Clips].into_iter().find_map(|what| Some((self.queue(what).pop_front()?, what)))
+    }
 }
 
 #[derive(Default)]
@@ -111,14 +129,14 @@ impl Peek {
         (asked.hover, asked.hover_since, asked.answered) = (None, None, None);
     }
 
-    /// Pictures for the filmstrip or the start screen, one after another: of which clip, from when, and whether it has to
-    /// be the exact frame. Replaces what was still waiting.
-    pub fn row(&self, wanted: impl IntoIterator<Item = (PathBuf, f64, bool)>, fit: [u32; 2]) {
+    /// Pictures for the filmstrip or a list of clips, one after another: of which clip, from when, and whether it has to be
+    /// the exact frame. Replaces what was still waiting there.
+    pub fn row(&self, what: For, wanted: impl IntoIterator<Item = (PathBuf, f64, bool)>, fit: [u32; 2]) {
         let queue: VecDeque<Question> = wanted.into_iter().map(|(path, at, exact)| Question { path, at, fit, exact }).collect();
         if queue.is_empty() {
-            self.desk.lock().queue.clear();
+            self.desk.lock().queue(what).clear();
         } else {
-            self.ask(|asked| asked.queue = queue);
+            self.ask(|asked| *asked.queue(what) = queue);
         }
     }
 
@@ -126,7 +144,8 @@ impl Peek {
     pub fn let_go(&self) {
         let mut asked = self.desk.lock();
         (asked.hover, asked.hover_since, asked.answered) = (None, None, None);
-        asked.queue.clear();
+        asked.film.clear();
+        asked.clips.clear();
         asked.let_go = true;
         self.desk.changed.notify_all();
     }
@@ -161,7 +180,7 @@ impl Drop for Peek {
 
 /// What the worker does next.
 enum Task {
-    Answer { question: Question, exact: bool, hover: bool },
+    Answer { question: Question, exact: bool, what: For },
     LetGo,
     Close,
 }
@@ -180,18 +199,18 @@ fn next_task(desk: &Desk, half_done: &Option<Question>) -> Task {
         let mut wait = LINGER.saturating_sub(idle_since.elapsed());
         if let Some(question) = asked.hover.clone() {
             if half_done.as_ref() != Some(&question) {
-                return Task::Answer { question, exact: false, hover: true };
+                return Task::Answer { question, exact: false, what: For::Pointer };
             }
             // the keyframe is up; the exact frame follows once the pointer rests
             let rested = asked.hover_since.map_or(REST, |t| t.elapsed());
             if rested >= REST {
                 (asked.answered, asked.hover_since) = (asked.hover.take(), None);
-                return Task::Answer { question, exact: true, hover: true };
+                return Task::Answer { question, exact: true, what: For::Pointer };
             }
             wait = REST - rested;
-        } else if let Some(question) = asked.queue.pop_front() {
+        } else if let Some((question, what)) = asked.next_in_row() {
             let exact = question.exact;
-            return Task::Answer { question, exact, hover: false };
+            return Task::Answer { question, exact, what };
         } else if wait.is_zero() {
             return Task::Close;
         }
@@ -204,7 +223,7 @@ fn work(desk: &Desk, tx: &Sender<Picture>, ctx: &Context) {
     let mut half_done = None;
     loop {
         match next_task(desk, &half_done) {
-            Task::Answer { question, exact, hover } => {
+            Task::Answer { question, exact, what } => {
                 if camera.is_none() {
                     camera = Camera::new();
                 }
@@ -212,11 +231,11 @@ fn work(desk: &Desk, tx: &Sender<Picture>, ctx: &Context) {
                     if let Some(Shot { at, duration, image }) = camera.shoot(&question, exact) {
                         // a jump to a keyframe can land right on the frame asked for
                         let exact = exact || (at - question.at).abs() < 0.01;
-                        let _ = tx.send(Picture { path: question.path.clone(), asked: question.at, exact, hover, duration, image });
+                        let _ = tx.send(Picture { path: question.path.clone(), asked: question.at, exact, what, duration, image });
                         ctx.request_repaint();
                     }
                 }
-                if hover {
+                if what == For::Pointer {
                     half_done = (!exact).then_some(question);
                 }
             }
@@ -230,7 +249,7 @@ fn work(desk: &Desk, tx: &Sender<Picture>, ctx: &Context) {
                 drop(camera.take());
                 let mut asked = desk.lock();
                 // a question may have come in while mpv was shutting down
-                if asked.quit || (asked.hover.is_none() && asked.queue.is_empty()) {
+                if asked.quit || (asked.hover.is_none() && asked.film.is_empty() && asked.clips.is_empty()) {
                     asked.running = false;
                     return;
                 }
@@ -455,16 +474,19 @@ mod tests {
         let question = |at| Question { path: "a.mp4".into(), at, fit: [256, 144], exact: true };
         {
             let mut asked = desk.lock();
-            asked.queue.push_back(question(1.0));
+            asked.clips.push_back(question(2.0));
+            asked.film.push_back(question(1.0));
             asked.hover = Some(question(5.0));
             asked.hover_since = Some(Instant::now());
         }
-        let Task::Answer { question: first, exact: false, hover: true } = next_task(&desk, &None) else { panic!("the keyframe first") };
+        let Task::Answer { question: first, exact: false, what: For::Pointer } = next_task(&desk, &None) else { panic!("the keyframe first") };
         assert_eq!(first.at, 5.0);
         // then, once the pointer has rested, the very frame
-        let Task::Answer { exact: true, hover: true, .. } = next_task(&desk, &Some(first)) else { panic!("the exact frame next") };
-        let Task::Answer { question: row, hover: false, .. } = next_task(&desk, &None) else { panic!("the row last") };
-        assert_eq!(row.at, 1.0);
+        let Task::Answer { exact: true, what: For::Pointer, .. } = next_task(&desk, &Some(first)) else { panic!("the exact frame next") };
+        for (at, row) in [(1.0, For::Film), (2.0, For::Clips)] {
+            let Task::Answer { question, what, .. } = next_task(&desk, &None) else { panic!("the rows last") };
+            assert_eq!((question.at, what), (at, row));
+        }
         desk.lock().quit = true;
         assert!(matches!(next_task(&desk, &None), Task::Close));
     }

@@ -64,7 +64,7 @@ fn sound_encoder(container: &str) -> (&'static str, u32) {
 }
 
 /// Every track, untouched when the container allows it and re-encoded when not.
-fn audio_arguments(info: &MediaInfo, container: &str) -> Vec<String> {
+pub(crate) fn audio_arguments(info: &MediaInfo, container: &str) -> Vec<String> {
     if info.audio.is_empty() {
         return vec!["-an".into()];
     }

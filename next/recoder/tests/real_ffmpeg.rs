@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use recoder::{
-    convert, count_tracks, cut, cut_file_name, find_tools, fit, grab_frame, keyframes, keyframes_near, list_encoders, plan_fit, probe, probe_hardware, Canceller, CodecKey, ConvertOptions,
-    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, ToolSource, Tools,
+    blur, blurred_frame, convert, count_tracks, cut, cut_file_name, find_tools, fit, grab_frame, keyframes, keyframes_near, list_encoders, plan_fit, probe, probe_hardware, upscale, BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions,
+    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, Reel, Scaler, ToolSource, Tools, UpscaleOptions, Way,
 };
 
 const DAMAGED: &str = "File is damaged or incomplete";
@@ -423,6 +423,60 @@ fn clips_from_phones_come_out_upright_everywhere() {
     assert!(far < 8.0, "the still is turned: {far}");
 }
 
+/// The small pictures of a whole clip, by every way there is on this computer.
+fn reeled(room: &Room, source: &Path) -> Vec<(Way, Reel, Vec<Vec<u8>>)> {
+    let info = room.probe(source);
+    let reel = Reel::plan(&info, &keyframes(&room.tools, source, &Canceller::default()), info.duration).unwrap();
+    let mut by_way = Vec::new();
+    for way in Way::ALL {
+        let mut pictures: Vec<Vec<u8>> = vec![Vec::new(); reel.count()];
+        // in two goes, as the player does
+        let half = reel.parts().div_ceil(2);
+        let read = [0..half, half..reel.parts()].into_iter().filter(|parts| !parts.is_empty()).try_for_each(|parts| reel.read(&room.tools, parts, way, &Canceller::default(), |i, picture| pictures[i] = picture.to_vec()));
+        match read {
+            Ok(()) => by_way.push((way, reel.clone(), pictures)),
+            Err(why) => eprintln!("skipped {way:?}: {why}"),
+        }
+    }
+    by_way
+}
+
+#[test]
+fn small_pictures_show_the_moment_they_stand_for() {
+    let Some(room) = Room::new("reel") else { return };
+    // a keyframe every 40 frames, and one clip that starts late on its own clock
+    let source = room.make("clip.mp4", &[&numbered("60", 9)], &h264("40"));
+    let late = room.folder.join("late.mkv");
+    assert!(room.ffmpeg().args(["-itsoffset", "1.4", "-i"]).arg(&source).args(["-c", "copy", "-copyts"]).arg(&late).status().unwrap().success());
+    for source in [source, late] {
+        for (way, reel, pictures) in reeled(&room, &source) {
+            assert_eq!(reel.size(), [320, 180], "{way:?}");
+            // the one that starts late says it is longer than it is
+            assert!(pictures.len() >= 90 && pictures[..90].iter().all(|p| p.len() == reel.bytes()), "{way:?} {}", source.display());
+            for (i, picture) in pictures[..90].iter().enumerate() {
+                let (shown, wanted) = (number(|x| picture[320 * 20 + x]), (reel.time(i) * 60.0).round() as u32);
+                assert!(shown.abs_diff(wanted) <= 2, "{way:?} {}: picture {i} is frame {shown} instead of {wanted}", source.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn small_pictures_stand_upright() {
+    let Some(room) = Room::new("reel-upright") else { return };
+    let sideways = room.make("sideways.mp4", &["testsrc2=s=640x360:r=30:d=3"], &h264("30"));
+    for degrees in ["90", "180", "270"] {
+        let source = room.folder.join(format!("phone{degrees}.mp4"));
+        assert!(room.ffmpeg().args(["-display_rotation:v:0", degrees, "-i"]).arg(&sideways).args(["-c", "copy"]).arg(&source).status().unwrap().success());
+        for (way, reel, pictures) in reeled(&room, &source) {
+            let [w, h] = reel.size().map(|n| n as usize);
+            let whole = room.frames(&source, (w, h));
+            let far = apart(&pictures[10][..w * h], &whole[30]);
+            assert!(far < 12.0, "{way:?} {degrees}: {far}");
+        }
+    }
+}
+
 /// White as HDR writes it is a middling grey for everybody who doesn't know.
 #[test]
 fn hdr_is_as_bright_as_it_was_meant() {
@@ -562,6 +616,135 @@ fn a_still_is_the_frame_on_screen() {
             assert_eq!(number(|x| picture.rgba[(320 * 20 + x) * 4 + 1]), want, "{name} at frame {at}");
         }
     }
+}
+
+fn larger(source: &Path, scaler: Scaler, codec: CodecKey) -> UpscaleOptions {
+    let (source, encoders) = (source.to_path_buf(), Vec::new());
+    UpscaleOptions { source, scaler, lines: 360, codec, hardware: false, encoders, shader: None, destination: None }
+}
+
+#[test]
+fn every_scaler_makes_the_same_picture_larger() {
+    let Some(room) = Room::new("upscale") else { return };
+    let source = room.make("a clip.mp4", &[&numbered("30", 1), "sine=f=440:d=1", "sine=f=880:d=1"], &h264("30"));
+    let numbers = room.numbers(&source);
+    // mpv's own form for these; it only passes the picture on
+    let shader = room.folder.join("some folder").join("FSRCNNX.glsl");
+    fs::create_dir_all(shader.parent().unwrap()).unwrap();
+    fs::write(&shader, "//!HOOK LUMA\n//!BIND HOOKED\n//!DESC nothing\nvec4 hook() {\n    return HOOKED_tex(HOOKED_pos);\n}\n").unwrap();
+    for (n, scaler) in Scaler::ALL.into_iter().enumerate() {
+        let codec = if n % 2 == 0 { CodecKey::H264 } else { CodecKey::H265 };
+        let options = UpscaleOptions { shader: Some(shader.clone()), ..larger(&source, scaler, codec) };
+        let done = upscale(&room.tools, &options, &Canceller::default(), &mut |_| {});
+        if scaler == Scaler::Fsrcnnx && done.is_err() {
+            eprintln!("skipped: no Vulkan, {done:?}");
+            continue;
+        }
+        let made = done.unwrap_or_else(|why| panic!("{scaler:?}: {why}"));
+        let video = made.video.clone().unwrap();
+        assert_eq!((video.width, video.height, made.audio.len()), (640, 360, 2), "{scaler:?}");
+        assert_eq!(room.numbers(&made.path), numbers, "{scaler:?}");
+        // as bright as it was: none of them may take one range for the other
+        let (before, after) = (&room.frames(&source, (320, 180))[10], &room.frames(&made.path, (320, 180))[10]);
+        assert!(apart(before, after) < 6.0, "{scaler:?} is {} off", apart(before, after));
+        assert_eq!(made.path.file_stem().unwrap(), if n == 0 { "a clip - Upscaled".into() } else { format!("a clip - Upscaled ({})", n + 1) }.as_str());
+    }
+    // what is as large already, or lacks its shader, is left alone
+    let options = larger(&source, Scaler::Point, CodecKey::H264);
+    let why = |options: UpscaleOptions| upscale(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(why(UpscaleOptions { lines: 180, ..options.clone() }), "Already 180p");
+    assert_eq!(why(UpscaleOptions { scaler: Scaler::Fsrcnnx, ..options }), "FSRCNNX shader not found");
+    assert!(room.files().iter().all(|name| !name.contains("-temp")));
+}
+
+/// Blur isn't part of the player: where it isn't installed there is nothing to try.
+fn engine() -> Option<BlurEngine> {
+    let engine = BlurEngine::find();
+    if engine.is_none() {
+        eprintln!("skipped: Blur isn't installed");
+    }
+    engine
+}
+
+fn blurry(source: &Path, config: BlurConfig) -> BlurOptions {
+    BlurOptions { source: source.to_path_buf(), config, destination: None, encoders: Vec::new() }
+}
+
+#[test]
+fn a_clip_is_blurred_with_its_sound() {
+    let (Some(room), Some(engine)) = (Room::new("blur"), engine()) else { return };
+    let source = room.make("Schnée 'n' ice.mp4", &["testsrc2=s=320x180:r=60:d=2", "sine=f=440:d=2", "sine=f=880:d=2"], &h264("60"));
+    let config = BlurConfig { interpolated_fps: "5x".into(), quality: 20, ..BlurConfig::default() };
+    let (mut fractions, mut pictures, cancel) = (Vec::new(), Vec::new(), Canceller::default());
+    let made = blur(&room.tools, &engine, &blurry(&source, config.clone()), &cancel, &mut |event| match event {
+        BlurEvent::Progress(done) => fractions.push(done),
+        BlurEvent::Picture(picture) => pictures.push(picture),
+    });
+    let made = made.unwrap();
+    let video = made.video.clone().unwrap();
+    assert_eq!((video.codec.as_str(), video.width, video.height, video.fps.round(), made.audio.len()), ("h264", 320, 180, 60.0, 2));
+    assert!((made.duration - 2.0).abs() < 0.1, "{}", made.duration);
+    assert_eq!(made.path.file_name().unwrap(), "Schnée 'n' ice - blur.mp4");
+    assert!(fractions.is_sorted() && fractions.iter().all(|f| (0.0..1.0).contains(f)));
+    assert!(!pictures.is_empty() && pictures.iter().all(|p| (p.width, p.height, p.rgba.len()) == (214, 120, 214 * 120 * 4)), "{} pictures", pictures.len());
+    let sharp = room.frames(&source, (320, 180));
+    let soft = room.frames(&made.path, (320, 180));
+    assert!(apart(&sharp[60], &soft[60]) > 0.5, "nothing was blurred");
+
+    // half as fast, at 30 frames a second, in another container
+    let slow = BlurConfig { timescale: true, output_timescale: 0.5, output_fps: 30, detailed_names: true, advanced: true, container: "mkv".into(), preview: false, ..config.clone() };
+    let slowed = blur(&room.tools, &engine, &blurry(&source, slow), &cancel, &mut |_| {}).unwrap();
+    assert!((slowed.duration - 4.0).abs() < 0.2, "{}", slowed.duration);
+    assert_eq!((slowed.video.unwrap().fps.round(), slowed.path.file_name().unwrap().to_str()), (30.0, Some("Schnée 'n' ice - blur ~ 30fps (5x, 1).mkv")));
+
+    // one picture of it, at the size asked for
+    let look = |at| blurred_frame(&room.tools, &engine, &config, &source, at, 90, &cancel).unwrap();
+    let (early, late) = (look(0.5), look(99.0));
+    assert_eq!((early.width, early.height, early.rgba.len()), (160, 90, 160 * 90 * 4));
+    assert!(early != late);
+
+    // what it can't do it says, and leaves nothing behind
+    let wrong = |config: BlurConfig| blur(&room.tools, &engine, &blurry(&source, config), &cancel, &mut |_| {}).unwrap_err();
+    assert_eq!(wrong(BlurConfig { interpolated_fps: "fast".into(), ..config.clone() }), "Interpolated fps isn't a number");
+    let nonsense = BlurConfig { advanced: true, manual_svp: true, super_string: "?".into(), smooth_string: "{}".into(), ..config.clone() };
+    eprintln!("a wrong manual string: {}", wrong(nonsense));
+    let nonsense = BlurConfig { advanced: true, custom_ffmpeg: "-c:v no_such_encoder".into(), ..config };
+    assert_eq!(wrong(nonsense), "This ffmpeg lacks the encoder");
+    assert_eq!(room.files().len(), 3, "{:?}", room.files());
+}
+
+#[test]
+fn a_frame_shows_what_the_settings_will_make_of_it() {
+    let (Some(room), Some(engine)) = (Room::new("blur-look"), engine()) else { return };
+    let cards = engine.rife_cards();
+    assert!(cards.iter().all(|(number, name)| *number >= 0 && !name.is_empty()), "{cards:?}");
+    let source = room.make("clip.mp4", &["testsrc2=s=640x360:r=60:d=2"], &h264("60"));
+    // both ways to make frames in between; RIFE only where a card for it was found
+    for method in ["svp", "rife"].into_iter().take(1 + usize::from(!cards.is_empty())) {
+        let config = BlurConfig { interpolated_fps: "2x".into(), method: method.into(), ..BlurConfig::default() };
+        let look = recoder::blurred_frame(&room.tools, &engine, &config, &source, 1.0, 180, &Canceller::default()).unwrap();
+        assert_eq!((look.width, look.height, look.rgba.len()), (320, 180, 320 * 180 * 4), "{method}");
+        assert!(look.rgba.chunks(4).any(|p| p[0] > 200) && look.rgba.chunks(4).any(|p| p[2] < 50), "{method}: a picture");
+    }
+    assert_eq!(room.files(), ["clip.mp4"]);
+}
+
+#[test]
+fn a_blur_stops_at_once() {
+    let (Some(room), Some(engine)) = (Room::new("blur-stop"), engine()) else { return };
+    let source = room.make("clip.mp4", &["testsrc2=s=1280x720:r=60:d=30"], &h264("60"));
+    let cancel = Canceller::default();
+    let stop = cancel.clone();
+    let mut since = None;
+    let result = blur(&room.tools, &engine, &blurry(&source, BlurConfig::default()), &cancel, &mut |event| {
+        if matches!(event, BlurEvent::Progress(done) if done > 0.0) && since.is_none() {
+            since = Some(Instant::now());
+            stop.cancel();
+        }
+    });
+    assert_eq!(result.unwrap_err(), "Cancelled");
+    assert!(since.unwrap().elapsed() < Duration::from_secs(3), "{:?}", since.unwrap().elapsed());
+    assert_eq!(room.files(), ["clip.mp4"]);
 }
 
 #[test]

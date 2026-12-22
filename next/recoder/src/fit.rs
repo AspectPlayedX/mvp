@@ -258,6 +258,11 @@ impl FitSource {
         FitSource { duration: seconds, size: (self.info.size as f64 * share) as u64, whole: false, ..self }
     }
 
+    /// Such a part once it has been cut out into a file of its own.
+    pub fn cut_out(self, seconds: f64) -> FitSource {
+        FitSource { whole: true, ..self.stretch(seconds) }
+    }
+
     pub fn plan(&self, target_bytes: u64, prefs: FitPrefs) -> FitPlan {
         let action = self.keep(target_bytes, prefs).unwrap_or_else(|| match self.encode(target_bytes, prefs) {
             Ok((encoding, _)) => FitAction::Encode(encoding),

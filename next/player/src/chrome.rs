@@ -19,6 +19,8 @@ const STRIP_GAP: f32 = 8.0;
 const LINE_GAP: f32 = 20.0;
 const SIDE: f32 = 16.0;
 const CAPTION: f32 = 46.0;
+/// Around the clip's name, which is a button.
+const NAME_PAD: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Press {
@@ -36,6 +38,10 @@ pub enum Press {
     Export,
     Copy,
     Cut,
+    /// to the start screen
+    Back,
+    /// the list of clips, by the clip's name
+    Clips,
 }
 
 /// How much detail the running time has: tenths when it stands still, which is when they can be read.
@@ -376,6 +382,12 @@ pub struct Title<'a> {
     pub name: &'a str,
     /// which clip of its folder it is
     pub place: Option<(usize, usize)>,
+    /// there is a clip, and a way back from it
+    pub open: bool,
+    /// the way back and the name can be pressed
+    pub live: bool,
+    /// the list of clips is out
+    pub listing: bool,
     pub active: bool,
     pub maximised: bool,
     /// not in fullscreen, nor when a dialog lies over them: the player's X would pass for the dialog's
@@ -399,27 +411,55 @@ pub fn maximise_button(strip: Rect) -> Rect {
     caption(strip, 1)
 }
 
-/// The name, and the window's own buttons.
+/// The way back, the name, and the window's own buttons.
 pub fn title(ui: &mut Ui, strip: Rect, title: &Title) -> Option<Press> {
+    let mut press = None;
     let buttons = if title.buttons { 3.0 * CAPTION } else { 0.0 };
-    let room = Rect::from_min_max(pos2(strip.left() + SIDE, strip.top()), pos2(title.until.min(strip.right() - buttons) - 12.0, strip.bottom()));
+    let sense = if title.live { Sense::click() } else { Sense::hover() };
+    let mut left = strip.left() + SIDE;
+    if title.open {
+        // right over Play
+        let rect = Rect::from_center_size(pos2(strip.left() + 24.0, strip.center().y), vec2(32.0, 28.0));
+        let back = ui.interact(rect, Id::unique("back"), sense);
+        back.widget_info(|| WidgetInfo::labeled(Role::Button, title.live, "Start screen"));
+        ui.painter().rect_filled(rect, 6.0, theme::veiled(ui, &back, 0.0, 12.0, 18.0));
+        icons::back(ui.painter(), rect.center(), T1);
+        theme::focus_ring(ui, &back, rect.shrink(2.0), 4.0);
+        if theme::tip(back, "Start screen", "").clicked() {
+            press = Some(Press::Back);
+        }
+        left = rect.right() + 4.0 + NAME_PAD;
+    }
+    let room = Rect::from_min_max(pos2(left, strip.top()), pos2(title.until.min(strip.right() - buttons) - 12.0 - NAME_PAD, strip.bottom()));
     if !title.name.is_empty() && room.width() > 24.0 {
         let place = title.place.map(|(n, of)| format!("{n} / {of}"));
         let small = theme::text(12.0);
         let taken = place.as_ref().map_or(0.0, |s| theme::figures_width(ui.painter(), s, &small) + 10.0);
         let place = place.filter(|_| room.width() > taken + 120.0);
-        let name = if place.is_some() { room.with_max_x(room.right() - taken) } else { room };
+        let taken = if place.is_some() { taken } else { 0.0 };
+        let name = room.with_max_x(room.right() - taken);
+        let wide = ui.painter().layout_no_wrap(title.name.to_owned(), theme::text(13.0), T1).size().x.min(name.width());
+        let whole = Rect::from_min_max(pos2(left - NAME_PAD, strip.center().y - 14.0), pos2(left + wide + taken + NAME_PAD, strip.center().y + 14.0));
+        let button = ui.interact(whole, Id::unique("clip-name"), sense);
+        button.widget_info(|| WidgetInfo::selected(Role::Button, title.live, title.listing, format!("Clips, {}", title.name)));
+        let rest = if title.listing { 14.0 } else { 0.0 };
+        ui.painter().rect_filled(whole, 6.0, theme::veiled(ui, &button, rest, rest + 10.0, rest + 14.0));
         // a hair of shadow, for a name that has to stand on snow; not dimmed with the window's buttons, for the same reason
         theme::fading_text(ui.painter(), name.translate(vec2(0.0, 1.0)), title.name, theme::text(13.0), theme::shade(35.0));
-        let width = theme::fading_text(ui.painter(), name, title.name, theme::text(13.0), T1);
+        theme::fading_text(ui.painter(), name, title.name, theme::text(13.0), T1);
         if let Some(place) = place {
-            theme::figures(ui.painter(), pos2(name.left() + width + 10.0, theme::beside(ui.painter(), strip.center().y)), &place, &small, T1);
+            theme::figures(ui.painter(), pos2(left + wide + 10.0, theme::beside(ui.painter(), strip.center().y)), &place, &small, T1);
+        }
+        theme::focus_ring(ui, &button, whole.shrink(2.0), 4.0);
+        // the list itself says what it is
+        let button = if title.listing { button } else { theme::tip(button, "Clips", "") };
+        if button.clicked() {
+            press = Some(Press::Clips);
         }
     }
     if !title.buttons {
-        return None;
+        return press;
     }
-    let mut press = None;
     let icon = |i: usize, p: &Painter, c: Pos2, color: Color32| match i {
         0 => icons::close(p, c, color),
         1 => icons::maximise(p, c, color, title.maximised),

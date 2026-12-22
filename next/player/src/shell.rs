@@ -27,9 +27,9 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILCreateFromPathW, ILFree, IShellItem,
-    SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, ShellExecuteExW, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_PATH_NOT_FOUND_SRC,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_PATH_NOT_FOUND_SRC,
     COPYENGINE_E_SHARING_VIOLATION_SRC, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI,
-    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+    SEE_MASK_NOASYNC, FOLDERID_Videos, KF_FLAG_DEFAULT, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -55,6 +55,36 @@ pub fn on_thread<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Se
         ctx.request_repaint();
     });
     answer
+}
+
+/// The user's Videos folder, wherever they have moved it.
+pub fn videos() -> Option<PathBuf> {
+    let known = || {
+        // SAFETY: the text is ours to free, and nobody else has it
+        unsafe {
+            let text = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
+            let path = OsString::from_wide(text.as_wide());
+            CoTaskMemFree(Some(text.0 as *const c_void));
+            Some(PathBuf::from(path))
+        }
+    };
+    let usual = || std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Videos"));
+    // a player under test must not find the clips of whoever sits here
+    if cfg!(any(test, feature = "robot")) { usual() } else { known().or_else(usual) }
+}
+
+/// Another name in the same folder. Never takes the place of what has that name already.
+pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
+    // the same file, when only capitals change
+    let same = old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase();
+    if !same && new.exists() {
+        return Err("The name is taken".into());
+    }
+    std::fs::rename(old, new).map_err(|e| match e.raw_os_error() {
+        Some(32) => "The file is in use".into(),
+        Some(5) => "No access".into(),
+        _ => e.to_string(),
+    })
 }
 
 /// COM on this thread, for as long as it is held.

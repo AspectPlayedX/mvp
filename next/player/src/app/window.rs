@@ -171,7 +171,8 @@ impl Player {
         if let Some(at) = at {
             let ours = !f.menu && !self.place.is_busy();
             let double = input::double_click(self.native.preferences().double_click);
-            if pressed && (strip.is_pointer_button_down_on() || strip.clicked()) && self.strip.press(f.now, at, ours, f.since_click, double) == Does::Double {
+            let on = |name: &str, at| ctx.read_response(Id::unique(name)).is_some_and(|r| r.enabled() && r.rect.contains(at));
+            if pressed && !on("back", at) && !on("clip-name", at) && (strip.is_pointer_button_down_on() || strip.clicked()) && self.strip.press(f.now, at, ours, f.since_click, double) == Does::Double {
                 if f.fullscreen {
                     self.toggle_fullscreen(&ctx, f);
                 } else {
@@ -182,8 +183,8 @@ impl Player {
                 self.strip.click(f.now, at);
             }
             let far = if f.fullscreen { TEAR_OFF } else { 0.0 };
-            // whoever pulls away from a button has thought better of it
-            let on_button = |from| self.has_buttons(f) && chrome::captions(rect).contains(from);
+            // whoever pulls away from a button has thought better of it; the clip's name is there to be pulled as well
+            let on_button = |from| (self.has_buttons(f) && chrome::captions(rect).contains(from)) || on("back", from);
             let pulled = from.is_some_and(|from| !on_button(from) && from.distance(at) >= far);
             if pulled && strip.dragged_by(PointerButton::Primary) && !self.place.is_busy() {
                 self.move_window(&ctx, f);

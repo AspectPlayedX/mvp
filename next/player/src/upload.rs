@@ -248,6 +248,16 @@ fn read(response: &mut Response) -> (u16, String) {
     (response.status().as_u16(), text.trim().to_string())
 }
 
+/// The text at an address, up to so many bytes of it. Blocks, but no longer than `patience`.
+pub fn get(url: &str, host: &str, patience: Duration, most: u64) -> Result<String, String> {
+    let mut response = agent(Some(patience)).get(url).call().map_err(|e| reason(&e, host))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("{host} error {status}"));
+    }
+    response.body_mut().with_config().limit(most).read_to_string().map_err(|e| reason(&e, host))
+}
+
 /// "Catbox: No files given", or just the number where the answer is a whole page.
 fn complaint(status: u16, text: &str, host: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim_end_matches('.');

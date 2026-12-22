@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use recoder::MediaInfo;
+
 use super::Player;
 use crate::mpv::{Choose, Kind, Track};
 use crate::scan::Scan;
@@ -90,6 +92,19 @@ impl Hearing {
         self.lock().again = None;
     }
 
+    /// What would be heard of a clip that isn't open, if it was opened now.
+    pub fn of(&self, info: &MediaInfo) -> Heard {
+        let track = |(i, a): (usize, &recoder::Audio)| Track { kind: Kind::Audio, id: i as i64 + 1, title: a.title.clone(), language: a.language.clone(), selected: i == 0 };
+        let tracks: Vec<Track> = info.audio.iter().enumerate().map(track).collect();
+        let tracks = audio(&tracks);
+        if tracks.is_empty() {
+            return Heard::default();
+        }
+        let usual = self.lock().usual(&tracks);
+        let places = if usual.is_empty() { vec![0] } else { usual.iter().map(|id| *id as usize - 1).collect() };
+        Heard { names: told(&tracks, &places), places }
+    }
+
     /// The answer for mpv's thread.
     pub fn choose(&self) -> Choose {
         let taste = self.clone();
@@ -141,6 +156,18 @@ pub fn names<'a>(tracks: impl Iterator<Item = &'a Track>) -> Vec<String> {
         if same(&names) > 1 { format!("{name} {}", same(&names[..i]) + 1) } else { name.clone() }
     };
     names.iter().enumerate().map(numbered).collect()
+}
+
+/// "Game + Mic", for the tracks at these places; None where there is only one to hear.
+fn told(tracks: &[&Track], places: &[usize]) -> Option<String> {
+    let names = names(tracks.iter().copied());
+    let heard = places.iter().filter_map(|i| names.get(*i).cloned()).collect::<Vec<_>>();
+    match heard.len() {
+        0 => None,
+        _ if names.len() < 2 => None,
+        1..=3 => Some(heard.join(" + ")),
+        n => Some(format!("{n} tracks")),
+    }
 }
 
 /// Parts of one recording rather than the same film in several languages?
@@ -232,16 +259,7 @@ impl Player {
 
     pub(super) fn heard_now(&self) -> Heard {
         let places = self.heard_places();
-        let state = self.transport.mpv.state();
-        let names = names(audio(&state.tracks).into_iter());
-        let heard = places.iter().filter_map(|i| names.get(*i).cloned()).collect::<Vec<_>>();
-        let names = match heard.len() {
-            0 => None,
-            _ if names.len() < 2 => None,
-            1..=3 => Some(heard.join(" + ")),
-            n => Some(format!("{n} tracks")),
-        };
-        Heard { places, names }
+        Heard { names: told(&audio(&self.transport.mpv.state().tracks), &places), places }
     }
 
     /// The tracks whose sound is worth reading: all of a recording, of a film just the one that is heard.
@@ -319,6 +337,27 @@ mod tests {
         (film[0].language, film[1].language, film[2].language) = ("eng".into(), "eng".into(), "deu".into());
         assert_eq!(offered(&film, &Taste::default()), ["Commentary (ENG)", "ENG", "DEU"]);
         assert!(Taste { together: true, ..Taste::default() }.usual(&audio(&film)).is_empty(), "never several languages at once");
+    }
+
+    #[test]
+    fn a_clip_that_is_not_open_would_sound_as_if_it_was() {
+        let info = |titles: &[&str]| {
+            let audio = |title: &&str| {
+                let mut audio = recoder::Audio::default();
+                audio.title = (*title).into();
+                audio
+            };
+            let mut info = MediaInfo::default();
+            info.audio = titles.iter().map(audio).collect();
+            info
+        };
+        let hearing = Hearing::new(true);
+        let of = |hearing: &Hearing, titles: &[&str]| hearing.of(&info(titles));
+        assert_eq!(of(&hearing, &["Game", "Mic"]), Heard { places: vec![0, 1], names: Some("Game + Mic".into()) });
+        assert_eq!(of(&hearing, &["0:all", "0:application"]), Heard { places: vec![0], names: Some("All".into()) });
+        assert_eq!([of(&hearing, &["Game"]), of(&hearing, &[])], [Heard::default(), Heard::default()]);
+        hearing.together(false);
+        assert_eq!(of(&hearing, &["Game", "Mic"]).places, [0]);
     }
 
     #[test]

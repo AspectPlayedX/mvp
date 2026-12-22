@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::epaint::{BandPoint, BandShape, RectShape};
 use eframe::egui::{
-    lerp, pos2, vec2, Color32, Context, CornerRadius, CursorIcon, Id, Painter, Pos2, Rangef, Rect, Response, Shape, Stroke, StrokeKind,
+    lerp, pos2, vec2, Color32, ColorImage, Context, CornerRadius, CursorIcon, Id, Painter, Pos2, Rangef, Rect, Response, Shape, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui,
 };
 
 use crate::clock::{clock, Detail};
 use crate::input::GROUND;
-use crate::peek::{Peek, Picture};
+use crate::peek::{For, Peek, Picture};
+use crate::reel::Preview;
 use crate::scan::Ridge;
 use crate::theme::{self, MARKER, T1};
 use crate::transport::Now;
@@ -28,7 +29,7 @@ pub const LONG: f64 = 180.0;
 const SPAN: f64 = 120.0;
 const HANDLE: f32 = 12.0;
 const RAIL: f32 = 3.0;
-/// The picture over the pointer fits in this, whichever way it lies.
+/// No more small pictures than this along the timeline, however wide the window is.
 const MOST_CELLS: usize = 40;
 
 #[derive(Clone, Copy)]
@@ -43,6 +44,8 @@ pub struct View<'a> {
     pub keyframes: &'a [f64],
     /// width over height
     pub shape: f32,
+    /// small pictures of all of it, as far as they have been read
+    pub preview: Option<&'a Preview>,
 }
 
 pub struct Place {
@@ -92,7 +95,8 @@ pub struct Timeline {
     hovered: bool,
     /// the pointer is over the line for the whole clip
     on_line: bool,
-    over: Option<TextureHandle>,
+    /// the picture over the pointer, and its number among the small ones if it is one of them
+    over: Option<(Option<usize>, TextureHandle)>,
     film: Vec<Still>,
     /// what the pictures were last asked for: the clip, seconds per cell, first and last cell
     film_for: Option<(PathBuf, f64, i64, i64)>,
@@ -140,6 +144,16 @@ impl Timeline {
         self.held.take().map(|_| self.origin)
     }
 
+    /// For a test: the moment under the pointer, and what stands for it.
+    #[cfg(feature = "robot")]
+    pub fn told_over(&self) -> String {
+        match &self.over {
+            None => "\"shown\": null".to_owned(),
+            Some((Some(number), _)) => format!("\"shown\": \"small {number}\""),
+            Some((None, texture)) => format!("\"shown\": \"large {:?}\"", texture.id()),
+        }
+    }
+
     /// The loudness is that of another track from now on.
     pub fn forget_ridge(&mut self) {
         self.drawn = None;
@@ -153,20 +167,30 @@ impl Timeline {
 
     /// A picture asked for here has arrived.
     pub fn take(&mut self, ctx: &Context, picture: Picture) {
-        let name = if picture.hover { "over" } else { "film" };
-        if picture.hover {
-            match &mut self.over {
-                Some(texture) => texture.set(picture.image, TextureOptions::LINEAR),
-                None => self.over = Some(ctx.load_texture(name, picture.image, TextureOptions::LINEAR)),
+        if picture.what == For::Pointer {
+            // one that comes too late would be a step back from a small one of the moment
+            if self.over.as_ref().is_none_or(|(number, _)| number.is_none()) {
+                self.put_over(ctx, None, picture.image);
             }
             return;
         }
         let now = ctx.input(|i| i.time);
-        let texture = ctx.load_texture(name, picture.image, TextureOptions::LINEAR);
+        let texture = ctx.load_texture("film", picture.image, TextureOptions::LINEAR);
         match self.film.iter_mut().find(|s| s.asked == picture.asked) {
             // the exact frame after its keyframe: no second fade
+            Some(still) if still.exact && !picture.exact => {}
             Some(still) => (still.texture, still.exact) = (texture, picture.exact),
             None => self.film.push(Still { asked: picture.asked, exact: picture.exact, landed: now, texture }),
+        }
+    }
+
+    fn put_over(&mut self, ctx: &Context, number: Option<usize>, image: ColorImage) {
+        match &mut self.over {
+            Some((shown, texture)) => {
+                *shown = number;
+                texture.set(image, TextureOptions::LINEAR);
+            }
+            None => self.over = Some((number, ctx.load_texture("over", image, TextureOptions::LINEAR))),
         }
     }
 
@@ -230,6 +254,9 @@ impl Timeline {
         self.hovered = response.hovered() || self.held.is_some();
         self.on_line = line.is_some_and(|line| line.hovered());
         let over = pointer.filter(|_| (response.hovered() || self.on_line) && self.held.is_none());
+        // the picture behind takes a moment to follow the playhead; the small one is there at once
+        let along = pointer.filter(|_| matches!(self.held, Some(Held::Playhead | Held::Whole)));
+        let on_line = self.on_line || matches!(self.held, Some(Held::Whole));
         let on_marker = match self.held {
             Some(Held::Marker { .. }) => true,
             Some(Held::Playhead | Held::Whole) => false,
@@ -256,11 +283,10 @@ impl Timeline {
         let scale = if matches!(self.held, Some(Held::Whole)) { self.scale(ui, &view, place) } else { scale };
         self.paint(ui, &view, place, &scale, peek);
         if duration > LONG && place.open > 0.0 {
-            let lit = self.on_line || matches!(self.held, Some(Held::Whole));
-            paint_whole(ui, &view, place, &whole, [scale.from, scale.to], lit);
+            paint_whole(ui, &view, place, &whole, [scale.from, scale.to], on_line);
         }
-        match over.filter(|_| !on_marker) {
-            Some(at) => self.show_moment(ui, &view, place, if self.on_line { &whole } else { &scale }, at.x, peek),
+        match over.or(along).filter(|_| !on_marker) {
+            Some(at) => self.show_moment(ui, &view, place, if on_line { &whole } else { &scale }, (at.x, on_line), peek),
             None => {
                 self.over = None;
                 peek.stop_hover();
@@ -417,6 +443,17 @@ impl Timeline {
         let last = last.min((view.now.duration / each).ceil() as i64 - 1).max(first);
         let middle = |i: i64| ((i as f64 + 0.5) * each).min(view.now.duration);
 
+        let now = ctx.input(|i| i.time);
+        if let Some(preview) = view.preview.filter(|_| view.trim.is_some()) {
+            for t in (first..=last).map(middle) {
+                if !self.film.iter().any(|s| s.asked == t && s.exact) {
+                    if let Some(image) = preview.at(t).and_then(|number| preview.image(number)) {
+                        self.film.retain(|s| s.asked != t);
+                        self.film.push(Still { asked: t, exact: true, landed: now, texture: ctx.load_texture("film", image, TextureOptions::LINEAR) });
+                    }
+                }
+            }
+        }
         let wanted = (view.path.to_path_buf(), each, first, last);
         // not while it is still closing in on its two minutes
         if full <= whole * 1.01 && view.trim.is_some() && self.film_for.as_ref() != Some(&wanted) {
@@ -426,7 +463,7 @@ impl Timeline {
             let exact = cells().filter(|t| !has(*t, true)).map(|t| (view.path.to_path_buf(), t, true));
             let px = p.pixels_per_point();
             let tall = (56.0 * px).ceil();
-            peek.row(quick.chain(exact), [(tall * view.shape.max(1.0)).ceil() as u32, tall as u32]);
+            peek.row(For::Film, quick.chain(exact).collect::<Vec<_>>(), [(tall * view.shape.max(1.0)).ceil() as u32, tall as u32]);
             self.film_for = Some(wanted);
             if self.film.len() > 200 {
                 let near = (scale.from + scale.to) / 2.0;
@@ -435,7 +472,6 @@ impl Timeline {
             }
         }
 
-        let now = ctx.input(|i| i.time);
         for i in first..=last {
             let t = middle(i);
             let away = |s: &Still| (s.asked - t).abs();
@@ -458,28 +494,53 @@ impl Timeline {
     }
 
     /// The line, the picture and the time over the pointer.
-    fn show_moment(&mut self, ui: &Ui, view: &View, place: &Place, scale: &Scale, x: f32, peek: &Peek) {
+    fn show_moment(&mut self, ui: &Ui, view: &View, place: &Place, scale: &Scale, (x, on_line): (f32, bool), peek: &Peek) {
         let (p, ctx) = (ui.painter(), ui.ctx());
         let px = 1.0 / ui.pixels_per_point();
         let x = ((x.clamp(scale.x.min, scale.x.max)) / px).round() * px;
         let t = scale.t(x).clamp(0.0, view.now.duration);
         let foot = lerp(place.rest.bottom()..=place.strip.bottom(), place.open);
         let top = if place.open > 0.5 { place.strip.top() } else { foot - HIGH };
-        let tick = if self.on_line { Rangef::point(place.whole.center().y).expand(6.0) } else { Rangef::new(top, foot) };
-        p.rect_filled(Rect::from_x_y_ranges(x..=x + px, tick), 0.0, theme::veil(70.0));
+        let held = self.held.is_some();
+        if !held {
+            let tick = if on_line { Rangef::point(place.whole.center().y).expand(6.0) } else { Rangef::new(top, foot) };
+            p.rect_filled(Rect::from_x_y_ranges(x..=x + px, tick), 0.0, theme::veil(70.0));
+        }
 
         let window = ctx.content_rect();
         let most = (window.width() / 8.0).clamp(160.0, 320.0);
         let most = vec2(most, 0.75 * most);
-        let fit = most * ui.pixels_per_point();
-        peek.hover(view.path, t, [fit.x as u32, fit.y as u32]);
-        let fine = view.now.duration < 60.0 || (view.trim.is_some() && !self.on_line);
+        let small = view.preview.and_then(|preview| {
+            preview.want(t);
+            Some((preview, preview.at(t)?))
+        });
+        match small {
+            Some((preview, number)) => {
+                peek.stop_hover();
+                if self.over.as_ref().is_none_or(|(shown, _)| *shown != Some(number)) {
+                    if let Some(image) = preview.image(number) {
+                        self.put_over(ctx, Some(number), image);
+                    }
+                }
+            }
+            // the picture behind is all there is to go by
+            None if held => {
+                self.over = None;
+                return peek.stop_hover();
+            }
+            None => {
+                self.over.iter_mut().for_each(|(number, _)| *number = None);
+                let fit = most * ui.pixels_per_point();
+                peek.hover(view.path, t, [fit.x as u32, fit.y as u32]);
+            }
+        }
+        let fine = view.now.duration < 60.0 || (view.trim.is_some() && !on_line);
         let time = clock(t, if fine { Detail::Tenths } else { Detail::Seconds });
-        let Some(texture) = &self.over else {
+        let Some((_, texture)) = &self.over else {
             return time_pill(p, ctx, pos2(x, top - 20.0), &time);
         };
-        let size = texture.resolution_vec2();
-        let size = size * (most.x / size.x).min(most.y / size.y);
+        // all of them at the same size, whatever they were read at
+        let size = if view.shape * most.y > most.x { vec2(most.x, most.x / view.shape) } else { vec2(most.y * view.shape, most.y) };
         let left = (x - size.x / 2.0).clamp(window.left() + 8.0, (window.right() - 8.0 - size.x).max(window.left() + 8.0));
         let rect = Rect::from_min_size(pos2((left / px).round() * px, ((top - 10.0 - size.y) / px).round() * px), size);
         if rect.top() < window.top() + 8.0 {

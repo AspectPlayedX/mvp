@@ -2,6 +2,7 @@
 //! Ported from shujaly's Recoder in their LosslessCut build (itself based on MUG // recoder).
 //! No dependencies: ffmpeg and ffprobe do the work, this crate decides how to call them.
 
+mod blur;
 mod colour;
 mod convert;
 mod cut;
@@ -15,18 +16,23 @@ mod loud;
 mod mp4;
 mod names;
 mod probe;
+mod reel;
 mod sound;
+mod upscale;
 
+pub use blur::{blur, blurred_frame, BlurConfig, BlurEngine, BlurEvent, BlurOptions, BLOCK_SIZES, SVP_ALGORITHMS, SVP_PRESETS, WEIGHTINGS};
 pub use convert::{convert, estimate_size, ConvertOptions, Event, Summary};
 pub use cut::{cut, cut_file_name, cut_probed, timestamp, Container, CutOptions};
 pub use ffmpeg::{find_tools, list_encoders, probe_hardware, HardwareResult, ToolSource, Tools};
 pub use fit::{fit, fit_file_name, plan_fit, probe_fit, Clarity, Encoding, FitAction, FitEvent, FitOptions, FitPlan, FitPrefs, FitSource, Fitted, FIT_FPS, FIT_HEIGHTS};
-pub use frame::{grab_frame, Picture};
+pub use frame::{grab_frame, grab_small_frame, Picture};
 pub use frames::{keyframes, keyframes_near, Keyframes};
 pub use job::{Canceller, OnCancel};
 pub use loud::{loudness, Loudness, MOST_TRACKS};
 pub use names::{file_name, unique_path, Scratch};
 pub use probe::{audio_codec, audio_extension, count_tracks, describe_file, probe, probe_until, Audio, Colour, MediaInfo, Tracks, Video};
+pub use reel::{Reel, Way};
+pub use upscale::{upscale, upscaled_size, Scaler, UpscaleOptions};
 
 use std::path::Path;
 

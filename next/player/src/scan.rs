@@ -35,7 +35,7 @@ impl Ridge {
             return None;
         }
         let floor = quiet.clamp(loud - 36.0, loud - 12.0);
-        // sound dies away rather than stopping, so a burst reads as one shape instead of a comb
+        // sound dies away rather than stopping, so a fight reads as one shape instead of a comb
         let fall = (-step as f32 / 0.12).exp();
         let mut held = 0.0_f32;
         let shape = |d: &f32| {
@@ -57,31 +57,6 @@ impl Ridge {
         let v: Vec<f32> = (0..count).map(loudest).collect();
         let near = |i: usize, by: isize| v[i.saturating_add_signed(by).min(v.len() - 1)];
         (0..v.len()).map(|i| (near(i, -1) + 2.0 * v[i] + near(i, 1)) / 4.0).collect()
-    }
-
-    /// A moment before the next (or previous) burst: where it gets loud after at least a second and a half of quiet.
-    pub fn burst(&self, from: f64, forward: bool) -> Option<f64> {
-        const LEAD: f64 = 1.0;
-        const REST: f64 = 1.5;
-        let mut quiet_since = Some(f64::MIN);
-        let mut bursts = Vec::new();
-        for (i, h) in self.heights.iter().enumerate() {
-            let t = i as f64 * self.step;
-            if *h >= 0.5 {
-                if quiet_since.is_some_and(|since| t - since >= REST) {
-                    bursts.push((t - LEAD).max(0.0));
-                }
-                quiet_since = None;
-            } else if *h < 0.35 && quiet_since.is_none() {
-                quiet_since = Some(t);
-            }
-        }
-        if forward {
-            bursts.into_iter().find(|t| *t > from + 0.25)
-        } else {
-            // twice in a row, a little apart, has to go on to the one before
-            bursts.into_iter().rev().find(|t| *t < from - 0.75)
-        }
     }
 }
 
@@ -168,7 +143,7 @@ mod tests {
         let v = ridge.columns(0.0, 30.0, 300);
         assert_eq!(v.len(), 300);
         assert!(v[50] < 0.05 && v[115] > 0.95 && v[180] < 0.05 && v[235] > 0.6 && v[290] < 0.05, "{v:?}");
-        // it dies away after the burst instead of stopping dead
+        // it dies away afterwards instead of stopping dead
         assert!(v[131] > v[133] && v[133] > v[136]);
     }
 
@@ -192,17 +167,5 @@ mod tests {
         assert_eq!(ridge.columns(59.9, 60.1, 100).len(), 100);
         assert_eq!(ridge.columns(-1.0, 400.0, 7).len(), 7);
         assert!(ridge.columns(0.0, 60.0, 0).is_empty());
-    }
-
-    #[test]
-    fn jumps_from_burst_to_burst() {
-        let ridge = Ridge::new(&power(&[(10.0, -48.0), (3.0, -14.0), (10.0, -45.0), (1.0, -16.0), (6.0, -50.0)]), 0.01).unwrap();
-        let near = |t: Option<f64>, want: f64| t.is_some_and(|t| (t - want).abs() < 0.05);
-        assert!(near(ridge.burst(0.0, true), 9.0));
-        assert!(near(ridge.burst(9.0, true), 22.0));
-        assert_eq!(ridge.burst(22.0, true), None);
-        assert!(near(ridge.burst(28.0, false), 22.0));
-        assert!(near(ridge.burst(22.3, false), 9.0), "pressed again right after landing, it goes on");
-        assert_eq!(ridge.burst(9.0, false), None);
     }
 }

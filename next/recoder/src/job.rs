@@ -1,8 +1,9 @@
 //! Running ffmpeg for minutes at a time: progress, cancelling, and never outliving the player.
 
 use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -296,11 +297,7 @@ pub(crate) const REPORT: [&str; 3] = ["-progress", "pipe:1", "-nostats"];
 /// Run ffmpeg to the end. `total` is the length of what it writes in seconds; `on_fraction` hears how much is done.
 /// The error is a few words for the screen, or "Cancelled".
 pub(crate) fn run_job(ffmpeg: &mut Command, total: f64, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<(), String> {
-    if cancel.is_cancelled() {
-        return Err(CANCELLED.into());
-    }
-    let mut child = spawn(ffmpeg.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| explain(&e.to_string()))?;
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (child, stdout, stderr) = start(ffmpeg, cancel)?;
     cancel.watch(child);
     #[cfg(windows)]
     let _running = leash::see_that_it_gets_a_turn(&cancel.child, std::time::Duration::from_secs(5));
@@ -312,16 +309,65 @@ pub(crate) fn run_job(ffmpeg: &mut Command, total: f64, cancel: &Canceller, on_f
         complaints
     });
     if let Some(stdout) = stdout {
-        each_line(stdout, |line| {
-            // despite the name, this is in microseconds
-            if let Some(us) = line.strip_prefix("out_time_ms=").and_then(|v| v.parse::<f64>().ok()) {
-                if total > 0.0 {
-                    on_fraction((us / 1_000_000.0 / total).clamp(0.0, 0.999));
-                }
+        each_line(stdout, |line| on_fraction_of(line, total, on_fraction));
+    }
+    over(cancel, &complaints.join().unwrap_or_default())
+}
+
+/// What `run_picturing` wants instead of `REPORT`: the other pipe is for the pictures.
+pub(crate) const REPORT_ASIDE: [&str; 3] = ["-progress", "pipe:2", "-nostats"];
+
+/// The same for a job that also writes raw pictures of so many `bytes` each to pipe:1, to be looked at while it runs.
+/// Pictures that come faster than they can be shown are left out.
+pub(crate) fn run_picturing(
+    ffmpeg: &mut Command,
+    total: f64,
+    cancel: &Canceller,
+    on_fraction: &mut dyn FnMut(f64),
+    bytes: usize,
+    on_picture: &mut dyn FnMut(Vec<u8>),
+) -> Result<(), String> {
+    let (child, stdout, stderr) = start(ffmpeg, cancel)?;
+    cancel.watch(child);
+    #[cfg(windows)]
+    let _running = leash::see_that_it_gets_a_turn(&cancel.child, std::time::Duration::from_secs(5));
+    let (tx, pictures) = channel();
+    let reading = thread::spawn(move || {
+        let Some(mut stdout) = stdout else { return };
+        let mut picture = vec![0; bytes.max(1)];
+        while stdout.read_exact(&mut picture).is_ok() {
+            let _ = tx.send(picture.clone());
+        }
+    });
+    let mut complaints = Complaints::default();
+    if let Some(stderr) = stderr {
+        each_line(stderr, |line| {
+            if !is_report(line) {
+                return complaints.add(line);
+            }
+            on_fraction_of(line, total, on_fraction);
+            if let Some(newest) = pictures.try_iter().last() {
+                on_picture(newest);
             }
         });
     }
-    let complaints = complaints.join().unwrap_or_default();
+    let _ = reading.join();
+    over(cancel, &complaints)
+}
+
+type Started = (Child, Option<ChildStdout>, Option<ChildStderr>);
+
+fn start(ffmpeg: &mut Command, cancel: &Canceller) -> Result<Started, String> {
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    let mut child = spawn(ffmpeg.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|e| explain(&e.to_string()))?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    Ok((child, stdout, stderr))
+}
+
+/// Wait for its end and say how it went.
+fn over(cancel: &Canceller, complaints: &Complaints) -> Result<(), String> {
     let code = cancel.finish();
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
@@ -330,6 +376,21 @@ pub(crate) fn run_job(ffmpeg: &mut Command, total: f64, cancel: &Canceller, on_f
         Some(0) => Ok(()),
         _ => Err(explain(&complaints.text())),
     }
+}
+
+fn on_fraction_of(line: &str, total: f64, on_fraction: &mut dyn FnMut(f64)) {
+    // despite the name, this is in microseconds
+    if let Some(us) = line.strip_prefix("out_time_ms=").and_then(|v| v.parse::<f64>().ok()) {
+        if total > 0.0 {
+            on_fraction((us / 1_000_000.0 / total).clamp(0.0, 0.999));
+        }
+    }
+}
+
+/// A line of `-progress`, and no complaint.
+fn is_report(line: &str) -> bool {
+    const KEYS: [&str; 11] = ["frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms", "out_time", "dup_frames", "drop_frames", "speed", "progress"];
+    line.split_once('=').is_some_and(|(key, _)| KEYS.contains(&key) || key.starts_with("stream_"))
 }
 
 pub(crate) const CANCELLED: &str = "Cancelled";
@@ -355,6 +416,12 @@ mod tests {
         // too late for the first call, so this one runs at once
         let _late = cancel.on_cancel(count(&calls));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tells_reports_from_complaints() {
+        assert!(["frame=12", "stream_0_0_q=28.0", "out_time=00:00:01.0", "progress=end"].into_iter().all(is_report));
+        assert!(!is_report("[libx264 @ 0x1] width not divisible") && !is_report("Unrecognized option 'x=1'"));
     }
 
     #[test]

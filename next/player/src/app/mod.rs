@@ -1,6 +1,8 @@
 //! The player itself: the open clip, what the person at the screen is doing with it, and what one frame of the window is
 //! made of. What only draws or only decides has a module of its own; here it is put together.
 
+mod browse;
+mod clips;
 mod dialogs;
 mod files;
 mod jobs;
@@ -20,7 +22,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, CursorIcon, Id, PointerButton, Pos2, Rect, Response, Ui, UiBuilder, Vec2, ViewportCommand};
-use recoder::{Canceller, Keyframes, Tools};
+use recoder::{Canceller, Keyframes, Reel, Tools};
 
 use crate::chrome::{self, Layout, Marks, Press};
 use crate::folder::Folder;
@@ -28,12 +30,12 @@ use crate::input::{self, Clicks, Does};
 use crate::later::Later;
 use crate::mpv::{self, Mpv, Started};
 use crate::native::{self, Native};
-use crate::peek::Peek;
+use crate::peek::{For, Peek};
 use crate::pick::Picker;
+use crate::reel::{self, Preview};
 use crate::scan::Scan;
 use crate::scene::{Scene, Wants};
 use crate::settings::{self, Settings};
-use crate::shell::Trashed;
 use crate::timeline::{self, Timeline};
 use crate::transport::{Now, Transport};
 use crate::trim::Trim;
@@ -51,6 +53,8 @@ const COME: f32 = 0.12;
 const GO: f32 = 0.24;
 /// The loudness is read this long after the first picture, so that it doesn't slow down the start.
 const SCAN_AFTER: Duration = Duration::from_millis(300);
+/// And the small pictures of a short clip are made after this long, which nobody who flips through a folder waits for.
+const PREVIEW_AFTER: Duration = Duration::from_millis(600);
 
 /// The window comes up with the first picture in it, unless that takes longer than this.
 const FIRST_PICTURE: Duration = Duration::from_millis(250);
@@ -82,6 +86,8 @@ struct Clip {
     /// what the dialogs want to know about it
     facts: Later<Result<panels::Facts, String>>,
     scan: Option<Scan>,
+    /// for the pointer on the timeline
+    preview: Option<Preview>,
     /// the audio tracks that are heard, by mpv's numbers; empty until it has opened
     heard: Vec<i64>,
     /// its audio tracks are parts of one recording
@@ -102,6 +108,7 @@ impl Clip {
             keyframes: Later::default(),
             facts: Later::default(),
             scan: None,
+            preview: None,
             heard: Vec::new(),
             recorded: false,
             picked: false,
@@ -112,7 +119,7 @@ impl Clip {
     fn let_go(&mut self) {
         self.reading.cancel();
         self.reading = Canceller::default();
-        (self.keyframes, self.facts, self.scan) = (Later::default(), Later::default(), None);
+        (self.keyframes, self.facts, self.scan, self.preview) = (Later::default(), Later::default(), None, None);
     }
 }
 
@@ -146,6 +153,8 @@ pub struct Player {
     peek: Peek,
     folder: Folder,
     timeline: Timeline,
+    /// the pointer is on the timeline or about to be
+    near_timeline: bool,
     wake: Wake,
     /// when anything was last clicked, before this frame
     clicked: f64,
@@ -205,12 +214,16 @@ pub struct Player {
     toast: Option<jobs::Toast>,
     pill: Option<jobs::Pill>,
     start: start::Start,
+    clips: clips::Clips,
+    about: menu::About,
+    /// another window is in use
+    away: bool,
     /// Windows' own dialog for a file or a folder
     picker: Picker<files::Purpose>,
     /// what other threads are finding out or doing
     asked: Vec<files::Asked>,
-    /// clips recycled since the start and when that was, for Ctrl+Z
-    trashed: Vec<(Instant, Trashed)>,
+    /// clips recycled since the start, for Ctrl+Z
+    trashed: Vec<files::Binned>,
     /// Ctrl+Z was pressed before Windows was done with the last one
     undo_next: bool,
     /// the file held over the window, and what dropping it would do
@@ -276,6 +289,7 @@ impl Player {
             peek: Peek::new(ctx),
             folder: Folder::default(),
             timeline: Timeline::default(),
+            near_timeline: false,
             wake: Wake::default(),
             clicked: f64::NEG_INFINITY,
             clicks: Clicks::default(),
@@ -313,6 +327,9 @@ impl Player {
             toast: None,
             pill: None,
             start: start::Start::default(),
+            clips: clips::Clips::default(),
+            about: menu::About::default(),
+            away: false,
             picker: Picker::default(),
             asked: Vec::new(),
             trashed: Vec::new(),
@@ -357,7 +374,11 @@ impl Player {
         self.past.clear();
         self.timeline.reset();
         self.peek.stop_hover();
-        self.peek.row([], [0, 0]);
+        self.peek.row(For::Film, [], [0, 0]);
+        if !self.clips.is_open() {
+            self.peek.row(For::Clips, [], [0, 0]);
+        }
+        self.start.rest();
         self.clip = Some(Clip::new(path));
         self.folder.read(ctx, path);
         if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -393,6 +414,7 @@ impl Player {
         self.timeline.reset();
         self.transport.close();
         self.clip = None;
+        self.clips.close();
         self.start.refresh();
     }
 
@@ -483,8 +505,12 @@ impl Player {
         self.work(ctx);
         self.look_into(ctx);
         for picture in self.peek.arrived().collect::<Vec<_>>() {
-            if self.start.wants(&picture) {
-                self.start.take(ctx, picture);
+            if picture.what == For::Clips {
+                if self.clips.is_open() {
+                    self.clips.take(ctx, picture);
+                } else if self.start.wants(&picture) {
+                    self.start.take(ctx, picture);
+                }
             } else if self.clip.as_ref().is_some_and(|c| c.path == picture.path) {
                 self.timeline.take(ctx, picture);
             }
@@ -518,7 +544,7 @@ impl Player {
 
     /// Find out about the clip what is going to be needed, each thing once and on a thread of its own.
     fn look_into(&mut self, ctx: &Context) {
-        self.other.poll();
+        self.hear_other();
         let (Some(clip), Some(tools)) = (&mut self.clip, self.tools.get()) else { return };
         clip.keyframes.poll();
         clip.facts.poll();
@@ -526,14 +552,21 @@ impl Player {
         if !now.loaded {
             return;
         }
-        if self.trim.is_some() {
+        let mut previewed = self.near_timeline && now.duration <= Reel::LONGEST;
+        if let Some(shown) = clip.shown.filter(|_| clip.preview.is_none() && now.duration <= reel::SHORT) {
+            match PREVIEW_AFTER.checked_sub(shown.elapsed()) {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => previewed = true,
+            }
+        }
+        if self.trim.is_some() || previewed {
             let (tools, path, cancel) = (tools.clone(), clip.path.clone(), clip.reading.clone());
             clip.keyframes.ask(ctx, move || recoder::keyframes(&tools, &path, &cancel));
         }
         // A recording that broke off doesn't say how long it is, and mpv only tells how far it has read. Most are Matroska
         let settled = clip.shown.is_some_and(|at| at.elapsed() >= SCAN_AFTER);
         let doubtful = self.transport.mpv.state().unsure || (settled && folder::is_matroska(&clip.path));
-        if self.trim.is_some() || self.panel.is_some() || doubtful || egui::Popup::is_any_open(ctx) {
+        if self.trim.is_some() || self.panel.is_some() || previewed || doubtful || egui::Popup::is_any_open(ctx) {
             let (tools, path, cancel) = (tools.clone(), clip.path.clone(), clip.reading.clone());
             clip.facts.ask(ctx, move || panels::Facts::read(&tools, &path, &cancel));
         }
@@ -546,6 +579,9 @@ impl Player {
                 return ctx.request_repaint();
             }
         }
+        if let (None, true, Some(Ok(facts)), Some(keyframes)) = (&clip.preview, previewed && now.duration > 0.0, clip.facts.get(), clip.keyframes.get()) {
+            clip.preview = Some(Preview::new(ctx, tools, facts.info(), keyframes, now.duration));
+        }
         match (&mut clip.scan, clip.shown) {
             (Some(scan), _) => {
                 if scan.poll() {
@@ -553,7 +589,8 @@ impl Player {
                     self.timeline.rise(ctx);
                 }
             }
-            (None, Some(shown)) => {
+            // without the ridge only for what it tells about a recording's tracks
+            (None, Some(shown)) if self.settings.spectrograph || clip.recorded => {
                 if let Some(wait) = SCAN_AFTER.checked_sub(shown.elapsed()) {
                     ctx.request_repaint_after(wait);
                 } else if now.duration > 0.0 {
@@ -564,7 +601,7 @@ impl Player {
                     }
                 }
             }
-            (None, None) => {}
+            (None, _) => {}
         }
     }
 
@@ -651,7 +688,8 @@ impl Player {
                 self.toggle_fullscreen(ctx, f);
             }
         }
-        if picture.clicked() && self.clicks.click(f.now, at) == Does::Click {
+        // beside the list of clips a click only closes that
+        if picture.clicked() && !self.clips.close() && self.clicks.click(f.now, at) == Does::Click {
             self.transport.click(f.now);
         }
     }
@@ -683,6 +721,8 @@ impl Player {
             Press::Export => self.export(ctx, now, f.now),
             Press::Copy => self.cut_and_copy(ctx, now, f.now),
             Press::Cut => self.cut(ctx, now, f.now),
+            Press::Back => self.close(),
+            Press::Clips => self.clips.toggle(),
         }
     }
 
@@ -745,13 +785,16 @@ impl Player {
         let view = timeline::View {
             path: &clip.path,
             now,
-            ridge: clip.scan.as_ref().and_then(|s| s.ridge.as_ref()),
+            ridge: clip.scan.as_ref().filter(|_| self.settings.spectrograph).and_then(|s| s.ridge.as_ref()),
             trim: self.trim,
             lead_in,
             // a cut that can start on any frame needs no keyframes to snap to
             keyframes: clip.keyframes.get().filter(|k| !(self.settings.exact_cut && k.exact_possible())).map_or(&[], |k| &k.times),
             shape: (size[0] / size[1].max(1.0)).clamp(0.3, 4.0) as f32,
+            preview: clip.preview.as_ref(),
         };
+        const NEAR: f32 = 60.0;
+        self.near_timeline = self.timeline.is_held() || f.pointer.is_some_and(|p| p.y > at.rest.top().min(at.strip.top()) - NEAR);
         let was_held = self.timeline.is_marker_held();
         let does = self.timeline.show(ui, &view, &timeline::Place { rest: at.rest, strip: at.strip, whole: at.whole, open, foot: f.window.bottom() }, &self.peek);
         if !was_held && self.timeline.is_marker_held() {
@@ -786,6 +829,10 @@ impl Player {
         let title = chrome::Title {
             name: self.clip.as_ref().map_or("", |c| c.name.as_str()),
             place,
+            open: self.clip.is_some(),
+            // under a dialog they are only there to be read
+            live: self.panel.is_none(),
+            listing: self.clips.is_open(),
             active: f.active,
             maximised: f.maximised,
             buttons: self.has_buttons(f),
@@ -871,6 +918,10 @@ impl eframe::App for Player {
         let f = Facts { menu: egui::Popup::is_any_open(&ctx), ..self.facts(&ctx, ui.max_rect()) };
         self.name_window(&ctx);
         self.take_drop(&ctx);
+        if std::mem::replace(&mut self.away, !f.active) && f.active {
+            // back from a game, for one: there may be new clips
+            self.look_again(&ctx);
+        }
         if !f.menu && self.panel.is_none() {
             self.keys(&ctx, &f);
         }
@@ -884,7 +935,7 @@ impl eframe::App for Player {
         let idle = self.clip.is_none() || self.error.is_some();
         self.wake.pointer(f.now, f.pointer, now.paused || now.ended);
         self.place.watch(&f, &mut self.wake);
-        let on_controls = [("row", 0.0), ("title-strip", 0.0), ("timeline", 0.0), ("whole-clip", 0.0)].iter().any(|(id, _)| ctx.read_response(Id::unique(*id)).is_some_and(|r| r.contains_pointer()));
+        let on_controls = ["row", "title-strip", "timeline", "whole-clip", "clip-list"].iter().any(|id| ctx.read_response(Id::unique(*id)).is_some_and(|r| r.contains_pointer()));
         // nothing but sound: no picture they could cover
         let blind = self.transport.is_settled() && !self.transport.mpv.state().pictured;
         let busy = on_controls || self.timeline.is_held() || f.menu || self.panel.is_some() || blind;
@@ -932,12 +983,15 @@ impl eframe::App for Player {
         }
         if idle {
             self.start_screen(ui, &f);
-        } else if now.loaded {
+        }
+        self.clip_list(ui, &f);
+        if !idle && now.loaded {
             held |= self.controls(ui, &f, up, alphas);
         }
         self.dim(ui, &f);
         self.title_strip(ui, &f, alphas[0]);
         self.context_menu(&ctx, &picture, &f);
+        self.clip_menu(&ctx, &f);
 
         if let Some(trim) = self.trim.filter(|t| t.anchor.is_some()) {
             let now = self.transport.now();

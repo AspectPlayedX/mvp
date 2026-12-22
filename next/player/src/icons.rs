@@ -131,6 +131,27 @@ pub fn file(p: &Painter, c: Pos2, color: Color32) {
     filled(p, c, color, &[(1.0, -7.0), (6.0, -2.0), (6.0 - 1.2 * line, -2.0), (1.0, 1.2 * line - 7.0)]);
 }
 
+/// A folder with its tab.
+pub fn folder(p: &Painter, c: Pos2, color: Color32) {
+    let c = sharp(p, c);
+    let outline = [(-7.0, -5.0), (-2.0, -5.0), (0.0, -3.0), (7.0, -3.0), (7.0, 6.0), (-7.0, 6.0)];
+    p.add(Shape::closed_line(outline.iter().map(|(x, y)| c + vec2(*x, *y)).collect(), Stroke::new(LINE, color)));
+}
+
+/// Out of a folder, into the one it is in.
+pub fn up(p: &Painter, c: Pos2, color: Color32) {
+    let c = sharp(p, c);
+    stroked(p, c, color, LINE, &[(0.0, 6.0), (0.0, -5.5)]);
+    stroked(p, c, color, LINE, &[(-5.0, -1.0), (0.0, -6.0), (5.0, -1.0)]);
+}
+
+/// More of it, in a list.
+pub fn dots(p: &Painter, c: Pos2, color: Color32) {
+    for x in [-5.0, 0.0, 5.0] {
+        p.circle_filled(c + vec2(x, 0.0), 1.5, color);
+    }
+}
+
 pub fn chevron(p: &Painter, c: Pos2, color: Color32) {
     stroked(p, c, color, LINE, &[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]);
 }
@@ -139,6 +160,13 @@ pub fn chevron(p: &Painter, c: Pos2, color: Color32) {
 pub fn arrow(p: &Painter, c: Pos2, color: Color32, back: bool) {
     let s = if back { -1.0 } else { 1.0 };
     stroked(p, c, color, LINE, &[(-2.0 * s, -4.0), (2.0 * s, 0.0), (-2.0 * s, 4.0)]);
+}
+
+/// Towards the left, with a shaft: back to where one came from.
+pub fn back(p: &Painter, c: Pos2, color: Color32) {
+    let c = sharp(p, c);
+    stroked(p, c, color, LINE, &[(-5.5, 0.0), (6.0, 0.0)]);
+    stroked(p, c, color, LINE, &[(-1.0, -5.0), (-6.0, 0.0), (-1.0, 5.0)]);
 }
 
 pub fn tick(p: &Painter, c: Pos2, color: Color32, width: f32) {
