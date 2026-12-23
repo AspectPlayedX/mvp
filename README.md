@@ -1,123 +1,220 @@
 <div align="center">
 
-<img src="next/scripts/mvp.svg" width="96" alt="Mvp logo">
+<img src="docs/readme/mvp.svg" alt="MVP logo" width="96" height="96">
 
-# Mvp
+# MVP
 
-**A minimal video player that also trims, shrinks and shares your clips.**
+**A minimal video player for Windows, Linux and macOS that also trims, shrinks and shares your clips.**
 
-Windows and Linux · Built in Rust on [libmpv](https://mpv.io) and [egui](https://github.com/emilk/egui)
+[![Release 1.0.0](https://img.shields.io/badge/release-1.0.0-f8d14f?style=for-the-badge&labelColor=17181b)](https://github.com/AspectPlayedX/mvp/releases/latest) [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-17181b?style=for-the-badge&labelColor=17181b&logo=rust&logoColor=white)](#build-from-source)
 
-[Features](#features) · [Install](#install) · [Shortcuts](#shortcuts) · [Full guide](next/README.md)
+[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square)](#download) [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-f7b733?style=flat-square&logo=linux&logoColor=black)](#download) [![macOS experimental](https://img.shields.io/badge/macOS-experimental-8e8e93?style=flat-square&logo=apple&logoColor=white)](#download) [![Plays with mpv](https://img.shields.io/badge/plays%20with-mpv-691f69?style=flat-square&logo=mpv&logoColor=white)](https://mpv.io) [![Cuts with FFmpeg](https://img.shields.io/badge/cuts%20with-FFmpeg-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org)
 
-<br>
+[**Download**](https://github.com/AspectPlayedX/mvp/releases/latest) · [Screenshots](#screenshots) · [Features](#features) · [Shortcuts](#shortcuts) · [Build from source](#build-from-source) · [Full guide](next/README.md) · [Report a bug](https://github.com/AspectPlayedX/mvp/issues/new)
 
-<img src="docs/player.webp" width="860" alt="A video playing in Mvp, with thin controls and the clip's loudness drawn in the seek bar">
+<img src="docs/readme/hero.webp" alt="MVP's start screen with folders and clips, and in front of it a clip being trimmed" width="100%">
 
 </div>
+
+## What is MVP?
+
+MVP is a video player for people who record clips. It opens on your latest recordings, plays them with mpv, and keeps the few edits a clip needs one right-click away: trim it, get it under an upload limit, crop it for a phone, or upload it and copy the link.
+
+It plays films too, with subtitles, several audio tracks and the place where you stopped. There is no account, no ads and no tracking, and your clips stay on your computer until you share one.
+
+## What it does
+
+| Watching | Making clips |
+| --- | --- |
+| A start screen with your latest clips, folders and favourites | Trim to the exact frame with hardly any re-encoding |
+| Look through a clip by moving the pointer across it | Fit a clip under 20, 50 or 100 MB at the best picture that fits |
+| Step frame by frame, as smoothly backwards as forwards | Crop to 1080 × 1920 with a frame you slide into place |
+| The clip's loudness drawn in the timeline | Motion blur with a live preview |
+| Films go on from where you left them | Merge clips, and set the volume of each audio track |
+| Subtitles in the font, size and colours you choose | Upload to Catbox or Litterbox and get a link |
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/readme/start.webp" alt="The start screen with folders above and clips grouped by day" width="100%"><br><sub>Start screen</sub></td>
+    <td align="center" width="50%"><img src="docs/readme/player.webp" alt="A clip playing, with thin controls and its loudness in the timeline" width="100%"><br><sub>Player</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/readme/trim.webp" alt="Trimming: a filmstrip with the kept part framed in yellow" width="100%"><br><sub>Trim</sub></td>
+    <td align="center"><img src="docs/readme/menu.webp" alt="The right-click menu over a clip" width="100%"><br><sub>Right-click menu</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/readme/fit.webp" alt="The Fit For Discord dialog" width="100%"><br><sub>Fit For Discord</sub></td>
+    <td align="center"><img src="docs/readme/vertical.webp" alt="The Vertical Crop dialog with its frame over the picture" width="100%"><br><sub>Vertical Crop</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>More screenshots</summary>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/readme/blur.webp" alt="The Blur dialog with its preview" width="100%"><br><sub>Blur</sub></td>
+    <td align="center" width="50%"><img src="docs/readme/merge.webp" alt="The Merge dialog with three clips in order" width="100%"><br><sub>Merge</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/readme/subtitles.webp" alt="Visual Options for subtitles, over a film" width="100%"><br><sub>Subtitles</sub></td>
+    <td align="center"><img src="docs/readme/settings.webp" alt="The settings with the glass look" width="100%"><br><sub>Settings</sub></td>
+  </tr>
+</table>
+
+</details>
+
+## Download
+
+| Platform | File | Needs |
+| --- | --- | --- |
+| Windows | `MVP-Setup.exe` | Windows 10 or 11, 64-bit. mpv and FFmpeg are included. |
+| Linux | `MVP-1.0.0-linux-x86_64.tar.gz` | A system as new as Ubuntu 24.04, X11 or Wayland, with mpv and FFmpeg installed |
+| macOS (experimental) | `MVP-1.0.0-macos-arm64.zip` | Apple silicon. mpv and FFmpeg are included. |
+
+Get the files from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). The Windows setup needs no administrator rights, lets you leave out tools you don't want, and comes with an uninstaller. It isn't code-signed yet, so SmartScreen may ask you to confirm the first start.
+
+<details>
+<summary>Installing on Linux</summary>
+
+| Distribution | What MVP needs |
+| --- | --- |
+| Ubuntu, Debian and derivatives | `sudo apt install libmpv2 ffmpeg xdg-utils` |
+| Fedora | [RPM Fusion](https://rpmfusion.org/Configuration), then `sudo dnf install --allowerasing mpv-libs ffmpeg xdg-utils` |
+| Arch | `sudo pacman -S --needed mpv ffmpeg xdg-utils` |
+| openSUSE | `sudo zypper install libmpv2 xdg-utils opi`, then `opi codecs` |
+
+Fedora and openSUSE ship FFmpeg without the H.264 and H.265 encoders that trimming needs, so there it comes from RPM Fusion and Packman.
+
+Then unpack MVP and run the installer. It installs for the current user only. `./install.sh --uninstall` removes it again and keeps your settings.
+
+```bash
+tar xf MVP-1.0.0-linux-x86_64.tar.gz
+cd MVP-1.0.0-linux-x86_64
+./install.sh
+```
+
+On Linux, clips can't be dragged out of the window, so use Copy instead. Encoding on the graphics card works with NVIDIA and Intel, but not with AMD.
+
+</details>
+
+<details>
+<summary>Opening it on macOS</summary>
+
+The app isn't notarised, so macOS refuses it at first. Open it once, then go to System Settings, Privacy & Security, and choose **Open Anyway**. The macOS version is new and has had far less testing than the others: please [report](https://github.com/AspectPlayedX/mvp/issues/new) what doesn't work.
+
+</details>
 
 ## Features
 
-### Trim without losing quality
+**Finding clips.** The start screen has two views. Recent shows the clips you made or watched last. The other shows one folder with everything in it, grouped by day, and searches its subfolders too. Star a clip to keep it among your favourites, drag it onto a folder to move it there or, on Windows, drag it out of the window into a chat or an editor. A deleted clip goes to the Recycle Bin, and <kbd>Ctrl</kbd> <kbd>Z</kbd> brings it back until you close the player.
 
-Press <kbd>T</kbd> at the start, <kbd>T</kbd> at the end and <kbd>Enter</kbd> to cut. The clip is copied, not re-encoded. For a start on the exact frame you marked, only the moment up to the next keyframe is encoded again.
+**Trimming.** Press <kbd>T</kbd> at the start, <kbd>T</kbd> at the end and <kbd>Enter</kbd> to cut. The picture is copied as it is, apart from a short piece at the edges that is encoded again so that the clip starts and ends where you marked.
 
-<div align="center">
-<img src="docs/trim.webp" width="860" alt="Trimming in Mvp: a filmstrip with the kept part framed in yellow">
-</div>
+**Fit For Discord.** Pick 20, 50 or 100 MB. MVP works out the resolution and frame rate that look best at that size, and shows both before it starts.
 
-### Find any clip fast
+**Sharing.** Upload to Catbox, which keeps a file for good, or to Litterbox, which deletes it after an hour, 12 hours, a day or three days. The link is copied for you. With the userhash of a Catbox account you can also delete an upload from the player.
 
-Recent clips, folders, favourites, search and sorting. Drag clips into a folder, or straight out of the window into a chat or an editor.
+**Editing.** Merge several clips into one video, cut a vertical video out of a wide one, or make a single audio track louder or quieter, for playback and everything you export. Re-encode turns whole files into H.265, H.264, AV1 or VP9, on the graphics card if it can.
 
-<div align="center">
-<img src="docs/start.webp" width="860" alt="The start screen of Mvp, with folders and clip thumbnails">
-</div>
+**Blur and upscaling.** Motion blur has every option of [Blur](https://github.com/f0e/blur), which has to be installed, and its preview follows the render. CTT Upscale enlarges a clip so that YouTube gives it a higher bitrate.
 
-### Get it ready to share
+**Films.** A film goes on from where you left it, with the same audio track and subtitles. Subtitle files beside a film are found by its name, others can be dropped on the window. In Visual Options you choose how subtitles look and see it on the line being spoken.
 
-<table>
-<tr>
-<td width="50%" align="center"><img src="docs/fit.webp" alt="The Fit For Discord dialog"><br><b>Fit For Discord</b><br>Under 20, 50 or 100 MB, at the best picture that fits</td>
-<td width="50%" align="center"><img src="docs/vertical.webp" alt="The Vertical Crop dialog"><br><b>Vertical Crop</b><br>Any 9:16 part of the picture, as 1080 × 1920</td>
-</tr>
-</table>
-
-### And in the right-click menu
-
-| | |
-|---|---|
-| **Share** | Upload to Catbox or Litterbox and get a link |
-| **Merge** | Join several clips, or parts of them, into one video |
-| **Re-encode** | H.265, H.264, AV1 or VP9, on the graphics card if it can |
-| **Blur** | Motion blur with a live preview, using [Blur](https://github.com/f0e/blur) |
-| **CTT Upscale** | Upscale for a higher bitrate on YouTube |
-| **Track Volume** | Make each audio track louder or quieter |
-
-## Install
-
-There is no ready-made download yet, so it is built from source with [Rust](https://rustup.rs).
-
-### Windows
-
-You need two things besides Rust:
-
-- **`libmpv-2.dll`**, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases)
-- **`ffmpeg.exe` and `ffprobe.exe`** on the PATH, for trimming and everything else that makes a file
-
-```powershell
-cd next
-cargo build --release -p player
-```
-
-Copy `libmpv-2.dll` into `next\target\release`, then:
-
-```powershell
-.\scripts\install.ps1
-```
-
-This adds it to the Start menu and opens Windows' Default Apps page, where you can make it your default player.
-
-To make one setup file for others, with libmpv and ffmpeg already in it, name the folder ffmpeg is in:
-
-```powershell
-.\scripts\pack.ps1 -Ffmpeg "C:\path\to\ffmpeg\bin"
-```
-
-It lands in `next\target\release\Mvp-Setup.exe`, needs no administrator, and comes with an uninstaller. Whoever runs it can leave out tools they don't want, or take only the player, without ffmpeg.
-
-### Linux
-
-Ubuntu 24.04 or newer, or anything as recent, on X11 or Wayland:
-
-```sh
-sudo apt install build-essential pkg-config libmpv-dev libssl-dev ffmpeg
-cd next
-cargo build --release -p player
-./scripts/install.sh
-```
+**Make it yours.** Choose glass or solid, how see-through the glass is, the size of the start screen and the menu, and the colour of the folders. With glass, the latest clip on the start screen lights it.
 
 ## Shortcuts
 
 | Playback | | Clips | |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Play or pause | <kbd>Space</kbd> | Mark start, then end | <kbd>T</kbd> |
-| Seek | <kbd>←</kbd> <kbd>→</kbd> | Cut | <kbd>Enter</kbd> |
-| Frame by frame | <kbd>,</kbd> <kbd>.</kbd> | Export | <kbd>E</kbd> |
+| Seek | <kbd>←</kbd> <kbd>→</kbd> | Cut what's marked | <kbd>Enter</kbd> |
+| Frame by frame | <kbd>,</kbd> <kbd>.</kbd> | Export what's marked | <kbd>E</kbd> |
 | Slower or faster | <kbd>J</kbd> <kbd>L</kbd> | Copy | <kbd>Ctrl</kbd> <kbd>C</kbd> |
-| Volume | <kbd>↑</kbd> <kbd>↓</kbd> | Previous or next | <kbd>Page Up</kbd> <kbd>Page Down</kbd> |
-| Mute | <kbd>M</kbd> | Recycle | <kbd>Delete</kbd> |
-| Fullscreen | <kbd>F</kbd> | Undo | <kbd>Ctrl</kbd> <kbd>Z</kbd> |
+| Volume | <kbd>↑</kbd> <kbd>↓</kbd> | Rename | <kbd>F2</kbd> |
+| Mute | <kbd>M</kbd> | Previous or next | <kbd>Page Up</kbd> <kbd>Page Down</kbd> |
+| Fullscreen | <kbd>F</kbd> | Recycle | <kbd>Delete</kbd> |
 
-Press <kbd>F1</kbd> in the player for all of them.
+Press <kbd>F1</kbd> in the player for more.
 
-## In this repository
+## FAQ
 
-Everything is in [`next/`](next): the player, the recoder that works on the clips, and the installer. The [full guide](next/README.md) says more about each, and how to run the tests.
+<details>
+<summary>Does trimming cost quality?</summary>
 
-<div align="center">
-<br>
+Hardly any. The clip is copied out of the file, not encoded again, except for the short piece between the frame you marked and the next keyframe, and in MKV files sometimes the last few frames. Turn off Exact Frame in the settings to copy those too: the clip then starts at the keyframe before your mark.
+</details>
 
-Made by [AspectPlayedX](https://github.com/AspectPlayedX) and [shujaly](https://github.com/shujaly)
+<details>
+<summary>Does it upload anything by itself?</summary>
 
-</div>
+No. A clip leaves your computer when you choose Share and press Upload.
+</details>
+
+<details>
+<summary>Which videos does it play?</summary>
+
+Whatever mpv plays, among them MP4, MKV, MOV, AVI and WebM.
+</details>
+
+<details>
+<summary>Can I have just the player?</summary>
+
+Yes. Choose Player Only in the Windows setup. It leaves out FFmpeg, trimming and every other tool except Track Volume, about 200 MB in all. The timeline then doesn't show the clip's loudness either. You can also leave out single tools, there or later in the settings.
+</details>
+
+## Build from source
+
+<details>
+<summary>Requirements and commands</summary>
+
+You need [Rust](https://rustup.rs) and Git. Everything is in [`next/`](next): the player, the recoder that works on the clips, and the setup program.
+
+**Windows.** You also need `libmpv-2.dll`, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases), and `ffmpeg.exe` and `ffprobe.exe` on the PATH.
+
+```powershell
+git clone https://github.com/AspectPlayedX/mvp.git
+cd mvp\next
+cargo build --release -p player
+copy "C:\path\to\libmpv-2.dll" target\release
+Set-ExecutionPolicy RemoteSigned -Scope Process -Force   # lets this window run the scripts
+.\scripts\install.ps1                                    # adds MVP to the Start menu
+.\scripts\pack.ps1 -Ffmpeg "C:\path\to\ffmpeg\bin"       # makes target\release\MVP-Setup.exe
+```
+
+**Linux**, here on Ubuntu 24.04:
+
+```bash
+sudo apt install git build-essential pkg-config libmpv-dev libssl-dev ffmpeg
+git clone https://github.com/AspectPlayedX/mvp.git
+cd mvp/next
+cargo build --release -p player
+./scripts/install.sh
+```
+
+Run the tests with `cargo test`. On Windows they need `libmpv-2.dll` in `target\debug` as well. The same tests run on every push, on Windows and Linux. The [full guide](next/README.md) has the details.
+
+</details>
+
+## Contributing
+
+Found a bug, or missing something? Open an [issue](https://github.com/AspectPlayedX/mvp/issues/new). For a clip that won't play or cut, say what recorded it.
+
+## Credits
+
+Made by [shujaly](https://github.com/shujaly) and [AspectPlayedX](https://github.com/AspectPlayedX).
+
+<details>
+<summary>Third-party projects</summary>
+
+- [mpv](https://mpv.io) plays the videos, and [FFmpeg](https://ffmpeg.org) cuts and encodes them.
+- The window is drawn with [egui](https://github.com/emilk/egui).
+- Motion blur is rendered by [Blur](https://github.com/f0e/blur).
+- CTT Upscale follows the [upscaler](https://ctt.cx/video/ffmpeg/upscaling/) of Couleur Tweak Tips and can use [FSRCNNX](https://github.com/igv/FSRCNN-TensorFlow).
+- Uploads go to [Catbox](https://catbox.moe) and [Litterbox](https://litterbox.catbox.moe).
+
+</details>
+
+MVP is an independent project and isn't affiliated with Discord, YouTube or any other service named here.

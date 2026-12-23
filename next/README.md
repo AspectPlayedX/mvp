@@ -7,7 +7,7 @@ What [Mvp](../README.md) does, and how to work on it. Installing it replaces the
 
 ## Running
 
-`libmpv-2.dll` goes next to the exe (see [Mvp](../README.md#install)). Cutting, sharing and the loudness in the seek bar need `ffmpeg.exe` and `ffprobe.exe`, next to the exe or on the PATH.
+`libmpv-2.dll` goes next to the exe (see [Mvp](../README.md#build-from-source)). Cutting, sharing and the loudness in the seek bar need `ffmpeg.exe` and `ffprobe.exe`, next to the exe or on the PATH.
 
 ```powershell
 cd next
