@@ -16,7 +16,7 @@ use std::time::Duration;
 use eframe::egui::{ColorImage, Context};
 use windows::core::{implement, w, Ref, Result as Answer, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, HGLOBAL, HWND,
+    GlobalFree, E_ABORT, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, HGLOBAL, HWND,
 };
 use windows::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, LCS_GM_IMAGES};
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH};
@@ -29,7 +29,7 @@ use windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILCreateFromPathW, ILFree, IShellItem,
     SHCreateItemFromParsingName, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_PATH_NOT_FOUND_SRC,
-    COPYENGINE_E_SHARING_VIOLATION_SRC, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI,
+    COPYENGINE_E_SHARING_VIOLATION_SRC, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SEE_MASK_FLAG_NO_UI, TSF_DELETE_RECYCLE_IF_POSSIBLE,
     SEE_MASK_NOASYNC, FOLDERID_Videos, KF_FLAG_DEFAULT, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -332,7 +332,7 @@ pub struct Trashed {
 }
 
 /// Moves a file to the Recycle Bin. Where there is none, on a network drive for example, Windows asks whether to delete the file
-/// for good; it is None if that is what happened. Nothing else may have the file open.
+/// for good; it is None if that is what happened. One whose path is too long for the bin stays. Nothing else may have the file open.
 pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     let file = std::path::absolute(file).map_err(|e| e.to_string())?;
     if file.is_dir() {
@@ -341,7 +341,11 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     }
     let _com = Apartment::enter();
     let seen = Rc::default();
-    let deleted = unsafe { delete(&file, Witness(Rc::clone(&seen))) }.map_err(|e| e.code()).and_then(|()| seen.take().unwrap_or(Ok(None)));
+    let long = file.as_os_str().encode_wide().count() >= 260;
+    let deleted = unsafe { delete(&file, Witness { seen: Rc::clone(&seen), long }) }.map_err(|e| e.code()).and_then(|()| seen.take().unwrap_or(Ok(None)));
+    if long && file.exists() && !matches!(deleted, Err(COPYENGINE_E_SHARING_VIOLATION_SRC)) {
+        return Err("Path Too Long To Recycle".into());
+    }
     let data = deleted.map_err(reason)?;
     if file.exists() {
         return Err("Cancelled".into());
@@ -402,7 +406,12 @@ fn reason(code: HRESULT) -> String {
 
 /// Is told how the deletion went, and what the file is called inside the bin.
 #[implement(IFileOperationProgressSink)]
-struct Witness(Rc<RefCell<Option<Result<Option<PathBuf>, HRESULT>>>>);
+struct Witness {
+    seen: Rc<RefCell<Option<Result<Option<PathBuf>, HRESULT>>>>,
+    /// Its path has more than 260 characters. Where Windows is set up for those, its bin still isn't, and it deletes such a file
+    /// for good without asking.
+    long: bool,
+}
 
 impl IFileOperationProgressSink_Impl for Witness_Impl {
     fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, code: HRESULT, item: Ref<IShellItem>) -> Answer<()> {
@@ -412,7 +421,7 @@ impl IFileOperationProgressSink_Impl for Witness_Impl {
             CoTaskMemFree(Some(name.0.cast()));
             Some(path)
         };
-        self.0.replace(Some(if code.is_ok() { Ok(item.as_ref().and_then(path)) } else { Err(code) }));
+        self.seen.replace(Some(if code.is_ok() { Ok(item.as_ref().and_then(path)) } else { Err(code) }));
         Ok(())
     }
 
@@ -440,8 +449,9 @@ impl IFileOperationProgressSink_Impl for Witness_Impl {
     fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Answer<()> {
         Ok(())
     }
-    fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Answer<()> {
-        Ok(())
+    fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> Answer<()> {
+        let recycles = flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0;
+        if self.long && !recycles { Err(E_ABORT.into()) } else { Ok(()) }
     }
     fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Answer<()> {
         Ok(())
@@ -535,16 +545,21 @@ mod tests {
     }
 
     #[test]
-    fn a_path_beyond_260_characters_goes_and_comes_back() {
+    fn a_path_beyond_260_characters_comes_back_or_stays() {
         let scratch = Scratch::new("long");
         let folder = (0..6).fold(scratch.0.clone(), |folder, i| folder.join(format!("{}{i}", "deeper ".repeat(7))));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("clip.mp4");
         assert!(file.as_os_str().len() > 300);
         std::fs::write(&file, "far away").unwrap();
-        let trashed = trash(&file).unwrap().unwrap();
-        assert!(!file.exists());
-        assert_eq!(restore(&trashed), Ok(()));
+        // it depends on how Windows is set up whether the bin takes it, but it is never gone for good
+        match trash(&file) {
+            Ok(trashed) => {
+                assert!(!file.exists());
+                assert_eq!(restore(&trashed.expect("in the bin")), Ok(()));
+            }
+            Err(why) => assert_eq!(why, "Path Too Long To Recycle"),
+        }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "far away");
     }
 
