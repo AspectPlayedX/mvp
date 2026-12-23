@@ -1,0 +1,59 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+# only the newest push of a branch is worth waiting for
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: next
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RECODER_TEST_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg/bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: next
+
+      - name: libmpv
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            gh release download -R shinchiro/mpv-winbuild-cmake -p 'mpv-dev-x86_64-2*.7z' -O mpv.7z
+            7z e -y mpv.7z libmpv-2.dll -otarget/debug
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential pkg-config libmpv-dev libssl-dev
+          fi
+
+      - name: ffmpeg
+        working-directory: .
+        run: |
+          mkdir ffmpeg
+          if [ "$RUNNER_OS" = Windows ]; then
+            gh release download latest -R BtbN/FFmpeg-Builds -p 'ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip' -O ffmpeg.zip
+            7z x -y ffmpeg.zip -ounpacked
+          else
+            gh release download latest -R BtbN/FFmpeg-Builds -p 'ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz' -O ffmpeg.tar.xz
+            mkdir unpacked && tar -xf ffmpeg.tar.xz -C unpacked
+          fi
+          mv unpacked/*/bin ffmpeg/bin
+
+      - run: cargo test --workspace --no-fail-fast
