@@ -8,6 +8,7 @@ use eframe::egui::{self, Context, EventFilter, FocusDirection, Key, Modifiers, P
 use super::files::Answer;
 use super::{dialogs::Panel, sound, Facts, Player};
 use crate::chrome::speed_text;
+use crate::features::Feature;
 use crate::folder;
 use crate::input::{fresh, fresh_with, repeated, repeated_with, wheel};
 use crate::mpv::Kind;
@@ -136,7 +137,7 @@ impl Player {
             if !self.ringed && pressed(Key::Enter) {
                 self.toggle_fullscreen(ctx, f);
             }
-            if pressed(Key::T) || pressed(Key::I) {
+            if self.settings.features.has(Feature::Trim) && (pressed(Key::T) || pressed(Key::I)) {
                 self.start_marking(&now, f.now);
             }
         }
@@ -387,7 +388,7 @@ impl Player {
                 self.copy_clip(ctx);
             }
         }
-        if fresh_with(ctx, Modifiers::CTRL | Modifiers::SHIFT, Key::C) {
+        if self.settings.features.has(Feature::Trim) && fresh_with(ctx, Modifiers::CTRL | Modifiers::SHIFT, Key::C) {
             self.copy_frame(ctx);
         }
     }

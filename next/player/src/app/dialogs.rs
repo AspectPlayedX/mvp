@@ -12,6 +12,7 @@ use super::sound::{self, Heard};
 use super::start::MOMENT;
 use super::{Clip, Facts, Player};
 use crate::cinema::Show;
+use crate::features::Feature;
 use crate::folder::Entry;
 use crate::input::fresh;
 use crate::later::Later;
@@ -48,6 +49,8 @@ pub enum Panel {
     Look(LookForm),
     Uploads,
     Settings,
+    /// which of them are there
+    Features,
     Shortcuts,
     /// None: it is a new folder
     Rename(RenameForm, Option<PathBuf>),
@@ -77,6 +80,7 @@ impl Panel {
             Panel::Look(_) => "look",
             Panel::Uploads => "uploads",
             Panel::Settings => "settings",
+            Panel::Features => "features",
             Panel::Shortcuts => "shortcuts",
             Panel::Rename(..) => "rename",
             Panel::Leaving => "leaving",
@@ -751,7 +755,7 @@ impl Player {
                 return false;
             }
             Panel::Settings => {
-                let missing = self.tools.get().is_some_and(|t| t.ffmpeg.is_none() || t.ffprobe.is_none());
+                let missing = self.settings.features.has(Feature::Trim) && self.tools.get().is_some_and(|t| t.ffmpeg.is_none() || t.ffprobe.is_none());
                 let together = self.settings.hear_all;
                 let menu = (self.settings.menu_size, self.settings.menu_follows);
                 let chosen = panels::settings(ui, &mut self.settings, missing);
@@ -765,6 +769,7 @@ impl Player {
                 match chosen {
                     Some(SettingsAction::Close) => return true,
                     Some(SettingsAction::Shortcuts) => *panel = Panel::Shortcuts,
+                    Some(SettingsAction::Features) => *panel = Panel::Features,
                     Some(SettingsAction::Folder) => self.pick_clip_folder(ctx),
                     // a player under test keeps to its own window
                     Some(SettingsAction::Default) if cfg!(all(windows, feature = "robot")) => self.tell("Opened"),
@@ -776,7 +781,8 @@ impl Player {
                 }
                 return false;
             }
-            Panel::Shortcuts => return panels::shortcuts(ui),
+            Panel::Features => return panels::features(ui, &mut self.settings.features),
+            Panel::Shortcuts => return panels::shortcuts(ui, self.settings.features),
             Panel::Rename(form, file) => match panels::rename(ui, form) {
                 None => return false,
                 Some(None) => {}

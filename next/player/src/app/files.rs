@@ -14,6 +14,7 @@ use super::jobs::Do;
 use super::picked::clips;
 use super::sound::Heard;
 use super::{Facts, Player};
+use crate::features::Feature;
 use crate::folder::{dir_name, Entry};
 use crate::library::rebased;
 use crate::shell::{self, Trashed, BIN, NOT_RECYCLED};
@@ -183,7 +184,7 @@ impl Player {
             Answer::Newest(Some(path)) => self.open(ctx, &path),
             Answer::Copied(path, heard, Ok(size)) => {
                 let text = format!("Copied · {}", recoder::human_size(size));
-                if size > self.settings.fit_mb * 1_000_000 {
+                if size > self.settings.fit_mb * 1_000_000 && self.settings.features.has(Feature::Fit) {
                     self.offer(text, vec![("Fit", Do::Fit(path, heard))]);
                 } else {
                     self.tell(text);

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use recoder::{CodecKey, Container, Scaler};
 
+use crate::features::Features;
 use crate::folder::Sort;
 use crate::subtitles::Look;
 use crate::upload::{self, Expiry, Host, Shared};
@@ -103,6 +104,8 @@ pub struct Settings {
     /// the seek bar rises where the clip is loud
     pub spectrograph: bool,
     pub subtitles: Look,
+    /// what is left out is in no menu
+    pub features: Features,
 
     /// lines this version makes nothing of, handed back as they came
     pub unknown: Vec<String>,
@@ -151,6 +154,7 @@ impl Default for Settings {
             show_hidden: false,
             spectrograph: true,
             subtitles: Look::default(),
+            features: Features::default(),
             unknown: Vec::new(),
         }
     }
@@ -236,6 +240,7 @@ impl Settings {
                 "sort_back" => s.sort_back = flag(s.sort_back),
                 "show_hidden" => s.show_hidden = flag(s.show_hidden),
                 "spectrograph" => s.spectrograph = flag(s.spectrograph),
+                "without" => s.features = Features::parse(value),
                 _ if key.starts_with("sub_") && s.subtitles.read(key, value) => {}
                 _ => s.unknown.push(line.into()),
             }
@@ -299,6 +304,7 @@ impl Settings {
             format!("sort_back={}", self.sort_back),
             format!("show_hidden={}", self.show_hidden),
             format!("spectrograph={}", self.spectrograph),
+            format!("without={}", self.features.without()),
         ];
         lines.extend(self.subtitles.lines());
         lines.extend(self.unknown.iter().cloned());
@@ -316,6 +322,14 @@ impl Settings {
             let _ = files.save_settings(self);
         }
     }
+}
+
+/// Writes down which features are left out, for a player that isn't running. False when that didn't work.
+pub fn leave_out(without: &str) -> bool {
+    move_in();
+    let features = Features::parse(without);
+    Settings { features, ..Settings::load() }.save();
+    Settings::load().features == features
 }
 
 /// What was shared so far, oldest first.
@@ -634,6 +648,7 @@ mod tests {
             blur_tied: false,
             blur_card: Some(1),
             subtitles: Look { font: "Comic Sans MS".into(), size: 150.0, ..Look::default() },
+            features: Features::parse("blur,trim"),
             unknown: vec!["later=1".into()],
         };
         assert!(Settings::parse(&s.to_text()) == s);

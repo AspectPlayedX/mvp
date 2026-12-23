@@ -2,8 +2,9 @@
 # version, and of this one under its earlier name. Windows does not let an app make itself the default: this lists Mvp under
 # Settings > Apps > Default apps and opens that page, where "Set default" finishes the job. -Update leaves that page closed.
 # -Desktop adds a shortcut there. The setup program (see pack.ps1) runs this one with its own files as -Source.
+# -PlayerOnly leaves ffmpeg out, and takes away what is there of it.
 # -Uninstall, which Settings > Apps > Installed apps runs, takes everything back except the user's settings.
-param([string]$Source, [switch]$Update, [switch]$Desktop, [switch]$Uninstall)
+param([string]$Source, [switch]$Update, [switch]$Desktop, [switch]$PlayerOnly, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 
 $name = 'Mvp'
@@ -14,7 +15,8 @@ $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.
 $onDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk"
 $shell = New-Object -ComObject WScript.Shell
 # what may be installed: the player with libmpv, and from the setup program its uninstaller and ffmpeg
-$ours = '(mvp\.exe|libmpv-2\.dll|uninstall\.exe|ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
+$ffmpeg = '(ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
+$ours = "(mvp\.exe|libmpv-2\.dll|uninstall\.exe|$ffmpeg)"
 
 $classes = 'HKCU:\Software\Classes'
 $progId = 'mvp.video'
@@ -83,10 +85,11 @@ if (-not $Source) { $Source = Join-Path $PSScriptRoot '..\target\release' }
 # an old one that runs can't be removed, and would write its settings where nobody looks any more
 if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -in $firstExe, $oldExe) { throw "$name is open. Close it first" }
 if (Test-Path -LiteralPath $oldOnDesktop) { $Desktop = $true }
-$files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$"
+$files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$" | Where-Object { -not $PlayerOnly -or $_.Name -notmatch "^$ffmpeg$" }
 if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
 foreach ($file in $files) { Install-File $file.FullName (Join-Path $dest $file.Name) }
 Install-File $PSCommandPath $script
+if ($PlayerOnly) { Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match "^$ffmpeg(\.\d+\.old|\.new)?$" | Remove-Item -Force }
 # those of a player that is still running go next time
 Get-ChildItem -LiteralPath $dest -File -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
 

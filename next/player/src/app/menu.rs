@@ -13,6 +13,7 @@ use eframe::egui::{
 use super::{dialogs::Panel, jobs::Do, picked, sound, Facts, Player};
 use crate::chrome::{speed_text, TITLE};
 use crate::clock::length;
+use crate::features::{Feature, Features};
 use crate::folder::Entry;
 use crate::icons::menu::{self as icon, Icon};
 use crate::input::{fresh, fresh_with};
@@ -215,8 +216,12 @@ impl Player {
             }
         };
         theme::menu_head(ui, &picked::clips(clips.len()), &recoder::human_size(clips.iter().map(|e| e.size).sum()));
-        item(ui, "Fit For Discord", "", false, Choice::FitAll);
-        item(ui, "Merge", "", false, Choice::MergeAll);
+        if self.settings.features.has(Feature::Fit) {
+            item(ui, "Fit For Discord", "", false, Choice::FitAll);
+        }
+        if self.settings.features.has(Feature::Merge) {
+            item(ui, "Merge", "", false, Choice::MergeAll);
+        }
         item(ui, "Favourite", "B", clips.iter().all(|e| self.library.is_starred(&e.path)), Choice::Favourite);
         menu_rule(ui);
         item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
@@ -274,8 +279,9 @@ impl Player {
             item(ui, "Play", "", false, Choice::Do(Do::Play(file.to_path_buf())));
             menu_rule(ui);
         }
-        on_the_clip(ui, &mut item);
-        menu_rule(ui);
+        if on_the_clip(ui, self.settings.features, &mut item) {
+            menu_rule(ui);
+        }
         item(ui, "Favourite", "B", self.library.is_starred(file), Choice::Favourite);
         item(ui, "Copy", "", false, Choice::Copy);
         item(ui, "Rename", "F2", false, Choice::Rename);
@@ -373,12 +379,18 @@ impl Player {
             theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN).show(ui, |ui| {
                 menu_list(ui, most, |ui| {
                     let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| drop(menu_row(ui, what.icon(on), name, key, on, true));
-                    item(ui, "Trim", "T", false, Choice::Trim);
-                    on_the_clip(ui, &mut item);
-                    menu_rule(ui);
+                    let with = self.settings.features;
+                    if with.has(Feature::Trim) {
+                        item(ui, "Trim", "T", false, Choice::Trim);
+                    }
+                    if on_the_clip(ui, with, &mut item) || with.has(Feature::Trim) {
+                        menu_rule(ui);
+                    }
                     item(ui, "Favourite", "B", false, Choice::Favourite);
                     item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
-                    item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+                    if with.has(Feature::Trim) {
+                        item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+                    }
                     item(ui, "Rename", "F2", false, Choice::Rename);
                     item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(PathBuf::new())));
                     item(ui, RECYCLE, "Delete", false, Choice::Recycle);
@@ -390,7 +402,9 @@ impl Player {
                     menu_rule(ui);
                     item(ui, "Open", "O", false, Choice::Open);
                     item(ui, "Newest Clip", "N", false, Choice::Newest);
-                    item(ui, "Uploads", "", false, Choice::Uploads);
+                    if with.has(Feature::Share) {
+                        item(ui, "Uploads", "", false, Choice::Uploads);
+                    }
                     item(ui, "Shortcuts", "F1", false, Choice::Shortcuts);
                     item(ui, "Settings", "", false, Choice::Settings);
                 });
@@ -414,7 +428,8 @@ impl Player {
         };
 
         let file = self.clip.as_ref().map(|c| c.path.clone());
-        let added = if self.pieces.is_empty() { String::new() } else { picked::clips(self.pieces.len()) };
+        let with = self.settings.features;
+        let added = if self.pieces.is_empty() || !with.has(Feature::Merge) { String::new() } else { picked::clips(self.pieces.len()) };
         if self.clip.is_none() && !added.is_empty() {
             item(ui, "Merge", &added, false, Choice::Merge);
             menu_rule(ui);
@@ -426,7 +441,7 @@ impl Player {
             ui.add_space(4.0);
             let top = ui.cursor().min;
             theme::menu_note(ui, "Selection Only", &self.trim.map_or(String::new(), |t| length(t.length())));
-            on_the_clip(ui, &mut item);
+            on_the_clip(ui, with, &mut item);
             item(ui, "Loop Selection", "", self.settings.loop_playback, Choice::LoopSelection);
             // in the colour of the marks: these are about what lies between them
             let group = Rect::from_min_max(top, pos2(top.x + ui.min_rect().width(), ui.min_rect().bottom()));
@@ -438,15 +453,21 @@ impl Player {
             }
             menu_rule(ui);
         } else if now.loaded {
-            item(ui, "Trim", "T", false, Choice::Trim);
-            on_the_clip(ui, &mut item);
+            if with.has(Feature::Trim) {
+                item(ui, "Trim", "T", false, Choice::Trim);
+            }
+            let any = on_the_clip(ui, with, &mut item);
             if !added.is_empty() {
                 item(ui, "Merge", &added, false, Choice::Merge);
             }
-            menu_rule(ui);
+            if any || with.has(Feature::Trim) {
+                menu_rule(ui);
+            }
             item(ui, "Favourite", "B", file.as_ref().is_some_and(|file| self.library.is_starred(file)), Choice::Favourite);
             item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
-            item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+            if with.has(Feature::Trim) {
+                item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+            }
         }
         if let Some(file) = file.filter(|_| !trimming && (now.loaded || self.error.is_some())) {
             item(ui, "Rename", "F2", false, Choice::Rename);
@@ -458,7 +479,9 @@ impl Player {
                     menu_list(ui, most, |ui| {
                         item(ui, "Play", "", false, Choice::Do(Do::Play(last.file.clone())));
                         item(ui, "Copy", "", false, Choice::Do(Do::Copy(last.file.clone(), last.heard.clone())));
-                        item(ui, "Fit For Discord", "", false, Choice::Do(Do::Fit(last.file.clone(), last.heard.clone())));
+                        if with.has(Feature::Fit) {
+                            item(ui, "Fit For Discord", "", false, Choice::Do(Do::Fit(last.file.clone(), last.heard.clone())));
+                        }
                         item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(last.file.clone())));
                         item(ui, "Finish", "", false, Choice::Do(Do::Finish { source: last.source.clone(), cut: last.file.clone() }));
                     })
@@ -477,7 +500,7 @@ impl Player {
             let heard = self.clip.as_ref().map(|c| c.heard.clone()).unwrap_or_default();
             let audio = self.audio_choices();
             let set = file_levels(self);
-            if audio.len() == 1 {
+            if audio.len() == 1 && with.has(Feature::Volume) {
                 item(ui, "Track Volume", "", set, Choice::TrackVolume);
             }
             if audio.len() > 1 {
@@ -488,8 +511,10 @@ impl Player {
                             let name = choice.name.clone();
                             item(ui, &name, "", choice.tracks == heard, Choice::Hear(choice));
                         }
-                        menu_rule(ui);
-                        item(ui, "Track Volume", "", set, Choice::TrackVolume);
+                        if with.has(Feature::Volume) {
+                            menu_rule(ui);
+                            item(ui, "Track Volume", "", set, Choice::TrackVolume);
+                        }
                     })
                 });
             }
@@ -533,7 +558,10 @@ impl Player {
         if self.clip.is_some() || self.start.has_clips() {
             item(ui, "Newest Clip", if trimming { "" } else { "N" }, false, Choice::Newest);
         }
-        item(ui, "Uploads", "", false, Choice::Uploads);
+        // what went up can still be taken down
+        if with.has(Feature::Share) || !self.shared.is_empty() {
+            item(ui, "Uploads", "", false, Choice::Uploads);
+        }
         item(ui, "Shortcuts", "F1", false, Choice::Shortcuts);
         item(ui, "Settings", "", false, Choice::Settings);
         choice
@@ -597,13 +625,21 @@ fn file_levels(player: &Player) -> bool {
     player.clip.as_ref().is_some_and(|clip| !player.hearing.levels(&clip.path).is_empty())
 }
 
-/// What can be made of the clip, or of the part of it that is marked.
-fn on_the_clip(ui: &mut Ui, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) {
-    item(ui, "Fit For Discord", "", false, Choice::Fit);
-    item(ui, "Blur", "", false, Choice::Blur);
-    item(ui, "CTT Upscale", "", false, Choice::Upscale);
-    item(ui, "Vertical Crop", "", false, Choice::Vertical);
-    item(ui, "Share", "", false, Choice::Share);
-    item(ui, "Re-encode", "", false, Choice::Recode);
-    item(ui, "Add To Merge", "", false, Choice::AddToMerge);
+/// What can be made of the clip, or of the part of it that is marked. False when nothing of that is wanted.
+fn on_the_clip(ui: &mut Ui, with: Features, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) -> bool {
+    let all = [
+        (Feature::Fit, "Fit For Discord", Choice::Fit),
+        (Feature::Blur, "Blur", Choice::Blur),
+        (Feature::Upscale, "CTT Upscale", Choice::Upscale),
+        (Feature::Vertical, "Vertical Crop", Choice::Vertical),
+        (Feature::Share, "Share", Choice::Share),
+        (Feature::Recode, "Re-encode", Choice::Recode),
+        (Feature::Merge, "Add To Merge", Choice::AddToMerge),
+    ];
+    let mut any = false;
+    for (_, name, what) in all.into_iter().filter(|(feature, ..)| with.has(*feature)) {
+        item(ui, name, "", false, what);
+        any = true;
+    }
+    any
 }

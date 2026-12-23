@@ -10,7 +10,7 @@ try { cargo build --release -p player -p setup; if ($LASTEXITCODE) { throw 'The 
 
 $files = @('mvp.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $release $_) })
 $files += 'ffmpeg.exe', 'ffprobe.exe' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Ffmpeg $_) }
-# keep in step with $ours in install.ps1
+# keep in step with $ffmpeg in install.ps1
 $files += Get-ChildItem -LiteralPath $Ffmpeg -File | Where-Object Name -Match '^(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll$'
 $files += Get-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1')
 

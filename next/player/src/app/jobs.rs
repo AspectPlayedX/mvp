@@ -14,6 +14,7 @@ use super::picked::clips;
 use super::sound::Heard;
 use super::{files, Facts, Player};
 use crate::clock::{clock, length, Detail};
+use crate::features::Feature;
 use crate::input::GROUND;
 use crate::native::{self, Progress};
 use crate::panels::Render;
@@ -500,7 +501,7 @@ impl Player {
         let mut cut = panels::quick_cut(&source, trim.start, trim.end, &self.settings);
         cut.keyframes = self.keyframes_of(&source);
         let (mut steps, heard) = (vec![Step::Cut(cut)], self.heard_now());
-        if copy {
+        if copy && self.settings.features.has(Feature::Fit) {
             // a resolution chosen for some other clip would shrink this one even where it is small enough
             let prefs = recoder::FitPrefs { fast: self.settings.fit_fast, ..Default::default() };
             steps.push(Step::Fit { target_bytes: self.settings.fit_mb * 1_000_000, prefs, heard: heard.places.clone() });
@@ -652,7 +653,7 @@ impl Player {
                     self.end_trim();
                 }
                 // what was shrunk to be copied has one track, with everything in it
-                let heard = if copy { Heard::default() } else { heard };
+                let heard = if copy && self.settings.features.has(Feature::Fit) { Heard::default() } else { heard };
                 self.last_cut = Some(LastCut { file: made.file.clone(), source: source.clone(), heard: heard.clone() });
                 if copy {
                     return self.copy_file(ctx, made.file, heard);
@@ -660,7 +661,7 @@ impl Player {
                 let long = if made.length > 0.0 { made.length } else { trim.length() };
                 let text = format!("Saved {} · {}", length(long), recoder::human_size(made.size));
                 let mut actions = vec![("Copy", Do::Copy(made.file.clone(), heard.clone()))];
-                if made.size > self.settings.fit_mb * 1_000_000 {
+                if made.size > self.settings.fit_mb * 1_000_000 && self.settings.features.has(Feature::Fit) {
                     actions.insert(0, ("Fit", Do::Fit(made.file.clone(), heard)));
                 }
                 actions.push(("Finish", Do::Finish { source, cut: made.file }));

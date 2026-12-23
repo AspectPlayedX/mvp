@@ -11,6 +11,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
 
+use crate::features::{Feature, Features, TOOLS};
 use crate::pack::Pack;
 use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3};
 use crate::{icons, mark};
@@ -21,7 +22,7 @@ const PLAYER: &str = "mvp.exe";
 const UNINSTALL: &str = "uninstall.exe";
 const SCRIPT: &str = "install.ps1";
 
-const SIZE: egui::Vec2 = vec2(560.0, 344.0);
+const SIZE: egui::Vec2 = vec2(560.0, 364.0);
 const TITLE: f32 = 36.0;
 const CAPTION: f32 = 46.0;
 const SIDE: f32 = 32.0;
@@ -36,6 +37,16 @@ enum Stage {
     Failed(String),
 }
 
+/// How much of the player is wanted.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Everything,
+    /// what is ticked
+    Choose,
+    /// without ffmpeg, and all that needs it
+    PlayerOnly,
+}
+
 struct Setup {
     stage: Arc<Mutex<Stage>>,
     removing: bool,
@@ -43,6 +54,11 @@ struct Setup {
     update: bool,
     /// what it takes up, for the line under the name
     size: u64,
+    /// how much of that is only needed for the tools
+    tools: u64,
+    kind: Kind,
+    /// for `Kind::Choose`
+    features: Features,
     desktop: bool,
 }
 
@@ -55,10 +71,20 @@ pub fn run() -> eframe::Result {
     let removing = me.file_name().is_some_and(|name| name.eq_ignore_ascii_case(UNINSTALL));
     // a folder that is somebody's current one can't be deleted
     let _ = std::env::set_current_dir(std::env::temp_dir());
-    let (stage, size) = match Pack::open(&me) {
-        Ok(pack) => (Stage::Ready, pack.size()),
-        Err(_) if removing => (Stage::Ready, 0),
-        Err(e) => (Stage::Failed(e.to_string()), 0),
+    // all that is packed but the player, libmpv and the script belongs to ffmpeg
+    let is_tool = |name: &str| ![PLAYER, "libmpv-2.dll", SCRIPT].contains(&name);
+    let (stage, size, tools) = match Pack::open(&me) {
+        Ok(pack) => (Stage::Ready, pack.size(), pack.size_of(is_tool)),
+        Err(_) if removing => (Stage::Ready, 0, 0),
+        Err(e) => (Stage::Failed(e.to_string()), 0, 0),
+    };
+    // what was chosen before, here or in the player's settings, is chosen again
+    let settings = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(NAME).join("settings.txt");
+    let before = Features::in_settings(&fs::read_to_string(settings).unwrap_or_default());
+    let (kind, features) = match before {
+        _ if !before.has(Feature::Trim) => (Kind::PlayerOnly, Features::default()),
+        _ if before == Features::default() => (Kind::Everything, before),
+        _ => (Kind::Choose, before),
     };
     let (edge, cut) = mark::SIZES[7];
     let viewport = egui::ViewportBuilder::default()
@@ -69,7 +95,7 @@ pub fn run() -> eframe::Result {
         .with_maximize_button(false)
         .with_decorations(false);
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    let setup = Setup { stage: Arc::new(Mutex::new(stage)), removing, update: folder().join(PLAYER).is_file() || folder().with_file_name("mvp-next").join("mvp-next.exe").is_file(), size, desktop: false };
+    let setup = Setup { stage: Arc::new(Mutex::new(stage)), removing, update: folder().join(PLAYER).is_file() || folder().with_file_name("mvp-next").join("mvp-next.exe").is_file(), size, tools, kind, features, desktop: false };
     eframe::run_native(
         &format!("{NAME} Setup"),
         options,
@@ -117,7 +143,16 @@ fn complaint(said: &str) -> String {
     if text.is_empty() { "Windows refused a change".into() } else { text }
 }
 
-fn install(desktop: bool, progress: impl Fn(f32)) -> Result<(), String> {
+/// A player that runs would write its settings over the new ones, and keeps its files from being removed.
+fn expect_closed() -> Result<(), String> {
+    const SHARING_VIOLATION: i32 = 32;
+    // a program that runs can't be written to
+    let open = fs::OpenOptions::new().write(true).open(folder().join(PLAYER)).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION));
+    if open { Err(format!("{NAME} is open. Close it first")) } else { Ok(()) }
+}
+
+fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<(), String> {
+    expect_closed()?;
     let mut pack = std::env::current_exe().and_then(|me| Pack::open(&me)).map_err(|e| e.to_string())?;
     let staging = std::env::temp_dir().join(format!("mvp-setup-{}", std::process::id()));
     let unpacked = (|| -> io::Result<()> {
@@ -131,19 +166,19 @@ fn install(desktop: bool, progress: impl Fn(f32)) -> Result<(), String> {
         let source = staging.to_string_lossy();
         let mut arguments = vec!["-Source", &source, "-Update"];
         arguments.extend(desktop.then_some("-Desktop"));
-        script(&staging.join(SCRIPT), &arguments)
+        arguments.extend((!features.has(Feature::Trim)).then_some("-PlayerOnly"));
+        script(&staging.join(SCRIPT), &arguments)?;
+        // the player knows best how to write that down
+        let kept = Command::new(folder().join(PLAYER)).args(["--without", &features.without()]).status();
+        if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, but the choice of features wasn't saved".into()) }
     });
     let _ = fs::remove_dir_all(&staging);
     done
 }
 
 fn uninstall() -> Result<(), String> {
-    const SHARING_VIOLATION: i32 = 32;
+    expect_closed()?;
     let dir = folder();
-    // a program that runs can't be written to
-    if fs::OpenOptions::new().write(true).open(dir.join(PLAYER)).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION)) {
-        return Err(format!("{NAME} is open. Close it first"));
-    }
     // This one can't be deleted either, but it can be moved, on the same drive. Windows clears that folder now and then.
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let inside = me.parent() == Some(&dir);
@@ -161,13 +196,18 @@ fn uninstall() -> Result<(), String> {
 impl Setup {
     fn start(&self, ctx: &Context) {
         let (stage, ctx, removing, desktop) = (Arc::clone(&self.stage), ctx.clone(), self.removing, self.desktop);
+        let features = match self.kind {
+            Kind::Everything => Features::default(),
+            Kind::Choose => self.features,
+            Kind::PlayerOnly => Features::player_only(),
+        };
         let tell = move |now: Stage| {
             *stage.lock().unwrap() = now;
             ctx.request_repaint();
         };
         tell(Stage::Working(0.0));
         thread::spawn(move || {
-            let done = if removing { uninstall() } else { install(desktop, |part| tell(Stage::Working(part))) };
+            let done = if removing { uninstall() } else { install(desktop, features, |part| tell(Stage::Working(part))) };
             tell(done.map_or_else(Stage::Failed, |()| Stage::Done));
         });
     }
@@ -176,6 +216,7 @@ impl Setup {
     fn line(&self, stage: &Stage) -> (String, Color32) {
         let said = match (stage, self.removing) {
             (Stage::Failed(why), _) => return (why.clone(), ERROR),
+            (Stage::Ready, false) if self.kind == Kind::PlayerOnly => format!("No Trimming, No Tools · {} MB", (self.size - self.tools) / 1_000_000),
             (Stage::Ready, false) if self.update => "Ready To Update · Your Settings Stay".into(),
             (Stage::Ready, false) => format!("A Minimal Video Player · {} MB", self.size / 1_000_000),
             (Stage::Ready, true) => "Uninstall? Your Clips And Settings Stay".into(),
@@ -223,10 +264,20 @@ impl eframe::App for Setup {
         };
         // pieces of 16 MB would jump; taking something away needs no counting
         let part = if part == 0.0 { 0.0 } else { ctx.animate_value_with_time(Id::unique("part"), part, 0.35) };
-        let bar = Rect::from_min_max(pos2(window.left() + SIDE, 210.0), pos2(window.right() - SIDE, 252.0));
-        ridge(ui.painter(), bar, part, working && !self.removing, stage == Stage::Done && !self.removing);
-        let response = ui.interact(bar, Id::unique("bar"), Sense::hover());
-        response.widget_info(|| WidgetInfo::slider(true, f64::from(part) * 100.0, &line));
+        let bar = Rect::from_min_max(pos2(window.left() + SIDE, 238.0), pos2(window.right() - SIDE, 280.0));
+        let choosing = stage == Stage::Ready && !self.removing;
+        if choosing {
+            let kinds = Rect::from_min_max(pos2(bar.left(), 194.0), pos2(bar.right(), 226.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().scope_id(Id::unique("kinds")).max_rect(kinds));
+            theme::segmented(&mut ui, &mut self.kind, &[(Kind::Everything, "Everything"), (Kind::Choose, "Choose"), (Kind::PlayerOnly, "Player Only")]);
+        }
+        if choosing && self.kind == Kind::Choose {
+            self.ticks(ui, bar);
+        } else {
+            ridge(ui.painter(), bar, part, working && !self.removing, stage == Stage::Done && !self.removing);
+            let response = ui.interact(bar, Id::unique("bar"), Sense::hover());
+            response.widget_info(|| WidgetInfo::slider(true, f64::from(part) * 100.0, &line));
+        }
 
         let row = Rect::from_min_max(pos2(window.left() + SIDE, window.bottom() - 60.0), pos2(window.right() - SIDE, window.bottom() - 28.0));
         self.row(ui, row, &stage, part);
@@ -237,6 +288,20 @@ impl eframe::App for Setup {
 }
 
 impl Setup {
+    /// The tools, in the place of the bar: two rows of four.
+    fn ticks(&mut self, ui: &mut Ui, place: Rect) {
+        let size = vec2(place.width() / 4.0, 24.0);
+        for (i, (feature, name)) in TOOLS.into_iter().enumerate() {
+            let at = place.min + vec2((i % 4) as f32 * size.x, (i / 4) as f32 * (size.y + 4.0) - 2.0);
+            let mut ui = ui.new_child(egui::UiBuilder::new().scope_id(Id::unique(name)).max_rect(Rect::from_min_size(at, size)));
+            ui.spacing_mut().interact_size.y = size.y;
+            let mut on = self.features.has(feature);
+            if theme::check(&mut ui, &mut on, name).changed() {
+                self.features.set(feature, on);
+            }
+        }
+    }
+
     /// What there is to do, from the right; a choice or how far it is on the left.
     fn row(&mut self, ui: &mut Ui, row: Rect, stage: &Stage, part: f32) {
         let ctx = ui.ctx().clone();

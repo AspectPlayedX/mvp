@@ -109,6 +109,12 @@ Both are in the right-click menu, next to Fit For Discord, Share and Re-encode. 
 - **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\Mvp\blur`, readable by Blur itself.
 - **CTT Upscale** does what the upscaler of [Couleur Tweak Tips](https://ctt.cx/video/ffmpeg/upscaling/) does, for a higher bitrate on YouTube. FSRCNNX needs a shader, which the dialog downloads from [its GitHub page](https://github.com/igv/FSRCNN-TensorFlow).
 
+## Leaving things out
+
+The setup program asks how much of Mvp is wanted: **Everything**; **Choose**, to leave out Fit For Discord, Blur, CTT Upscale, Vertical Crop, Share, Re-encode, Merge or Track Volume; or **Player Only**, which has none of them but Track Volume, no trimming and no Copy Frame, and comes without ffmpeg, some 200 MB less.
+
+What is left out is in no menu and has no key. The same list is under `Features` in the settings, so any of it can be brought back; from Player Only it takes the setup program, for ffmpeg. The choice is the line `without=` in `settings.txt`, and `mvp.exe --without blur,fit` writes it down.
+
 ## Tests
 
 ```powershell

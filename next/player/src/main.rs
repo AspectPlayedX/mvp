@@ -13,6 +13,7 @@ mod clock;
 mod desktop;
 #[cfg_attr(not(windows), path = "linux/drag.rs")]
 mod drag;
+mod features;
 mod ffi;
 mod folder;
 #[cfg_attr(not(windows), path = "linux/fonts.rs")]
@@ -69,6 +70,12 @@ pub const VIDEO_EXTENSIONS: [&str; 17] = [
 ];
 
 fn main() -> eframe::Result {
+    // --without blur,fit: how the setup program passes on what was chosen there
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|first| first == "--without") {
+        let kept = settings::leave_out(&arguments.next().unwrap_or_default().to_string_lossy());
+        std::process::exit(if kept { 0 } else { 1 });
+    }
     app::go_first(true);
     let file = std::env::args_os().nth(1).map(|file| instance::full_path(Path::new(&file)));
     // a folder stands for its first video

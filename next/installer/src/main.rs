@@ -5,6 +5,9 @@
 #![cfg_attr(not(windows), allow(unused))]
 
 #[cfg(windows)]
+#[path = "../../player/src/features.rs"]
+mod features;
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../player/src/icons.rs"]
 mod icons;

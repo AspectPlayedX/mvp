@@ -310,6 +310,7 @@ impl super::Player {
             Some("look") => self.show_look(),
             Some("uploads") => self.panel = Some(super::dialogs::Panel::Uploads),
             Some("settings") => self.panel = Some(super::dialogs::Panel::Settings),
+            Some("features") => self.panel = Some(super::dialogs::Panel::Features),
             _ => {}
         }
         let Some(robot) = self.robot.as_ref().filter(|_| curious) else { return };

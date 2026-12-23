@@ -84,7 +84,7 @@ To make one setup file for others, with libmpv and ffmpeg already in it, name th
 .\scripts\pack.ps1 -Ffmpeg "C:\path\to\ffmpeg\bin"
 ```
 
-It lands in `next\target\release\Mvp-Setup.exe`, needs no administrator, and comes with an uninstaller.
+It lands in `next\target\release\Mvp-Setup.exe`, needs no administrator, and comes with an uninstaller. Whoever runs it can leave out tools they don't want, or take only the player, without ffmpeg.
 
 ### Linux
 

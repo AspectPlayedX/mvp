@@ -115,7 +115,12 @@ impl Pack {
 
     /// How much the files take up once they are installed.
     pub fn size(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        self.size_of(|_| true)
+    }
+
+    /// The same for some of them, by their names.
+    pub fn size_of(&self, which: impl Fn(&str) -> bool) -> u64 {
+        self.entries.iter().filter(|e| which(&e.name)).map(|e| e.size).sum()
     }
 
     /// Writes all files into `dir`, and tells how many bytes are done.
@@ -171,6 +176,7 @@ mod tests {
 
         let mut pack = Pack::open(&setup).unwrap();
         assert_eq!(pack.size(), (long.len() + noise.len()) as u64);
+        assert_eq!(pack.size_of(|name| name == "noise.exe"), noise.len() as u64);
         let mut last = 0;
         pack.unpack(&out, |done| last = done).unwrap();
         assert_eq!(last, pack.size());

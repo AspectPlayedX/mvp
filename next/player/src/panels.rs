@@ -19,6 +19,7 @@ use recoder::{
     FIT_HEIGHTS,
 };
 
+use crate::features::{Feature, Features, TOOLS};
 use crate::settings::{Settings, FIT_MB, MENU_SIZES};
 use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3, WARN};
 use crate::upload::{Expiry, Host, Shared};
@@ -683,7 +684,7 @@ fn codec_rows(ui: &mut Ui, settings: &mut Settings, encoders: Option<&EncoderInf
 
 const TO_BIN: &str = if cfg!(windows) { "Move To Recycle Bin" } else { "Move To Trash" };
 /// Windows only lets the user choose, on a page of its own.
-const DEFAULT: &str = if cfg!(windows) { "Windows Settings" } else { "Set As Default" };
+const DEFAULT: &str = "Set As Default";
 const RECYCLES: &str = if cfg!(windows) { "Original Goes To The Recycle Bin" } else { "Original Goes To The Trash" };
 
 fn output_row(ui: &mut Ui, replace: &mut bool) {
@@ -1111,7 +1112,7 @@ pub struct AfterExport {
 impl AfterExport {
     /// What was ticked the last time is ticked again.
     pub fn new(source: PathBuf, exported: PathBuf, size: String, settings: &Settings) -> Self {
-        let recode = settings.convert_after_export && recoder::is_video_path(&exported);
+        let recode = settings.convert_after_export && settings.features.has(Feature::Recode) && recoder::is_video_path(&exported);
         AfterExport { source, exported, size, recycle: settings.trash_original, recode }
     }
 }
@@ -1125,10 +1126,11 @@ pub enum AfterAction {
 
 pub fn after_export(ui: &mut Ui, form: &mut AfterExport, settings: &mut Settings, encoders: Option<&EncoderInfo>) -> Option<AfterAction> {
     let size = format!(" · {}", form.size);
+    // just the sound has no picture to re-encode
+    let can_recode = settings.features.has(Feature::Recode) && recoder::is_video_path(&form.exported);
     let pressed = page(ui, "Finish Clip", Some((&file_name(&form.exported), &size, T2)), |ui| {
         row(ui, "Original", COLUMN, |ui| theme::check(ui, &mut form.recycle, TO_BIN));
-        // just the sound has no picture to re-encode
-        if recoder::is_video_path(&form.exported) {
+        if can_recode {
             row(ui, "Clip", COLUMN, |ui| theme::check(ui, &mut form.recode, "Re-encode"));
             when(ui, form.recode, |ui| codec_rows(ui, settings, encoders));
         }
@@ -1140,7 +1142,7 @@ pub fn after_export(ui: &mut Ui, form: &mut AfterExport, settings: &mut Settings
         Pressed::Quiet => AfterAction::Skip,
         Pressed::Bright => {
             settings.trash_original = form.recycle;
-            if recoder::is_video_path(&form.exported) {
+            if can_recode {
                 settings.convert_after_export = form.recode;
             }
             AfterAction::Continue { recycle: form.recycle, recode: form.recode }
@@ -1900,6 +1902,7 @@ fn not_for_the_dialog(ui: &Ui, field: &Response) {
 pub enum SettingsAction {
     Close,
     Shortcuts,
+    Features,
     /// where Windows lets the default player be chosen
     Default,
     /// ask for a folder and put it in `settings.export_folder`
@@ -1957,10 +1960,15 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<S
 
         ui.add_space(between);
         ticks(ui, "Interface", [Some((&mut s.recent, "Recent Clips")), Some((&mut s.movable_dialogs, "Movable Dialogs"))]);
-        row(ui, "Default Player", COLUMN, |ui| {
-            if theme::secondary(ui, DEFAULT).clicked() {
-                action = Some(SettingsAction::Default);
-            }
+        row(ui, "Player", COLUMN, |ui| {
+            ui.horizontal(|ui| {
+                if theme::secondary(ui, DEFAULT).clicked() {
+                    action = Some(SettingsAction::Default);
+                }
+                if theme::secondary(ui, "Features").clicked() {
+                    action = Some(SettingsAction::Features);
+                }
+            });
         });
         Foot::close(Aside::Button("Shortcuts"))
     });
@@ -1969,6 +1977,27 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<S
         Some(_) => Some(SettingsAction::Close),
         None => action,
     }
+}
+
+// Features
+
+/// Which tools there are. True when it was closed.
+pub fn features(ui: &mut Ui, with: &mut Features) -> bool {
+    // there is no ffmpeg then
+    let only = !with.has(Feature::Trim);
+    let second = only.then_some(("Player Only · Run The Setup Again To Add The Others", "", T2));
+    page(ui, "Features", second, |ui| {
+        for (feature, name) in TOOLS {
+            when(ui, !only || feature == Feature::Volume, |ui| {
+                let mut on = with.has(feature);
+                if theme::check(ui, &mut on, name).changed() {
+                    with.set(feature, on);
+                }
+            });
+        }
+        Foot::close(Aside::Nothing)
+    })
+    .is_some()
 }
 
 // Leaving
@@ -2037,7 +2066,8 @@ const SHORTCUTS: [&[Group]; 2] = [
 ];
 
 /// True when it was closed.
-pub fn shortcuts(ui: &mut Ui) -> bool {
+pub fn shortcuts(ui: &mut Ui, with: Features) -> bool {
+    let trims = with.has(Feature::Trim);
     page(ui, "Shortcuts", None, |ui| {
         let whole = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 0.0));
         let two = whole.width() >= 480.0;
@@ -2048,13 +2078,13 @@ pub fn shortcuts(ui: &mut Ui) -> bool {
             if two {
                 at = whole.min + vec2(i as f32 * (width + 32.0), 0.0);
             }
-            for (name, keys) in column.iter() {
+            for (name, keys) in column.iter().filter(|(name, _)| trims || *name != "Trim") {
                 if at.y > whole.top() {
                     at.y += 10.0;
                 }
                 ui.painter().text(at + vec2(0.0, 10.0), Align2::LEFT_CENTER, name, theme::strong(12.0), T2);
                 at.y += 20.0;
-                for (does, caps) in keys.iter() {
+                for (does, caps) in keys.iter().filter(|(does, _)| trims || *does != "Copy Frame") {
                     shortcut(ui, Rect::from_min_size(at, vec2(width, 22.0)), does, caps);
                     at.y += 22.0;
                 }
@@ -2400,8 +2430,13 @@ mod tests {
         let mut s = settings();
         look("Settings", Room::new(window, Width::Usual, |ui| drop(super::settings(ui, &mut s, true))));
         look("Shortcuts", Room::new(window, Width::Wide, |ui| {
-            shortcuts(ui);
+            shortcuts(ui, Features::default());
         }));
+        for mut with in [Features::default(), Features::player_only()] {
+            look("Features", Room::new(window, Width::Usual, |ui| {
+                super::features(ui, &mut with);
+            }));
+        }
         let mut form = RenameForm::new(&source());
         look("Rename", Room::new(window, Width::Usual, |ui| drop(rename(ui, &mut form))));
         let mut form = RenameForm::new_folder(&native_path("C:\\Clips"));
@@ -2482,7 +2517,7 @@ mod tests {
         let (up, closed) = (Cell::new(false), Cell::new(false));
         let mut room = Room::new(HIGH, Width::Wide, |ui| {
             if up.get() {
-                closed.set(shortcuts(ui) || closed.get());
+                closed.set(shortcuts(ui, Features::default()) || closed.get());
             } else {
                 theme::secondary(ui, "Behind it");
             }
