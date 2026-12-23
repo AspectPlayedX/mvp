@@ -24,7 +24,7 @@ pub const RECYCLE: &str = "Trash";
 pub const NOT_RECYCLED: &str = "Not Moved To Trash";
 
 /// The file that tells the desktop about the player, see scripts/install.sh.
-const ENTRY: &str = "mvp-next.desktop";
+const ENTRY: &str = "mvp.desktop";
 /// What it can be the default for.
 const TYPES: [&str; 14] = [
     "video/mp4", "video/x-matroska", "video/quicktime", "video/x-msvideo", "video/vnd.avi", "video/webm", "video/x-m4v", "video/x-ms-wmv", "video/x-flv", "video/mpeg",
@@ -409,7 +409,7 @@ mod tests {
         }
 
         fn on(disk: &Path, test: &str) -> Scratch {
-            let folder = disk.join(format!("mvp-next {test} {}", std::process::id()));
+            let folder = disk.join(format!("mvp {test} {}", std::process::id()));
             fs::create_dir_all(&folder).unwrap();
             Scratch(folder)
         }
@@ -483,7 +483,7 @@ mod tests {
         let trashed = trash(&file).unwrap().unwrap();
         assert!(trashed.data.starts_with(disk), "{:?}", trashed.data);
         let note = fs::read_to_string(note_about(&trashed.data).unwrap()).unwrap();
-        assert!(note.contains("\nPath=mvp-next%20far"), "from the top of the disk, wherever that is put: {note}");
+        assert!(note.contains("\nPath=mvp%20far"), "from the top of the disk, wherever that is put: {note}");
         assert_eq!(restore(&trashed), Ok(()));
         assert_eq!(fs::read_to_string(&file).unwrap(), "far");
     }

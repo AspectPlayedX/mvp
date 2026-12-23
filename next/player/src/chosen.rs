@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_file_with_subtitles_is_added_again() {
-        let dir = std::env::temp_dir().join(format!("mvp-next-chosen-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mvp-chosen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (clip, words) = (dir.join("Film.mkv"), dir.join("words.srt"));
         std::fs::write(&words, "").unwrap();

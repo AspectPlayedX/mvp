@@ -81,7 +81,7 @@ mod imp {
     pub fn pipe_name() -> String {
         let mut session = 0;
         unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
-        format!(r"\\.\pipe\mvp-next-{session}")
+        format!(r"\\.\pipe\mvp-{session}")
     }
 
     /// The pipe later launches talk to. It is never closed while the player runs, so nobody else can take the name.
@@ -191,7 +191,7 @@ mod tests {
     const NO_WINDOW: isize = 0x7fff_fff0;
 
     fn name(test: &str) -> String {
-        format!(r"\\.\pipe\mvp-next-test-{test}-{}", std::process::id())
+        format!(r"\\.\pipe\mvp-test-{test}-{}", std::process::id())
     }
 
     #[test]

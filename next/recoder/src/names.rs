@@ -178,7 +178,7 @@ impl Drop for Work {
 #[derive(Debug)]
 pub struct Scratch(PathBuf);
 
-const SCRATCH: &str = "mvp-next-work-";
+const SCRATCH: &str = "mvp-work-";
 
 impl Scratch {
     pub fn new() -> std::io::Result<Scratch> {
@@ -249,7 +249,7 @@ pub(crate) fn sweep(folder: &Path) {
     }
 }
 
-/// The same for `Scratch`: "mvp-next-work-1234-5" and nothing else. Once process 1234 has ended, its folders are nobody's,
+/// The same for `Scratch`: "mvp-work-1234-5" and nothing else. Once process 1234 has ended, its folders are nobody's,
 /// however new they are.
 fn sweep_scratch(temp: &Path) {
     let maker = |name: &str| {
@@ -418,7 +418,7 @@ pub(crate) mod tests {
         let mut ended = Command::new(std::env::current_exe().unwrap()).arg("--list").stdout(Stdio::null()).spawn().unwrap();
         ended.wait().unwrap();
         let [left, used] = [ended.id(), std::process::id()].map(|process| format!("{SCRATCH}{process}-0"));
-        let others = [used.as_str(), "mvp-next-work-12", "mvp-next-work-12-0-mine", "mvp-next-work-new-0", "mvp-next-work-+12-0"];
+        let others = [used.as_str(), "mvp-work-12", "mvp-work-12-0-mine", "mvp-work-new-0", "mvp-work-+12-0"];
         for name in others.iter().chain([&left.as_str()]) {
             fs::create_dir(dir.join(name)).unwrap();
         }

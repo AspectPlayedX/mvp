@@ -2296,7 +2296,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Folder {
-            let folder = std::env::temp_dir().join(format!("mvp-next-panels-{name}-{}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("mvp-panels-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&folder).unwrap();
             Folder(folder)
         }
@@ -2762,7 +2762,7 @@ mod tests {
 
     #[test]
     fn a_clip_is_renamed_to_what_is_free() {
-        let dir = std::env::temp_dir().join(format!("mvp-next-rename-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mvp-rename-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // only for Windows are these the same
         const TAKEN: &str = if cfg!(windows) { "taken" } else { "Taken" };

@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn a_shader_is_kept_and_nothing_else_is() {
-        let folder = std::env::temp_dir().join(format!("mvp-next-shader-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("mvp-shader-{}", std::process::id()));
         let file = folder.join("FSRCNNX.glsl");
         let release = |at: &str| format!("{{\"browser_download_url\":\"{at}x/FSRCNNX_x2_16-0-4-1.glsl\"}}");
         let at = serve(|at| vec![release(at), "<html>Sign in</html>".into()]);

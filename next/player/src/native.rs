@@ -928,7 +928,7 @@ pub(crate) mod tests {
         static DESKTOP: OnceLock<isize> = OnceLock::new();
         let desktop = *DESKTOP.get_or_init(|| {
             const ALL: u32 = 0x1000_0000;
-            let name = HSTRING::from(format!("mvp-next-test-{}", std::process::id()));
+            let name = HSTRING::from(format!("mvp-test-{}", std::process::id()));
             unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), std::ptr::null(), 0, ALL, std::ptr::null()) as isize }
         });
         thread::spawn(move || {

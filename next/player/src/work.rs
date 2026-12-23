@@ -540,7 +540,7 @@ mod tests {
     impl Room {
         fn new(name: &str) -> Option<Room> {
             let tools = tools()?;
-            let folder = std::env::temp_dir().join(format!("mvp-next-job-{name}-{}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("mvp-job-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&folder);
             fs::create_dir_all(&folder).unwrap();
             let clip = folder.join("clip.mp4");

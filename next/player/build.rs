@@ -8,8 +8,8 @@ mod mark;
 
 /// The setup program is built by this file too.
 const SETUP: bool = matches!(env!("CARGO_PKG_NAME").as_bytes(), b"setup");
-const NAME: &str = if SETUP { "Mvp Next Setup" } else { "Mvp Next" };
-const FILE: &str = if SETUP { "Mvp-Setup" } else { "mvp-next" };
+const NAME: &str = if SETUP { "Mvp Setup" } else { "Mvp" };
+const FILE: &str = if SETUP { "Mvp-Setup" } else { "mvp" };
 
 // kinds of resource
 const ICON: u16 = 3;

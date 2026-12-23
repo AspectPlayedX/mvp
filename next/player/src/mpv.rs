@@ -1187,7 +1187,7 @@ mod tests {
 
     #[test]
     fn subtitles_beside_a_film_are_found_in_any_language() {
-        let dir = std::env::temp_dir().join(format!("mvp-next-subs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mvp-subs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["Film.mkv", "Film.en.SRT", "Filmed.mkv", "Clip.mp4", "Clip.txt"] {
             std::fs::write(dir.join(name), "").unwrap();
@@ -1277,7 +1277,7 @@ mod tests {
     #[test]
     fn subtitles_added_by_hand_are_listed() {
         let Some(clip) = std::env::var_os("MVP_TEST_CLIP").map(PathBuf::from) else { return };
-        let file = std::env::temp_dir().join(format!("mvp-next-added-{}.srt", std::process::id()));
+        let file = std::env::temp_dir().join(format!("mvp-added-{}.srt", std::process::id()));
         std::fs::write(&file, "1\n00:00:00,000 --> 00:00:09,000\nHello\n").unwrap();
         let options = [("ao", "null"), ("vid", "no"), ("pause", "yes")];
         let mpv = Mpv::new(Started::new(&options, Box::new(|_, _| Vec::new().into()), None).unwrap(), &egui::Context::default());

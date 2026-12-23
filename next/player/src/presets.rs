@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn presets_are_saved_renamed_and_thrown_away() {
-        let own = std::env::temp_dir().join(format!("mvp-next-presets-{}", std::process::id()));
+        let own = std::env::temp_dir().join(format!("mvp-presets-{}", std::process::id()));
         let _ = fs::remove_dir_all(&own);
         let mut presets = Presets::new(Some(own.clone()));
         assert!(presets.names().is_empty() && presets.last().is_none());

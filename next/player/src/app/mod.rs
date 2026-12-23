@@ -53,7 +53,7 @@ use crate::{folder, instance, motion, panels, theme, upload};
 pub use sound::Hearing;
 pub use window::go_first;
 
-pub const NAME: &str = "Mvp Next";
+pub const NAME: &str = "Mvp";
 
 /// Seconds the controls take to come and to go.
 const COME: f32 = 0.12;

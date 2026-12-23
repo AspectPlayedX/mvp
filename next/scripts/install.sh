@@ -5,10 +5,10 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 data=${XDG_DATA_HOME:-$HOME/.local/share}
-settings=${XDG_CONFIG_HOME:-$HOME/.config}/mvp-next
-program=$HOME/.local/bin/mvp-next
-icon=$data/icons/hicolor/scalable/apps/mvp-next.svg
-entry=$data/applications/mvp-next.desktop
+settings=${XDG_CONFIG_HOME:-$HOME/.config}/mvp
+program=$HOME/.local/bin/mvp
+icon=$data/icons/hicolor/scalable/apps/mvp.svg
+entry=$data/applications/mvp.desktop
 
 # keep in step with shell::TYPES
 types='video/mp4;video/x-matroska;video/quicktime;video/x-msvideo;video/vnd.avi;video/webm;video/x-m4v;video/x-ms-wmv;video/x-flv;video/mpeg;video/mp2t;video/3gpp;video/ogg;video/x-ogm+ogg;'
@@ -53,9 +53,9 @@ case ${1:-} in
 esac
 
 # beside this script in the download, two folders away in the repository
-from=$here/mvp-next
-[ -f "$from" ] || from=$here/../target/release/mvp-next
-[ -f "$from" ] || fail 'mvp-next not found, build it first: cargo build --release -p player'
+from=$here/mvp
+[ -f "$from" ] || from=$here/../target/release/mvp
+[ -f "$from" ] || fail 'mvp not found, build it first: cargo build --release -p player'
 
 # nothing has changed yet when one of these ends it
 missing=$(LC_ALL=C ldd "$from" 2>&1) || fail "Not for this system: $missing"
@@ -66,7 +66,7 @@ $(how)" ;;
 esac
 
 put "$from" "$program" 755
-put "$here/mvp-next.svg" "$icon" 644
+put "$here/mvp.svg" "$icon" 644
 # In quotes only where the path needs them: outside the big desktops xdg-open takes them for a part of the name. Within them
 # four signs mean something.
 case $program in
@@ -77,18 +77,23 @@ new=$(mktemp)
 cat > "$new" <<END
 [Desktop Entry]
 Type=Application
-Name=Mvp Next
+Name=Mvp
 GenericName=Video Player
 Exec=$run %f
-Icon=mvp-next
+Icon=mvp
 Categories=AudioVideo;Video;Player;
 MimeType=$types
 StartupNotify=false
-StartupWMClass=mvp-next
+StartupWMClass=mvp
 END
 put "$new" "$entry" 644
 rm -f "$new"
+# the old names go now that the new ones are there, and the default follows
+if has xdg-mime && [ "$(xdg-mime query default video/mp4 2>/dev/null)" = mvp-next.desktop ]; then
+    (IFS=';'; xdg-mime default mvp.desktop $types) || true
+fi
+rm -f "$HOME/.local/bin/mvp-next" "$data/icons/hicolor/scalable/apps/mvp-next.svg" "$data/applications/mvp-next.desktop"
 refresh
 
-echo 'Installed: Mvp Next is in the applications menu'
+echo 'Installed: Mvp is in the applications menu'
 if ! has ffmpeg || ! has ffprobe; then echo "ffmpeg is missing, needed for cutting and sharing. $(how)"; fi

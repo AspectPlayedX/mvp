@@ -16,7 +16,7 @@ use crate::desktop::{Awake, Preferences, Progress};
 /// For how long to wait for an answer.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// What the desktop calls the player, see scripts/install.sh.
-const LAUNCHER: &str = "application://mvp-next.desktop";
+const LAUNCHER: &str = "application://mvp.desktop";
 
 pub enum Wish {
     Awake(Awake),
@@ -70,7 +70,7 @@ const SESSION: Place = Place { name: "org.gnome.SessionManager", path: "/org/gno
 
 impl Hold {
     fn take(bus: &Connection, awake: Awake) -> Option<Hold> {
-        const WHO: &str = "Mvp Next";
+        const WHO: &str = "Mvp";
         // the session manager's own numbers: not to suspend, and not to count as left alone
         const SUSPEND: u32 = 4;
         const IDLE: u32 = 8;
@@ -105,7 +105,7 @@ fn show(bus: &Connection, progress: Progress) {
         Progress::None | Progress::Failed => (0.0, false),
     };
     let says = std::collections::HashMap::from([("progress", Value::from(part)), ("progress-visible", Value::from(visible))]);
-    let _ = bus.emit_signal(None::<&str>, "/com/mvpnext/Player", "com.canonical.Unity.LauncherEntry", "Update", &(LAUNCHER, says));
+    let _ = bus.emit_signal(None::<&str>, "/com/mvp/Player", "com.canonical.Unity.LauncherEntry", "Update", &(LAUNCHER, says));
 }
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";

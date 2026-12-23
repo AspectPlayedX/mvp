@@ -16,8 +16,8 @@ use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3};
 use crate::{icons, mark};
 
 /// As in scripts/install.ps1, like the folder and the names of the files.
-const NAME: &str = "Mvp Next";
-const PLAYER: &str = "mvp-next.exe";
+const NAME: &str = "Mvp";
+const PLAYER: &str = "mvp.exe";
 const UNINSTALL: &str = "uninstall.exe";
 const SCRIPT: &str = "install.ps1";
 
@@ -39,7 +39,7 @@ enum Stage {
 struct Setup {
     stage: Arc<Mutex<Stage>>,
     removing: bool,
-    /// there is one already
+    /// there is one already, maybe from when it was called "Mvp Next"
     update: bool,
     /// what it takes up, for the line under the name
     size: u64,
@@ -47,7 +47,7 @@ struct Setup {
 }
 
 fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("mvp-next")
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("mvp")
 }
 
 pub fn run() -> eframe::Result {
@@ -69,7 +69,7 @@ pub fn run() -> eframe::Result {
         .with_maximize_button(false)
         .with_decorations(false);
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    let setup = Setup { stage: Arc::new(Mutex::new(stage)), removing, update: folder().join(PLAYER).is_file(), size, desktop: false };
+    let setup = Setup { stage: Arc::new(Mutex::new(stage)), removing, update: folder().join(PLAYER).is_file() || folder().with_file_name("mvp-next").join("mvp-next.exe").is_file(), size, desktop: false };
     eframe::run_native(
         &format!("{NAME} Setup"),
         options,
@@ -281,7 +281,7 @@ impl Setup {
                 }
                 // Windows leaves this choice to its own page
                 if button(ui, "Set As Default", Fill::Quiet) {
-                    let _ = Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=mvp-next").spawn();
+                    let _ = Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=mvp").spawn();
                 }
             }
             Stage::Failed(_) => {

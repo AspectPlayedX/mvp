@@ -298,7 +298,7 @@ mod tests {
 
     /// Two files as Explorer would hand them over, one with a name that isn't plain.
     fn two_files(test: &str) -> (Vec<PathBuf>, IDataObject) {
-        let clip = std::env::temp_dir().join(format!("mvp-next {test} #1 日本 {}.mp4", std::process::id()));
+        let clip = std::env::temp_dir().join(format!("mvp {test} #1 日本 {}.mp4", std::process::id()));
         let files = vec![std::path::absolute("Cargo.toml").unwrap(), clip];
         std::fs::write(&files[1], "").unwrap();
         let data = data_of(&files).unwrap();

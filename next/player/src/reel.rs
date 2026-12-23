@@ -161,7 +161,7 @@ fn scratch() -> Option<File> {
 
 fn scratch_name() -> String {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
-    format!("mvp-next-{}-{}.pictures", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed))
+    format!("mvp-{}-{}.pictures", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed))
 }
 
 #[cfg(windows)]

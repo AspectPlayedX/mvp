@@ -2,10 +2,10 @@
 name = "player"
 version = "0.1.0"
 edition = "2021"
-default-run = "mvp-next"
+default-run = "mvp"
 
 [[bin]]
-name = "mvp-next"
+name = "mvp"
 path = "src/main.rs"
 
 [features]

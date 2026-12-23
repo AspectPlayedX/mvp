@@ -708,7 +708,7 @@ mod tests {
     #[test]
     fn waits_for_whoever_has_the_file_and_no_longer() {
         use std::os::windows::fs::OpenOptionsExt;
-        let file = std::env::temp_dir().join(format!("mvp-next-free-{}.tmp", std::process::id()));
+        let file = std::env::temp_dir().join(format!("mvp-free-{}.tmp", std::process::id()));
         std::fs::write(&file, "x").unwrap();
         // shares everything but deleting, as ffmpeg does
         let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&file).unwrap();

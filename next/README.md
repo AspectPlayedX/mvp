@@ -1,6 +1,6 @@
-# Mvp Next
+# Mvp: the full guide
 
-[Mvp](../README.md), rebuilt to look, run and feel better. Where the first version is still installed, both run side by side: this one has its own exe, settings and single window. On its first start it takes over the settings and list of uploads of the first.
+What [Mvp](../README.md) does, and how to work on it. Installing it replaces the first version, and Mvp Next, as this one used to be called. It takes over the settings and list of uploads of either.
 
 - `player/` – the window: libmpv for the picture, egui for everything on it
 - `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of Mvp's port of shujaly's Recoder
@@ -39,7 +39,7 @@ It installs for the current user only, under `~/.local`; `--uninstall` takes eve
 
 What differs from Windows:
 
-- Settings are in `~/.config/mvp-next`, deleted clips go to the desktop's trash.
+- Settings are in `~/.config/mvp`, deleted clips go to the desktop's trash.
 - Clips can be dragged onto folders inside the player, but not out of the window: use Copy instead.
 - On a Wayland desktop it runs through XWayland. Only where that would be blurry, on an enlarged screen, does it use Wayland itself, which has no dropping of files on the window and no `Always On Top`.
 - Encoding on the graphics card works with NVIDIA and Intel, not with AMD.
@@ -106,7 +106,7 @@ A right-click on a folder hides it, with its clips, in this player only. A right
 
 Both are in the right-click menu, next to Fit For Discord, Share and Re-encode. While trimming, the entries with a yellow outline work on the selection only.
 
-- **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\Mvp Next\blur`, readable by Blur itself.
+- **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\Mvp\blur`, readable by Blur itself.
 - **CTT Upscale** does what the upscaler of [Couleur Tweak Tips](https://ctt.cx/video/ffmpeg/upscaling/) does, for a higher bitrate on YouTube. FSRCNNX needs a shader, which the dialog downloads from [its GitHub page](https://github.com/igv/FSRCNN-TensorFlow).
 
 ## Tests

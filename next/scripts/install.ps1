@@ -1,27 +1,35 @@
-# Installs the release build for the current user and registers it with Windows as a video player. Every name is its own, so it
-# lives beside the original Mvp. Windows does not let an app make itself the default: this lists Mvp Next under
+# Installs the release build for the current user and registers it with Windows as a video player. It takes the place of the first
+# version, and of this one under its earlier name. Windows does not let an app make itself the default: this lists Mvp under
 # Settings > Apps > Default apps and opens that page, where "Set default" finishes the job. -Update leaves that page closed.
 # -Desktop adds a shortcut there. The setup program (see pack.ps1) runs this one with its own files as -Source.
 # -Uninstall, which Settings > Apps > Installed apps runs, takes everything back except the user's settings.
 param([string]$Source, [switch]$Update, [switch]$Desktop, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 
-$name = 'Mvp Next'
-$dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp-next'
-$exe = Join-Path $dest 'mvp-next.exe'
+$name = 'Mvp'
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp'
+$exe = Join-Path $dest 'mvp.exe'
 $script = Join-Path $dest 'install.ps1'
 $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.lnk"
 $onDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk"
 $shell = New-Object -ComObject WScript.Shell
 # what may be installed: the player with libmpv, and from the setup program its uninstaller and ffmpeg
-$ours = '(mvp-next\.exe|libmpv-2\.dll|uninstall\.exe|ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
+$ours = '(mvp\.exe|libmpv-2\.dll|uninstall\.exe|ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
 
 $classes = 'HKCU:\Software\Classes'
-$progId = 'mvp-next.video'
-$app = "$classes\Applications\mvp-next.exe"
-$own = 'HKCU:\Software\mvp-next'
+$progId = 'mvp.video'
+$app = "$classes\Applications\mvp.exe"
+$own = 'HKCU:\Software\mvp'
 $registered = 'HKCU:\Software\RegisteredApplications'
-$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\mvp-next'
+$entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\mvp'
+
+# What this replaces: the program of the first version, which lay in the same folder, and all of "Mvp Next". Settings stay.
+$menu = Split-Path $shortcut
+$firstExe = Join-Path $dest 'mpv-player.exe'
+$oldDest = Join-Path $env:LOCALAPPDATA 'Programs\mvp-next'
+$oldExe = Join-Path $oldDest 'mvp-next.exe'
+$oldOnDesktop = Join-Path (Split-Path $onDesktop) 'Mvp Next.lnk'
+$oldProgId = 'mvp-next.video'
 
 # keep in step with recoder::VIDEO_SUFFIXES
 $extensions = '.mp4', '.mkv', '.mov', '.avi', '.webm', '.m4v', '.wmv', '.flv', '.mpg', '.mpeg', '.ts', '.m2ts', '.mts', '.3gp', '.ogv', '.vob'
@@ -48,7 +56,7 @@ function Send-AssociationsChanged {
 
 if ($Uninstall) {
     # 0x35: Retry and Cancel with a warning sign, 4: Retry
-    while (Get-Process -Name 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
+    while (Get-Process -Name 'mvp' -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
         if ($shell.Popup("Close $name first", 0, $name, 0x35) -ne 4) { exit 1 }
     }
     # a folder in use can't go, and Windows may have started this in it
@@ -58,9 +66,9 @@ if ($Uninstall) {
     Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match "^$ours(\.\d+\.old|\.new)?$" | Remove-Item -Force
     Remove-Item -LiteralPath $shortcut, $onDesktop -ErrorAction SilentlyContinue
     foreach ($ext in $extensions) { Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name $progId -ErrorAction SilentlyContinue }
-    Remove-ItemProperty -Path $registered -Name 'mvp-next' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $registered -Name 'mvp' -ErrorAction SilentlyContinue
     # the entry goes last, so that what failed can be tried again
-    Remove-Item -Path "$classes\$progId", $app, $own, $entry -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "$classes\$progId", "$classes\$oldProgId", $app, $own, $entry -Recurse -Force -ErrorAction SilentlyContinue
     Send-AssociationsChanged
     Get-ChildItem -LiteralPath $dest -File -Filter 'install.ps1*' | Remove-Item -Force
     # anything the user put there stays
@@ -71,7 +79,10 @@ if ($Uninstall) {
 
 if (-not $Source) { $Source = Join-Path $PSScriptRoot '..\target\release' }
 # a missing file ends the script here, before anything has changed
-'mvp-next.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) } | Out-Null
+'mvp.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) } | Out-Null
+# an old one that runs can't be removed, and would write its settings where nobody looks any more
+if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -in $firstExe, $oldExe) { throw "$name is open. Close it first" }
+if (Test-Path -LiteralPath $oldOnDesktop) { $Desktop = $true }
 $files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$"
 if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
 foreach ($file in $files) { Install-File $file.FullName (Join-Path $dest $file.Name) }
@@ -93,7 +104,7 @@ foreach ($ext in $extensions) {
     Write-RegValue "$own\Capabilities\FileAssociations" $ext $progId
 }
 # shell::open_default_apps opens the settings page by this name
-Write-RegValue $registered 'mvp-next' 'Software\mvp-next\Capabilities'
+Write-RegValue $registered 'mvp' 'Software\mvp\Capabilities'
 Send-AssociationsChanged
 
 foreach ($path in @($shortcut) + @($onDesktop | Where-Object { $Desktop })) {
@@ -113,6 +124,22 @@ Write-RegValue $entry 'UninstallString' $(if (Test-Path -LiteralPath $uninstalle
 Write-RegValue $entry 'EstimatedSize' ([int](($files | Measure-Object -Property Length -Sum).Sum / 1KB)) 'DWord'
 foreach ($no in 'NoModify', 'NoRepair') { Write-RegValue $entry $no 1 'DWord' }
 
+# the old ones go now that this one is there
+if (Test-Path -LiteralPath $oldDest) {
+    Get-ChildItem -LiteralPath $oldDest -File | Where-Object Name -Match "^($ours|mvp-next\.exe|install\.ps1)(\.\d+\.old|\.new)?$" | Remove-Item -Force
+    if (-not (Get-ChildItem -LiteralPath $oldDest -Force)) { Remove-Item -LiteralPath $oldDest }
+}
+Remove-Item -LiteralPath $firstExe, $oldOnDesktop, (Join-Path $menu 'Mvp Next.lnk'), (Join-Path $menu 'Mvp Settings.lnk') -ErrorAction SilentlyContinue
+foreach ($ext in $extensions) { Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name $oldProgId -ErrorAction SilentlyContinue }
+Remove-ItemProperty -Path $registered -Name 'mvp-next' -ErrorAction SilentlyContinue
+Remove-Item -Path "$classes\Applications\mpv-player.exe", "$classes\Applications\mvp-next.exe", 'HKCU:\Software\mvp-next', (Join-Path (Split-Path $entry) 'mvp-next') -Recurse -Force -ErrorAction SilentlyContinue
+# Windows remembers the default player by this name, and only the user can change that. So it stays, and means this one
+if (Test-Path "$classes\$oldProgId") {
+    Write-RegValue "$classes\$oldProgId\DefaultIcon" '(default)' ('"' + $exe + '",0')
+    Write-RegValue "$classes\$oldProgId\shell\open\command" '(default)' $open
+}
+Send-AssociationsChanged
+
 Write-Host "Installed to $dest, registered $($extensions.Count) video types, added $name to the Start menu."
 if (Get-ChildItem -LiteralPath $dest -File -Filter '*.old') { Write-Host "Restart $name to use the new version." }
-if (-not $Update) { Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp-next' }
+if (-not $Update) { Start-Process 'ms-settings:defaultapps?registeredAppUser=mvp' }

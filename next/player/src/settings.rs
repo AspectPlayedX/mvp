@@ -1,5 +1,5 @@
-//! What the player remembers between runs: `key=value` lines in settings.txt in %APPDATA%\Mvp Next, or on Linux in
-//! ~/.config/mvp-next, to be read and mended by hand. The first run starts from the original player's settings and uploads, whose
+//! What the player remembers between runs: `key=value` lines in settings.txt in %APPDATA%\Mvp, or on Linux in
+//! ~/.config/mvp, to be read and mended by hand. The first run starts from the original player's settings and uploads, whose
 //! files are only ever read.
 
 use std::fs::{self, File};
@@ -329,6 +329,18 @@ pub fn save_uploads(list: &[Shared]) -> bool {
     Files::of_user().is_some_and(|mut files| files.save_uploads(list).is_ok())
 }
 
+/// Everything the player kept under its earlier name goes along to this one. For the start, before anything is read.
+pub fn move_in() {
+    data().into_iter().for_each(|data| move_in_at(&data));
+}
+
+fn move_in_at(data: &Path) {
+    let (before, own) = (data.join(BEFORE), data.join(OWN));
+    if before.is_dir() && !own.exists() {
+        let _ = patiently(|| fs::rename(&before, &own), pause);
+    }
+}
+
 /// Where the player keeps what is its own.
 pub fn folder() -> Option<PathBuf> {
     data().map(|data| data.join(OWN))
@@ -345,7 +357,9 @@ fn data() -> Option<PathBuf> {
     crate::shell::own_folder("XDG_CONFIG_HOME", ".config")
 }
 
-const OWN: &str = if cfg!(windows) { "Mvp Next" } else { "mvp-next" };
+const OWN: &str = if cfg!(windows) { "Mvp" } else { "mvp" };
+/// What that folder was called while the player was "Mvp Next".
+const BEFORE: &str = if cfg!(windows) { "Mvp Next" } else { "mvp-next" };
 const SETTINGS: &str = "settings.txt";
 const UPLOADS: &str = "shared.txt";
 
@@ -499,7 +513,7 @@ mod tests {
         fn new() -> Trial {
             static COUNT: AtomicU32 = AtomicU32::new(0);
             let n = COUNT.fetch_add(1, Ordering::Relaxed);
-            let folder = std::env::temp_dir().join(format!("mvp-next-settings-{}-{n}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("mvp-settings-{}-{n}", std::process::id()));
             for player in ["Mpv", OWN] {
                 fs::create_dir_all(folder.join(player)).unwrap();
             }
@@ -550,6 +564,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::set_permissions(&self.0, self.1.clone());
         }
+    }
+
+    #[test]
+    fn what_was_kept_under_the_earlier_name_comes_along_once() {
+        let trial = Trial::new();
+        let (before, own) = (trial.0.join(BEFORE), trial.0.join(OWN));
+        fs::remove_dir(&own).unwrap();
+        move_in_at(&trial.0);
+        assert!(!own.exists(), "nothing to bring");
+        fs::create_dir_all(before.join("blur")).unwrap();
+        fs::write(before.join(SETTINGS), "volume=35\n").unwrap();
+        fs::write(before.join("blur").join("mine.cfg"), "a preset").unwrap();
+        move_in_at(&trial.0);
+        assert!(!before.exists());
+        assert_eq!(trial.start().settings().volume, 35.0);
+        assert_eq!(fs::read_to_string(own.join("blur").join("mine.cfg")).unwrap(), "a preset");
+        // never over what is there by now
+        fs::create_dir_all(&before).unwrap();
+        fs::write(before.join(SETTINGS), "volume=80\n").unwrap();
+        move_in_at(&trial.0);
+        assert_eq!(trial.start().settings().volume, 35.0);
     }
 
     fn upload(name: &str) -> Shared {

@@ -91,7 +91,7 @@ fn agent(in_all: Option<Duration>) -> Agent {
         // Windows' own TLS: nothing extra to ship, and it trusts what the system trusts
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
         .http_status_as_error(false)
-        .user_agent("Mvp-Next")
+        .user_agent("Mvp")
         .timeout_global(in_all)
         .timeout_resolve(seconds(20))
         .timeout_connect(seconds(20))
@@ -128,7 +128,7 @@ struct Form {
 
 fn form(fields: &[(&str, &str)], file_field: &str, path: &Path) -> Form {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let boundary = format!("----MvpNext{nanos:x}");
+    let boundary = format!("----Mvp{nanos:x}");
     let mut head = String::new();
     for (name, value) in fields {
         head.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"));
@@ -381,7 +381,7 @@ mod tests {
 
     impl Clip {
         fn new(name: &str, bytes: &[u8]) -> Clip {
-            let folder = std::env::temp_dir().join(format!("mvp-next-upload-{}-{name}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("mvp-upload-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&folder).unwrap();
             let clip = Clip(folder.join("Ünïcode clip.MP4"));
             std::fs::write(&clip.0, bytes).unwrap();

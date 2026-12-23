@@ -40,7 +40,7 @@ pub fn start(file: Option<&Path>) -> Launch {
 /// One for each user and each of their desktops. It is no file: names like this one the kernel keeps itself.
 fn name() -> String {
     let desktop = ["DISPLAY", "WAYLAND_DISPLAY"].iter().find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())).unwrap_or_default();
-    format!("mvp-next-{}-{desktop}", unsafe { libc::getuid() })
+    format!("mvp-{}-{desktop}", unsafe { libc::getuid() })
 }
 
 /// The other player may have another working folder, so files go by their full path. Anything else (a link) goes as is.
@@ -140,7 +140,7 @@ mod tests {
     use std::sync::mpsc;
 
     fn name(test: &str) -> String {
-        format!("mvp-next-test-{test}-{}", std::process::id())
+        format!("mvp-test-{test}-{}", std::process::id())
     }
 
     #[test]

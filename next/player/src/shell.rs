@@ -156,7 +156,7 @@ pub fn open_link(url: &str) {
 
 /// Windows' page for choosing default apps: only the user can pick one there. The name is the one install.ps1 registers.
 pub fn open_default_apps() {
-    run(HSTRING::from("ms-settings:defaultapps?registeredAppUser=mvp-next"));
+    run(HSTRING::from("ms-settings:defaultapps?registeredAppUser=mvp"));
 }
 
 fn run(target: HSTRING) {
@@ -485,7 +485,7 @@ mod tests {
 
     impl Scratch {
         fn new(test: &str) -> Scratch {
-            let folder = std::env::temp_dir().join(format!("mvp-next {test} {}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("mvp {test} {}", std::process::id()));
             std::fs::create_dir_all(&folder).unwrap();
             Scratch(folder)
         }

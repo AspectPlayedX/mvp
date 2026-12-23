@@ -1,4 +1,4 @@
-//! Mvp Next: a player for game clips. The picture is the window; everything else comes when it is wanted, and what is
+//! Mvp: a player for game clips. The picture is the window; everything else comes when it is wanted, and what is
 //! worth doing with a clip (cutting, fitting, sharing) is done without leaving it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -80,6 +80,7 @@ fn main() -> eframe::Result {
         instance::Launch::HandedOver => return Ok(()),
         instance::Launch::Alone => None,
     };
+    settings::move_in();
     let settings = Settings::load();
     // the slowest parts of starting, while Windows makes the window
     let volume = settings.volume.clamp(5.0, 100.0).to_string();
@@ -110,7 +111,7 @@ fn main() -> eframe::Result {
     #[cfg(not(windows))]
     {
         // the name is what a desktop knows the installed player by
-        viewport = viewport.with_icon(native::icon()).with_app_id("mvp-next").with_drag_and_drop(true);
+        viewport = viewport.with_icon(native::icon()).with_app_id("mvp").with_drag_and_drop(true);
     }
     if robot {
         let place = std::env::var("MVP_PLACE").unwrap_or_default();

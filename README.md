@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="next/scripts/mvp-next.svg" width="96" alt="Mvp logo">
+<img src="next/scripts/mvp.svg" width="96" alt="Mvp logo">
 
 # Mvp
 
@@ -96,9 +96,6 @@ cd next
 cargo build --release -p player
 ./scripts/install.sh
 ```
-
-> [!NOTE]
-> The installed app is still called **Mvp Next**.
 
 ## Shortcuts
 
