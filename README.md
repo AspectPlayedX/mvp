@@ -78,6 +78,14 @@ Copy `libmpv-2.dll` into `next\target\release`, then:
 
 This adds it to the Start menu and opens Windows' Default Apps page, where you can make it your default player.
 
+To make one setup file for others, with libmpv and ffmpeg already in it, name the folder ffmpeg is in:
+
+```powershell
+.\scripts\pack.ps1 -Ffmpeg "C:\path\to\ffmpeg\bin"
+```
+
+It lands in `next\target\release\Mvp-Setup.exe`, needs no administrator, and comes with an uninstaller.
+
 ### Linux
 
 Ubuntu 24.04 or newer, or anything as recent, on X11 or Wayland:

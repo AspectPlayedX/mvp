@@ -1,8 +1,9 @@
 # Installs the release build for the current user and registers it with Windows as a video player. Every name is its own, so it
 # lives beside the original Mvp. Windows does not let an app make itself the default: this lists Mvp Next under
 # Settings > Apps > Default apps and opens that page, where "Set default" finishes the job. -Update leaves that page closed.
+# -Desktop adds a shortcut there. The setup program (see pack.ps1) runs this one with its own files as -Source.
 # -Uninstall, which Settings > Apps > Installed apps runs, takes everything back except the user's settings.
-param([string]$Source, [switch]$Update, [switch]$Uninstall)
+param([string]$Source, [switch]$Update, [switch]$Desktop, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 
 $name = 'Mvp Next'
@@ -10,7 +11,10 @@ $dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp-next'
 $exe = Join-Path $dest 'mvp-next.exe'
 $script = Join-Path $dest 'install.ps1'
 $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.lnk"
+$onDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk"
 $shell = New-Object -ComObject WScript.Shell
+# what may be installed: the player with libmpv, and from the setup program its uninstaller and ffmpeg
+$ours = '(mvp-next\.exe|libmpv-2\.dll|uninstall\.exe|ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
 
 $classes = 'HKCU:\Software\Classes'
 $progId = 'mvp-next.video'
@@ -51,8 +55,8 @@ if ($Uninstall) {
     Set-Location $env:TEMP
     # one that was deleted by hand is still registered
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match '^(mvp-next\.exe|libmpv-2\.dll)(\.\d+\.old|\.new)?$' | Remove-Item -Force
-    Remove-Item -LiteralPath $shortcut -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match "^$ours(\.\d+\.old|\.new)?$" | Remove-Item -Force
+    Remove-Item -LiteralPath $shortcut, $onDesktop -ErrorAction SilentlyContinue
     foreach ($ext in $extensions) { Remove-ItemProperty -Path "$classes\$ext\OpenWithProgids" -Name $progId -ErrorAction SilentlyContinue }
     Remove-ItemProperty -Path $registered -Name 'mvp-next' -ErrorAction SilentlyContinue
     # the entry goes last, so that what failed can be tried again
@@ -67,7 +71,8 @@ if ($Uninstall) {
 
 if (-not $Source) { $Source = Join-Path $PSScriptRoot '..\target\release' }
 # a missing file ends the script here, before anything has changed
-$files = 'mvp-next.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) }
+'mvp-next.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) } | Out-Null
+$files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$"
 if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
 foreach ($file in $files) { Install-File $file.FullName (Join-Path $dest $file.Name) }
 Install-File $PSCommandPath $script
@@ -91,16 +96,20 @@ foreach ($ext in $extensions) {
 Write-RegValue $registered 'mvp-next' 'Software\mvp-next\Capabilities'
 Send-AssociationsChanged
 
-$link = $shell.CreateShortcut($shortcut)
-$link.TargetPath = $exe
-$link.WorkingDirectory = $dest
-$link.Save()
+foreach ($path in @($shortcut) + @($onDesktop | Where-Object { $Desktop })) {
+    $link = $shell.CreateShortcut($path)
+    $link.TargetPath = $exe
+    $link.WorkingDirectory = $dest
+    $link.Save()
+}
 
 Write-RegValue $entry 'DisplayName' $name
 Write-RegValue $entry 'DisplayIcon' $exe
 Write-RegValue $entry 'DisplayVersion' (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 Write-RegValue $entry 'InstallLocation' $dest
-Write-RegValue $entry 'UninstallString' "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Uninstall"
+$uninstaller = Join-Path $dest 'uninstall.exe'
+$byScript = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Uninstall"
+Write-RegValue $entry 'UninstallString' $(if (Test-Path -LiteralPath $uninstaller) { "`"$uninstaller`"" } else { $byScript })
 Write-RegValue $entry 'EstimatedSize' ([int](($files | Measure-Object -Property Length -Sum).Sum / 1KB)) 'DWord'
 foreach ($no in 'NoModify', 'NoRepair') { Write-RegValue $entry $no 1 'DWord' }
 

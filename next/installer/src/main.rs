@@ -1,0 +1,53 @@
+//! The setup program: one window in the player's own look, with the player's files behind it (see `pack`).
+//! What is done to Windows is done by scripts/install.ps1, which is among those files: this unpacks them and runs it.
+//! A copy without the files is installed as uninstall.exe, and is known by that name.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(unused))]
+
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../player/src/icons.rs"]
+mod icons;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../player/src/mark.rs"]
+mod mark;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../player/src/motion.rs"]
+mod motion;
+#[cfg(windows)]
+mod pack;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../player/src/theme.rs"]
+mod theme;
+#[cfg(windows)]
+mod window;
+
+#[cfg(windows)]
+fn main() {
+    // --pack to.exe file...: how scripts/pack.ps1 makes the setup program
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|a| a == "--pack") {
+        let paths: Vec<std::path::PathBuf> = arguments.map(Into::into).collect();
+        let packed = match &paths[..] {
+            [to, files @ ..] if !files.is_empty() => std::env::current_exe().and_then(|me| pack::write(&me, files, to)),
+            _ => Err(std::io::Error::other("--pack needs a target and files")),
+        };
+        if let Err(e) = packed {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if window::run().is_err() {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("On Linux, use scripts/install.sh");
+    std::process::exit(1);
+}

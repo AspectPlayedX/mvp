@@ -6,8 +6,10 @@ use std::path::Path;
 #[path = "src/mark.rs"]
 mod mark;
 
-const NAME: &str = "Mvp Next";
-const FILE: &str = "mvp-next";
+/// The setup program is built by this file too.
+const SETUP: bool = matches!(env!("CARGO_PKG_NAME").as_bytes(), b"setup");
+const NAME: &str = if SETUP { "Mvp Next Setup" } else { "Mvp Next" };
+const FILE: &str = if SETUP { "Mvp-Setup" } else { "mvp-next" };
 
 // kinds of resource
 const ICON: u16 = 3;
@@ -50,8 +52,8 @@ const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 "#;
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/mark.rs");
+    println!("cargo:rerun-if-changed=../player/build.rs");
+    println!("cargo:rerun-if-changed=../player/src/mark.rs");
     // other linkers don't take a resource file as it is; the player runs without one too
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;

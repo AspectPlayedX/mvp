@@ -22,6 +22,8 @@ To install the release build, with its own entry in the Start menu and under Def
 
 `-Update` only replaces the files, `-Uninstall` takes everything back.
 
+`scripts/pack.ps1 -Ffmpeg <folder>` makes `Mvp-Setup.exe`: one file with the player, libmpv and ffmpeg in it. Its window is `installer/`, in the player's own look; what it does to Windows is done by the same `install.ps1`. A shared build of ffmpeg makes it much smaller.
+
 ## Linux
 
 Needs a system as new as Ubuntu 24.04 with X11 or Wayland, libmpv 2 (mpv 0.37 or newer) and, for cutting, sharing and the loudness in the seek bar, ffmpeg. `install.sh` says what is missing and how to get it.

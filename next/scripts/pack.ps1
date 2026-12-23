@@ -1,0 +1,32 @@
+# Makes target\release\Mvp-Setup.exe: the setup program with the player, libmpv, ffmpeg and install.ps1 in it.
+# -Ffmpeg names a folder with ffmpeg.exe and ffprobe.exe, and the DLLs beside them if it is a shared build, which is much smaller.
+param([Parameter(Mandatory)][string]$Ffmpeg)
+$ErrorActionPreference = 'Stop'
+
+$next = Split-Path $PSScriptRoot
+$release = Join-Path $next 'target\release'
+Push-Location $next
+try { cargo build --release -p player -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location }
+
+$files = @('mvp-next.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $release $_) })
+$files += 'ffmpeg.exe', 'ffprobe.exe' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Ffmpeg $_) }
+# keep in step with $ours in install.ps1
+$files += Get-ChildItem -LiteralPath $Ffmpeg -File | Where-Object Name -Match '^(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll$'
+$files += Get-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1')
+
+# does ffmpeg start with nothing but these beside it? A newer one may need a DLL that isn't in the list
+$alone = Join-Path ([IO.Path]::GetTempPath()) "mvp-pack-$PID"
+New-Item -ItemType Directory -Path $alone | Out-Null
+try {
+    $files | Copy-Item -Destination $alone
+    foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+        $ran = Start-Process (Join-Path $alone $tool) '-version' -WorkingDirectory $alone -WindowStyle Hidden -Wait -PassThru
+        if ($ran.ExitCode) { throw "$tool doesn't start: a DLL is missing from the list above" }
+    }
+} finally { Remove-Item -LiteralPath $alone -Recurse -Force }
+
+$setup = Join-Path $release 'Mvp-Setup.exe'
+$arguments = @('--pack', $setup) + $files.FullName | ForEach-Object { '"' + $_ + '"' }
+$packed = Start-Process (Join-Path $release 'setup-stub.exe') $arguments -Wait -PassThru
+if ($packed.ExitCode) { throw 'Packing failed' }
+Write-Host ('{0}: {1:N0} MB, from {2:N0} MB' -f $setup, ((Get-Item $setup).Length / 1MB), (($files | Measure-Object Length -Sum).Sum / 1MB))
