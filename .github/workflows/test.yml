@@ -28,10 +28,19 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RECODER_TEST_FFMPEG_DIR: ${{ github.workspace }}/ffmpeg/bin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: next
+
+      # the tests place windows on a screen of an ordinary size, and compare paths, which "RUNNER~1" would be a second form of
+      - name: An ordinary screen and temporary folder
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          $temp = Join-Path $env:USERPROFILE 'AppData\Local\Temp'
+          "TEMP=$temp", "TMP=$temp" >> $env:GITHUB_ENV
 
       - name: libmpv
         run: |
@@ -40,7 +49,8 @@ jobs:
             7z e -y mpv.7z libmpv-2.dll -otarget/debug
           else
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends build-essential pkg-config libmpv-dev libssl-dev
+            sudo apt-get install -y --no-install-recommends build-essential pkg-config libmpv-dev libssl-dev \
+              fontconfig fonts-inter # the interface is laid out for this font
           fi
 
       - name: ffmpeg

@@ -15,6 +15,9 @@ $files += Get-ChildItem -LiteralPath $Ffmpeg -File | Where-Object Name -Match '^
 $files += Get-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1')
 
 # does ffmpeg start with nothing but these beside it? A newer one may need a DLL that isn't in the list
+# what is started from here inherits this: fail at once, without a message box that waits for somebody
+Add-Type -Namespace Win32 -Name Errors -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
+[Win32.Errors]::SetErrorMode(1) | Out-Null
 $alone = Join-Path ([IO.Path]::GetTempPath()) "mvp-pack-$PID"
 New-Item -ItemType Directory -Path $alone | Out-Null
 try {
