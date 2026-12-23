@@ -36,6 +36,8 @@ pub struct Wants {
     pub keep: bool,
     /// The picture stands still although mpv plays on: its frames are taken and thrown away.
     pub hold: bool,
+    /// Somebody else takes mpv's frames, and says what to show.
+    pub lent: bool,
     /// Nothing is open or being opened: whatever picture is left must go.
     pub blank: bool,
     /// How brightly the picture lights the black bars, 0-1.
@@ -62,11 +64,13 @@ struct State {
     stale: bool,
     /// the window has been painted once
     shown: bool,
+    /// how large it was then, in pixels
+    size: [i32; 2],
 }
 
 impl Scene {
     pub fn new(renderer: Arc<Renderer>) -> Arc<Self> {
-        let state = State { stage: Stage::Cold, wants: Wants::default(), glass: false, stale: true, shown: false };
+        let state = State { stage: Stage::Cold, wants: Wants::default(), glass: false, stale: true, shown: false, size: [0; 2] };
         Arc::new(Scene { renderer, state: Mutex::new(state) })
     }
 
@@ -85,6 +89,57 @@ impl Scene {
     /// Have mpv draw its picture again, new frame or not: once a seek or a new file is done, so nothing old stays up.
     pub fn redraw(&self) {
         self.state().stale = true;
+    }
+
+    /// The window's size when it was last painted, in pixels.
+    pub fn size(&self) -> [i32; 2] {
+        self.state().size
+    }
+
+    /// Make sure that there is a copy of the picture on screen, so mpv can go elsewhere under it. False when that can't be.
+    pub fn keep(&self, gl: &glow::Context) -> bool {
+        let mut guard = self.state();
+        let State { stage: Stage::Ready(gpu), size, .. } = &mut *guard else { return false };
+        if gpu.current && gpu.size == *size {
+            return true;
+        }
+        unsafe {
+            to_defaults(gl);
+            let kept = gpu.fit(gl, *size).is_ok();
+            if kept {
+                self.renderer.draw(gpu.picture.framebuffer(), *size, true);
+                (gpu.size, gpu.current, gpu.blurred) = (*size, true, false);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            kept
+        }
+    }
+
+    /// mpv's picture into this, just as it would be on screen.
+    pub fn draw(&self, gl: &glow::Context, target: &Target) {
+        unsafe {
+            to_defaults(gl);
+            self.renderer.draw(target.framebuffer(), target.size, true);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
+    /// One of those is on screen from now on.
+    pub fn show(&self, gl: &glow::Context, target: &Target) {
+        let mut guard = self.state();
+        let State { stage: Stage::Ready(gpu), .. } = &mut *guard else { return };
+        let [w, h] = target.size;
+        unsafe {
+            if gpu.fit(gl, target.size).is_err() {
+                return;
+            }
+            to_defaults(gl);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(target.framebuffer));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(gpu.picture.framebuffer));
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        (gpu.size, gpu.current, gpu.blurred) = (target.size, true, false);
     }
 
     /// The picture, filling the window.
@@ -170,7 +225,7 @@ impl Scene {
         if s.wants.on && s.shown {
             s.stage.advance(gl);
         }
-        s.shown = true;
+        (s.shown, s.size) = (true, size);
         unsafe { to_defaults(gl) };
         if let Stage::Ready(gpu) = &mut s.stage {
             let job = Job {
@@ -395,7 +450,7 @@ struct Program {
 }
 
 /// A texture that can be drawn into.
-struct Target {
+pub struct Target {
     texture: glow::Texture,
     framebuffer: glow::Framebuffer,
     format: u32,
@@ -403,7 +458,7 @@ struct Target {
 }
 
 impl Target {
-    unsafe fn new(gl: &glow::Context, format: u32) -> Result<Self, String> {
+    pub unsafe fn new(gl: &glow::Context, format: u32) -> Result<Self, String> {
         let target = Target { texture: gl.create_texture()?, framebuffer: gl.create_framebuffer()?, format, size: [0; 2] };
         gl.bind_texture(glow::TEXTURE_2D, Some(target.texture));
         for (name, value) in [
@@ -419,7 +474,7 @@ impl Target {
     }
 
     /// Make it this size. What was in it is gone.
-    unsafe fn resize(&mut self, gl: &glow::Context, size: [i32; 2]) -> Result<(), String> {
+    pub unsafe fn resize(&mut self, gl: &glow::Context, size: [i32; 2]) -> Result<(), String> {
         gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         let nothing = glow::PixelUnpackData::Slice(None);
         gl.tex_image_2d(glow::TEXTURE_2D, 0, self.format as i32, size[0], size[1], 0, glow::RGBA, glow::UNSIGNED_BYTE, nothing);
@@ -433,6 +488,25 @@ impl Target {
         }
         self.size = size;
         Ok(())
+    }
+
+    /// While the GL context is current.
+    pub unsafe fn delete(&self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.framebuffer);
+        gl.delete_texture(self.texture);
+    }
+
+    pub fn size(&self) -> [i32; 2] {
+        self.size
+    }
+
+    pub fn texture(&self) -> glow::Texture {
+        self.texture
+    }
+
+    /// Its framebuffer, by OpenGL's own number.
+    pub fn framebuffer(&self) -> i32 {
+        self.framebuffer.0.get() as i32
     }
 }
 
@@ -496,13 +570,8 @@ impl Gpu {
             return Ok(false);
         }
 
-        if size[0] > self.picture.size[0] || size[1] > self.picture.size[1] {
-            // with room to grow, or dragging the window's edge would make a new texture for every pixel
-            let room = [0, 1].map(|i| (size[i].max(self.picture.size[i]) + 255) / 256 * 256);
-            self.picture.resize(gl, room)?;
-            self.current = false;
-        }
-        let new_frame = job.renderer.has_new_frame();
+        self.fit(gl, size)?;
+        let new_frame = !(held && wants.lent) && job.renderer.has_new_frame();
         if held {
             if new_frame {
                 job.renderer.skip();
@@ -511,7 +580,7 @@ impl Gpu {
             if new_frame {
                 self.video = wants.video;
             }
-            job.renderer.draw(self.picture.framebuffer.0.get() as i32, size, true);
+            job.renderer.draw(self.picture.framebuffer(), size, true);
             self.size = size;
             self.current = true;
             self.blurred = false;
@@ -533,6 +602,17 @@ impl Gpu {
         let u = [x, height - y - h, w, h, bar, if lit { wants.ambient } else { 0.0 }, 0.0, 0.0];
         self.fill(gl, &self.show, &self.picture, &self.soft, &u);
         Ok(true)
+    }
+
+    /// Make room for a picture of this size.
+    unsafe fn fit(&mut self, gl: &glow::Context, size: [i32; 2]) -> Result<(), String> {
+        if size[0] > self.picture.size[0] || size[1] > self.picture.size[1] {
+            // with room to grow, or dragging the window's edge would make a new texture for every pixel
+            let room = [0, 1].map(|i| (size[i].max(self.picture.size[i]) + 255) / 256 * 256);
+            self.picture.resize(gl, room)?;
+            self.current = false;
+        }
+        Ok(())
     }
 
     /// Dual-filter blur of the video, bars left out: averaged down to 4 points a texel, halved three times, doubled
@@ -618,7 +698,7 @@ fn texels(from: &Target, to: &Target) -> [f32; 4] {
 }
 
 /// mpv wants OpenGL's defaults (render_gl.h), but egui paints with blending on, and mpv's first pass would inherit it.
-unsafe fn to_defaults(gl: &glow::Context) {
+pub unsafe fn to_defaults(gl: &glow::Context) {
     gl.disable(glow::BLEND);
     gl.disable(glow::SCISSOR_TEST);
     gl.use_program(None);

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(windows)]
 use std::os::windows::fs::FileTimesExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -154,7 +155,7 @@ fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, i
         let Input { file, levels } = input;
         let mut job = Job { world, tools: &tools, encoders: &encoders, cancel: &cancel, send: &send, file, levels, made: None, stretch: None, aside: None, parcel: None };
         // whatever happens in there, the player hears that it is over
-        let done = catch_unwind(AssertUnwindSafe(|| job.run(steps))).unwrap_or_else(|_| Err("Unexpected error".into()));
+        let done = catch_unwind(AssertUnwindSafe(|| job.run(steps))).unwrap_or_else(|_| Err("Unexpected Error".into()));
         if let Err(why) = done {
             send(Msg::Failed(why));
         }
@@ -164,8 +165,8 @@ fn spawn_with(world: World, ctx: &Context, tools: &Tools, encoders: &Encoders, i
 }
 
 const CANCELLED: &str = "Cancelled";
-const IN_USE: &str = "File in use";
-const NO_SCRATCH: &str = "Temporary folder not writable";
+const IN_USE: &str = "File In Use";
+const NO_SCRATCH: &str = "Temporary Folder Not Writable";
 
 struct Job<'a> {
     world: World,
@@ -252,7 +253,7 @@ impl Job<'_> {
     }
 
     fn source(&self) -> Result<PathBuf, String> {
-        self.file.clone().ok_or_else(|| "No file".into())
+        self.file.clone().ok_or_else(|| "No File".into())
     }
 
     fn begin(&self, title: &str, file: String) -> Result<(), String> {
@@ -313,7 +314,7 @@ impl Job<'_> {
         let source = self.source()?;
         let info = recoder::probe(self.tools, &source)?;
         if info.duration <= 0.0 {
-            return Err("Length unknown".into());
+            return Err("Length Unknown".into());
         }
         let (target, end) = (source.clone(), info.duration);
         self.cut_aside("Preparing", CutOptions { source, target, start: 0.0, end, exact: false, overwrite: false, audio_only: false, keyframes: None, levels: Vec::new() })
@@ -327,7 +328,7 @@ impl Job<'_> {
     fn blur(&mut self, config: BlurConfig, rife_card: Option<i32>) -> Result<(), String> {
         let source = self.source()?;
         self.begin("Blurring", file_name(&source))?;
-        let engine = BlurEngine::find().ok_or("Blur isn't installed")?.on_card(rife_card);
+        let engine = BlurEngine::find().ok_or("Blur Isn't Installed")?.on_card(rife_card);
         let encoders = if config.gpu_encoding { self.usable_encoders()? } else { Vec::new() };
         let dated = config.copy_dates.then(|| fs::metadata(self.aside.as_ref().map_or(&source, |aside| &aside.source)).ok()).flatten();
         let levels = std::mem::take(&mut self.levels);
@@ -415,8 +416,8 @@ impl Job<'_> {
 
     /// Whatever goes wrong here, both files are still there.
     fn replace(&mut self, original: &Path) -> Result<(), String> {
-        let made = self.made.take().filter(|made| !made.unchanged && made.file != original).ok_or("No file")?;
-        if let Err(why) = self.begin("Replacing original", file_name(original)).and_then(|()| self.let_go(original)) {
+        let made = self.made.take().filter(|made| !made.unchanged && made.file != original).ok_or("No File")?;
+        if let Err(why) = self.begin("Replacing Original", file_name(original)).and_then(|()| self.let_go(original)) {
             // cancelled: it was only made to take the original's place
             let _ = fs::remove_file(&made.file);
             self.file = None;
@@ -427,8 +428,8 @@ impl Job<'_> {
         if original.exists() {
             patiently(|| (self.world.recycle)(original)).map_err(|why| match why.as_str() {
                 // Windows had no bin for it and asked
-                CANCELLED => "Both files kept".into(),
-                _ => format!("{why}. Both files kept"),
+                CANCELLED => "Both Files Kept".into(),
+                _ => format!("{why}. Both Files Kept"),
             })?;
         }
         // a clip in another format keeps its own extension
@@ -439,8 +440,8 @@ impl Job<'_> {
             self.finish(made);
             return Ok(());
         }
-        let rename = || fs::rename(&made.file, &name).map_err(|e| if e.kind() == ErrorKind::NotFound { "File not found" } else { IN_USE }.into());
-        patiently(rename).map_err(|_| format!("Original recycled. New file is {}", file_name(&made.file)))?;
+        let rename = || fs::rename(&made.file, &name).map_err(|e| if e.kind() == ErrorKind::NotFound { "File Not Found" } else { IN_USE }.into());
+        patiently(rename).map_err(|_| format!("Original Recycled. New File Is {}", file_name(&made.file)))?;
         keep_date(&name, recorded);
         self.finish(Made { file: name, ..made });
         Ok(())
@@ -471,6 +472,7 @@ fn keep_date(file: &Path, original: Option<fs::Metadata>) {
     if let Ok(at) = was.modified() {
         times = times.set_modified(at);
     }
+    #[cfg(windows)]
     if let Ok(at) = was.created() {
         times = times.set_created(at);
     }
@@ -496,13 +498,14 @@ fn patiently(mut act: impl FnMut() -> Result<(), String>) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::consts::EXE_SUFFIX;
     use std::process::Command;
     use std::sync::Mutex;
 
     /// None without ffmpeg: what needs it isn't tested then.
     fn tools() -> Option<Tools> {
         let tools = match std::env::var_os("RECODER_TEST_FFMPEG_DIR").map(PathBuf::from) {
-            Some(dir) => Tools { ffmpeg: Some(dir.join("ffmpeg.exe")), ffprobe: Some(dir.join("ffprobe.exe")), source: recoder::ToolSource::System },
+            Some(dir) => Tools { ffmpeg: Some(dir.join(format!("ffmpeg{EXE_SUFFIX}"))), ffprobe: Some(dir.join(format!("ffprobe{EXE_SUFFIX}"))), source: recoder::ToolSource::System },
             None => recoder::find_tools(),
         };
         (tools.ffmpeg.is_some() && tools.ffprobe.is_some()).then_some(tools)
@@ -687,7 +690,7 @@ mod tests {
                 assert_eq!(room.files(), ["clip (converted).mp4", "clip.mp4"]);
             }
         });
-        let said = ["Re-encoding: clip.mp4", "made clip (converted).mp4", "Replacing original: clip.mp4", "let go of clip.mp4", "made clip.mp4", "finished"];
+        let said = ["Re-encoding: clip.mp4", "made clip (converted).mp4", "Replacing Original: clip.mp4", "let go of clip.mp4", "made clip.mp4", "finished"];
         assert_eq!(heard.said, said);
         assert_eq!(room.files(), ["bin", "clip.mp4"]);
         assert_eq!(fs::read(room.folder.join("bin/clip.mp4")).unwrap(), original);
@@ -715,14 +718,14 @@ mod tests {
     #[test]
     fn both_files_are_kept_when_the_original_cannot_go() {
         let Some(room) = Room::new("kept") else { return };
-        let stuck = World { recycle: |_| Err("Access denied".into()), ..WORLD };
+        let stuck = World { recycle: |_| Err("Access Denied".into()), ..WORLD };
         let heard = room.run(stuck, vec![recode(true)], &Canceller::default(), |_| {});
-        assert_eq!(heard.said[4..], ["failed: Access denied. Both files kept", "finished"]);
+        assert_eq!(heard.said[4..], ["failed: Access Denied. Both Files Kept", "finished"]);
         assert_eq!(room.files(), ["clip (converted).mp4", "clip.mp4"]);
         // Windows asked whether to delete it for good, and the answer was no
         let asked = World { recycle: |_| Err("Cancelled".into()), ..WORLD };
         let heard = room.run(asked, vec![recode(true)], &Canceller::default(), |_| {});
-        assert_eq!(heard.said[4], "failed: Both files kept");
+        assert_eq!(heard.said[4], "failed: Both Files Kept");
     }
 
     #[test]
@@ -861,9 +864,9 @@ mod tests {
         let Some(room) = Room::new("panic") else { return };
         let broken = World { recycle: |_| panic!("on purpose"), ..WORLD };
         let heard = room.run(broken, vec![recode(true)], &Canceller::default(), |_| {});
-        assert_eq!(heard.said[4..], ["failed: Unexpected error", "finished"]);
+        assert_eq!(heard.said[4..], ["failed: Unexpected Error", "finished"]);
         // nothing to work on is an error too, not silence
         let rx = spawn_with(WORLD, &Context::default(), &room.tools, &Encoders::default(), Input::default(), vec![recode(false)], &Canceller::default());
-        assert!(matches!(&rx.iter().collect::<Vec<_>>()[..], [Msg::Failed(why), Msg::Finished] if why == "No file"));
+        assert!(matches!(&rx.iter().collect::<Vec<_>>()[..], [Msg::Failed(why), Msg::Finished] if why == "No File"));
     }
 }

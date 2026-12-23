@@ -1,47 +1,26 @@
-//! The window itself. Only the title strip moves it. Its edges, and all else that Windows has a say in, are seen to in
+//! The window itself. Only the title strip moves it. Its edges, and all else that the desktop has a say in, are seen to in
 //! `native`.
 
 use eframe::egui::{self, Context, Id, Order, PointerButton, Sense, Ui, Vec2, ViewportCommand};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_HIDE};
 
 use super::dialogs::Panel;
 use super::{Facts, Player, NAME};
 use crate::input::{self, Does};
-use crate::native::Awake;
+use crate::native::{self, Awake};
 use crate::wake::Wake;
-use crate::{chrome, shell};
+use crate::chrome;
 
 /// A pointer thrown at the top of a fullscreen picture must not tear it off the screen by accident.
 const TEAR_OFF: f32 = 24.0;
-
-pub fn handle(cc: &eframe::CreationContext<'_>) -> isize {
-    match cc.window_handle().map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
-        _ => 0,
-    }
-}
-
-pub fn is_minimised() -> bool {
-    unsafe { IsIconic(shell::window()) }.as_bool()
-}
-
-/// Off the screen at once, for whatever still has to be done before the process can end.
-pub fn hide() {
-    let _ = unsafe { ShowWindow(shell::window(), SW_HIDE) };
-}
 
 /// While somebody watches in this window or waits for it, programs that keep the processor busy elsewhere come second: a clip
 /// takes a small share of it, but takes it at the right moment. Not from the background, where that would be at a game's
 /// expense.
 pub fn go_first(first: bool) {
     // one under test is nobody's to wait for, unless that is what's measured
-    if cfg!(feature = "robot") && std::env::var_os("MVP_FIRST").is_none() {
-        return;
+    if !cfg!(feature = "robot") || std::env::var_os("MVP_FIRST").is_some() {
+        native::go_first(first);
     }
-    let class = if first { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
-    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
 }
 
 #[derive(Default)]
@@ -88,9 +67,10 @@ impl Player {
     /// What Windows does on the player's behalf: progress on the taskbar button, and a screen that stays on during a clip.
     /// Also runs while the window is minimised.
     pub(super) fn tell_windows(&mut self, ctx: &Context) {
-        let minimised = is_minimised();
+        let minimised = native::is_minimised();
         let active = !minimised && ctx.input(|i| i.focused);
-        if active {
+        // a dialog has the strip hidden
+        if active && self.panel.is_none() {
             self.jobs.seen();
         }
         if std::mem::replace(&mut self.active, active) != active {
@@ -101,6 +81,7 @@ impl Player {
                 // there may be no other chance: when Windows shuts down, nothing is asked to close
                 self.settings.window = place.to_string();
                 self.save_settings();
+                self.keep_place();
             }
         }
         self.native.progress(self.jobs.progress());
@@ -128,7 +109,7 @@ impl Player {
         if self.jobs.long().is_some() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.panel = Some(Panel::Leaving);
-            if is_minimised() {
+            if native::is_minimised() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             }
             ctx.request_repaint();

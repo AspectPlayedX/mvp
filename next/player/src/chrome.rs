@@ -49,9 +49,9 @@ pub enum Press {
     Clips,
 }
 
-/// How much detail the running time has: tenths when it stands still, which is when they can be read.
-fn detail(now: &Now, still: bool) -> Detail {
-    if still && now.duration < 600.0 {
+/// How much detail the running time has: tenths, except in long films.
+fn detail(now: &Now) -> Detail {
+    if now.duration < 600.0 {
         Detail::Tenths
     } else {
         Detail::Seconds
@@ -61,6 +61,8 @@ fn detail(now: &Now, still: bool) -> Detail {
 /// Where everything in the control row goes.
 #[derive(Debug, PartialEq)]
 pub struct Layout {
+    /// in a dialog, with the window's own behind it: the same buttons have other ids there
+    inner: bool,
     play: Rect,
     elapsed: Pos2,
     total: Pos2,
@@ -93,6 +95,7 @@ impl Layout {
         let strip_tall = if window.height() < 300.0 { 40.0 } else { STRIP };
         let strip_foot = window.bottom() - ROW - if long { LINE_GAP } else { STRIP_GAP };
         Layout {
+            inner: false,
             play: button(window.left() + 24.0),
             elapsed: pos2(left, y),
             total: pos2(right - total, y),
@@ -106,6 +109,24 @@ impl Layout {
             whole: Rect::from_min_max(pos2(window.left() + SIDE, window.bottom() - ROW - LINE_GAP + 6.0), pos2(window.right() - SIDE, y - 14.0)),
         }
     }
+
+    fn id(&self, name: &'static str) -> Id {
+        if self.inner { Id::unique(("inner", name)) } else { Id::unique(name) }
+    }
+}
+
+/// The same row in a dialog, on a line of its own: with the volume, and a plain timeline in `rest`.
+pub fn within(p: &Painter, line: Rect, now: &Now) -> Layout {
+    let slot = |detail| theme::figures_width(p, &clock(now.duration, detail), &theme::text(13.0));
+    let y = line.center().y;
+    let button = |x: f32| Rect::from_center_size(pos2(x, y), Vec2::splat(32.0));
+    let play = button(line.left() + 16.0);
+    let ramp = Rect::from_min_max(pos2(line.right() - 52.0, y - 7.0), pos2(line.right() - 4.0, y + 5.0));
+    let speaker = button(ramp.left() - 18.0);
+    let elapsed = pos2(play.right() + 4.0, y);
+    let total = pos2(speaker.left() - 6.0 - slot(Detail::Seconds), y);
+    let rest = Rect::from_min_max(pos2(elapsed.x + slot(detail(now)) + 10.0, y - 16.0), pos2(total.x - 10.0, y + 16.0));
+    Layout { inner: true, play, elapsed, total, speed: None, speaker, ramp: Some(ramp), fullscreen: Rect::NOTHING, rest, strip: Rect::NOTHING, whole: Rect::NOTHING }
 }
 
 /// Measure the row for this window and clip.
@@ -116,7 +137,7 @@ pub fn layout(p: &Painter, window: Rect, now: &Now) -> Layout {
     let slot = |detail| theme::figures_width(p, &clock(longest, detail), &font);
     let speed = if is_normal(now.speed) { 0.0 } else { p.layout_no_wrap(speed_text(now.speed), font.clone(), T1).size().x };
     // as wide as this clip's time ever gets, so that the timeline never moves
-    Layout::new(window, now.duration > timeline::LONG, slot(detail(now, true)), slot(Detail::Seconds), speed)
+    Layout::new(window, now.duration > timeline::LONG, slot(detail(now)), slot(Detail::Seconds), speed)
 }
 
 fn is_normal(speed: f64) -> bool {
@@ -128,16 +149,15 @@ pub fn speed_text(speed: f64) -> String {
 }
 
 /// The control row up to its timeline.
-pub fn row(ui: &mut Ui, at: &Layout, now: &Now, scrubbing: bool) -> Option<Press> {
-    let mut press = play_button(ui, at.play, now);
+pub fn row(ui: &mut Ui, at: &Layout, now: &Now) -> Option<Press> {
+    let mut press = play_button(ui, at.play, at.id("play"), now);
     let font = theme::text(13.0);
-    let still = now.paused || now.ended || scrubbing;
-    theme::figures(ui.painter(), at.elapsed, &clock(now.position, detail(now, still)), &font, T1);
+    theme::figures(ui.painter(), at.elapsed, &clock(now.position, detail(now)), &font, T1);
     if now.duration > 0.0 {
-        theme::figures(ui.painter(), at.total, &clock(now.duration, Detail::Seconds), &font, T2);
+        theme::figures(ui.painter(), at.total, &clock(now.duration, Detail::Seconds), &font, T1);
     }
     if let Some(rect) = at.speed {
-        if tip(flat(ui, rect, Id::unique("speed"), "Normal speed"), "Normal speed", "").clicked() {
+        if tip(flat(ui, rect, Id::unique("speed"), "Normal Speed"), "Normal Speed", "").clicked() {
             press = Some(Press::NormalSpeed);
         }
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, speed_text(now.speed), font, T1);
@@ -147,12 +167,12 @@ pub fn row(ui: &mut Ui, at: &Layout, now: &Now, scrubbing: bool) -> Option<Press
 
 /// Its last button. Drawn after the volume: Tab goes through them in the order in which they are drawn.
 pub fn fullscreen(ui: &mut Ui, at: &Layout, fullscreen: bool) -> Option<Press> {
-    let name = if fullscreen { "Exit fullscreen" } else { "Fullscreen" };
+    let name = if fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
     let button = theme::icon_button(ui, at.fullscreen, Id::unique("fullscreen"), name, |p, c, color| icons::fullscreen(p, c, color, fullscreen));
     tip(button, name, "F").clicked().then_some(Press::Fullscreen)
 }
 
-fn play_button(ui: &mut Ui, rect: Rect, now: &Now) -> Option<Press> {
+fn play_button(ui: &mut Ui, rect: Rect, id: Id, now: &Now) -> Option<Press> {
     let name = if now.ended {
         "Replay"
     } else if now.paused {
@@ -161,8 +181,8 @@ fn play_button(ui: &mut Ui, rect: Rect, now: &Now) -> Option<Press> {
         "Pause"
     };
     let ctx = ui.ctx().clone();
-    let still = motion::fade(&ctx, Id::unique("play-icon"), now.paused || now.ended, 0.10, 0.10);
-    let button = theme::icon_button(ui, rect, Id::unique("play"), name, |p, c, color| {
+    let still = motion::fade(&ctx, id.with("icon"), now.paused || now.ended, 0.10, 0.10);
+    let button = theme::icon_button(ui, rect, id, name, |p, c, color| {
         if still < 1.0 {
             icons::pause(p, c, color.gamma_multiply(1.0 - still));
         }
@@ -190,14 +210,14 @@ pub fn volume(ui: &mut Ui, at: &Layout, now: &Now, alone: bool, changing: f32, g
     }
     let name = if now.muted { "Unmute" } else { "Mute" };
     let icon = |p: &Painter, c: Pos2, color: Color32| icons::speaker(p, c, color, level, now.muted);
-    if tip(theme::icon_button(ui, at.speaker, Id::unique("mute"), name, icon), name, "M").clicked() {
+    if tip(theme::icon_button(ui, at.speaker, at.id("mute"), name, icon), name, "M").clicked() {
         press = Some(Press::Mute);
     }
 
     let mut above = at.speaker.center_top();
     if let Some(ramp) = at.ramp {
         above = pos2(ramp.center().x, ramp.top());
-        let response = ui.interact(ramp.expand2(vec2(4.0, 10.0)), Id::unique("volume"), GROUND);
+        let response = ui.interact(ramp.expand2(vec2(4.0, 10.0)), at.id("volume"), GROUND);
         response.widget_info(|| WidgetInfo::slider(true, now.volume, "Volume"));
         let held = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
         if let Some(at) = response.interact_pointer_pos().filter(|_| held || response.clicked()) {
@@ -207,7 +227,7 @@ pub fn volume(ui: &mut Ui, at: &Layout, now: &Now, alone: bool, changing: f32, g
             }
         }
         // 3 high at the left and 12 at the right: louder is higher, as on the timeline
-        let shown = if held { level } else { motion::spring(ui.ctx(), Id::unique("volume-level"), level, 0.15) };
+        let shown = if held { level } else { motion::spring(ui.ctx(), at.id("volume-level"), level, 0.15) };
         let height = |x: f32| lerp(3.0..=12.0, x);
         let part = |from: f32, to: f32, color: Color32| {
             if to > from {
@@ -248,30 +268,28 @@ pub struct Marks<'a> {
     /// a cut is running: what it is doing, and how far it is
     pub cutting: Option<(&'static str, f32)>,
     pub can_copy: bool,
-    /// the playhead is being dragged
-    pub scrubbing: bool,
 }
 
 /// The control row while trimming. What doesn't fit goes, least important first.
 pub fn trim_row(ui: &mut Ui, window: Rect, now: &Now, marks: &Marks) -> Option<Press> {
     let y = window.bottom() - ROW / 2.0;
-    let mut press = play_button(ui, Rect::from_center_size(pos2(window.left() + 24.0, y), Vec2::splat(32.0)), now);
+    let mut press = play_button(ui, Rect::from_center_size(pos2(window.left() + 24.0, y), Vec2::splat(32.0)), Id::unique("play"), now);
     let (plain, bold) = (theme::text(13.0), theme::strong(13.0));
     let wide = |s: &str, font| ui.painter().layout_no_wrap(s.to_owned(), font, T1).size().x;
     let figures = |s: &str| theme::figures_width(ui.painter(), s, &plain);
 
     let marking = marks.trim.anchor;
-    let long = if marks.too_short { "Too short".to_owned() } else { length(marks.trim.length()) };
+    let long = if marks.too_short { "Too Short".to_owned() } else { length(marks.trim.length()) };
     let note = match marks.lead_in {
-        _ if marking.is_some() => Some(("T to set end".to_owned(), T1)),
-        Some(at) => Some((format!("Starts at {}", clock(at, Detail::Exact)), MARKER)),
+        _ if marking.is_some() => Some(("T To Set End".to_owned(), T1)),
+        Some(at) => Some((format!("Starts At {}", clock(at, Detail::Exact)), MARKER)),
         None => None,
     };
 
     let words = ["Start", "End"].map(|word| wide(word, plain.clone()) + 6.0);
     let long_wide = theme::figures_width(ui.painter(), &long, &bold);
     // as wide as in the row without marks, where it stands in the same place
-    let elapsed = figures(&clock(now.duration, detail(now, true)));
+    let elapsed = figures(&clock(now.duration, detail(now)));
     let note_wide = note.as_ref().map_or(0.0, |(s, _)| wide(s, plain.clone()) + 20.0);
     let times = |detail| [marks.trim.start, marks.trim.end].map(|t| clock(t, detail));
     let time_wide = |times: &[String; 2]| figures(&times[0]).max(figures(&times[1]));
@@ -298,15 +316,14 @@ pub fn trim_row(ui: &mut Ui, window: Rect, now: &Now, marks: &Marks) -> Option<P
     }
     let mut x = window.left() + 46.0;
     if elapsed_too {
-        let still = now.paused || now.ended || marks.scrubbing;
-        theme::figures(ui.painter(), pos2(window.left() + 48.0, y), &clock(now.position, detail(now, still)), &plain, T1);
+        theme::figures(ui.painter(), pos2(window.left() + 48.0, y), &clock(now.position, detail(now)), &plain, T1);
         x += elapsed + 10.0;
     }
     for (i, (word, key, id, what)) in [("Start", "I", "mark-start", Press::SetStart), ("End", "O", "mark-end", Press::SetEnd)].into_iter().enumerate() {
         let width = 12.0 + time_wide + if words_too { words[i] } else { 0.0 };
         let rect = Rect::from_min_size(pos2(x, y - 14.0), vec2(width, 28.0));
         let response = flat(ui, rect, Id::unique(id), &format!("{word} {}", shown[i]));
-        if tip(response, if i == 0 { "Set start" } else { "Set end" }, key).clicked() {
+        if tip(response, if i == 0 { "Set Start" } else { "Set End" }, key).clicked() {
             press = Some(what);
         }
         let mut at = rect.left() + 6.0;
@@ -359,7 +376,7 @@ pub fn trim_row(ui: &mut Ui, window: Rect, now: &Now, marks: &Marks) -> Option<P
     if export && tip(button(ui, place(widths[1]), "Export", Fill::Quiet, idle), "Export", "E").clicked() {
         press = Some(Press::Export);
     }
-    if copy && tip(button(ui, place(widths[2]), "Copy", Fill::Quiet, idle), "Cut and copy", "Ctrl+C").clicked() {
+    if copy && tip(button(ui, place(widths[2]), "Copy", Fill::Quiet, idle), "Cut And Copy", "Ctrl+C").clicked() {
         press = Some(Press::Copy);
     }
     let rect = place(widths[3]);
@@ -428,7 +445,7 @@ impl Naming {
         let place = Rect::from_min_max(pos2(room.left(), whole.top()), pos2(room.left() + wide + 2.0, whole.bottom()));
         let edit = TextEdit::singleline(self.form.name()).id(id).char_limit(LONGEST).frame(Frame::NONE).align(Align2::LEFT_CENTER).font(theme::text(13.0)).text_color(T1);
         let field = ui.put(place, edit);
-        field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "File name"));
+        field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "File Name"));
         ui.painter().text(pos2(place.right(), room.center().y), Align2::LEFT_CENTER, &ext, theme::text(13.0), T2);
         if let Some(says) = problem {
             ui.painter().text(pos2(whole.right() + 8.0, room.center().y), Align2::LEFT_CENTER, says, theme::text(12.0), theme::ERROR);
@@ -472,11 +489,11 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title, naming: Option<&mut Naming
         // right over Play
         let rect = Rect::from_center_size(pos2(strip.left() + 24.0, strip.center().y), vec2(32.0, 28.0));
         let back = ui.interact(rect, Id::unique("back"), sense);
-        back.widget_info(|| WidgetInfo::labeled(Role::Button, title.live, "Start screen"));
+        back.widget_info(|| WidgetInfo::labeled(Role::Button, title.live, "Start Screen"));
         ui.painter().rect_filled(rect, 6.0, theme::veiled(ui, &back, 0.0, 12.0, 18.0));
         icons::back(ui.painter(), rect.center(), T1);
         theme::focus_ring(ui, &back, rect.shrink(2.0), 4.0);
-        if theme::tip(back, "Start screen", "").clicked() {
+        if theme::tip(back, "Start Screen", "").clicked() {
             press = Some(Press::Back);
         }
         left = rect.right() + 4.0 + NAME_PAD;
@@ -505,7 +522,7 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title, naming: Option<&mut Naming
         }
         theme::focus_ring(ui, &button, whole.shrink(2.0), 4.0);
         // the list itself says what it is
-        let button = if title.listing { button } else { theme::tip(button, "Clips", "Double-click to rename") };
+        let button = if title.listing { button } else { theme::tip(button, "Clips", "Double-Click To Rename") };
         if button.clicked() {
             press = Some(Press::Clips);
         }
@@ -619,7 +636,7 @@ mod tests {
             for width in (360..960).step_by(4) {
                 for (anchor, lead_in, too_short) in [(None, None, false), (None, Some(start - 0.9), false), (Some(start), None, false), (Some(start), None, true)] {
                     let trim = Trim { start, end, anchor };
-                    let marks = Marks { trim: &trim, lead_in, too_short, cutting: None, can_copy: true, scrubbing: false };
+                    let marks = Marks { trim: &trim, lead_in, too_short, cutting: None, can_copy: true };
                     let [texts, buttons] = trim_row_in(&ctx, width as f32, &marks, 12.0 * HOUR);
                     let case = format!("{start} to {end} at {width}, {anchor:?}, {lead_in:?}, {too_short}");
                     assert!(buttons.iter().any(|(name, _)| name == "Cut") && buttons.iter().any(|(name, _)| name == "Cancel"), "{case}");
@@ -627,7 +644,7 @@ mod tests {
                         assert!(at.left() >= 0.0 && at.right() <= width as f32, "{text} out of the window: {case}");
                         for (name, button) in &buttons {
                             // said in place of the times where there is no other room for it
-                            let instead = text == "Too short" && (name.starts_with("Start") || name.starts_with("End"));
+                            let instead = text == "Too Short" && (name.starts_with("Start") || name.starts_with("End"));
                             assert!(instead || button.contains_rect(*at) || !button.shrink(0.5).intersects(*at), "{text} on {name}: {case}");
                         }
                         for (other, near) in &texts[..i] {

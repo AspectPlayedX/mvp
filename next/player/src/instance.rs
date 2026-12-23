@@ -14,25 +14,10 @@ pub enum Launch {
     Alone,
 }
 
-#[cfg(windows)]
 pub use imp::Listener;
 
-#[cfg(windows)]
 pub fn start(file: Option<&Path>) -> Launch {
     imp::start_as(&imp::pipe_name(), file)
-}
-
-#[cfg(not(windows))]
-pub struct Listener;
-
-#[cfg(not(windows))]
-impl Listener {
-    pub fn listen(self, _window: isize, _on_launch: impl FnMut(Option<PathBuf>) -> bool + Send + 'static) {}
-}
-
-#[cfg(not(windows))]
-pub fn start(_file: Option<&Path>) -> Launch {
-    Launch::Alone
 }
 
 /// The other player may have another working folder, so files go by their full path. Anything else (a link) goes as is.
@@ -44,7 +29,6 @@ pub fn full_path(file: &Path) -> PathBuf {
     }
 }
 
-#[cfg(windows)]
 mod imp {
     use std::ffi::{c_void, OsString};
     use std::fs::{File, OpenOptions};
@@ -198,7 +182,7 @@ mod imp {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;

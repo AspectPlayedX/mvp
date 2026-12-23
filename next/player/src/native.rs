@@ -12,6 +12,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use eframe::egui::{Context, Pos2, Rect, ViewportCommand};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -24,6 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -35,15 +37,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::desktop::fit;
+pub use crate::desktop::{Awake, Preferences, Progress, SMALLEST};
 use crate::drag::{self, Drags, Files};
 use crate::shell;
 
+/// Clips can be pulled out of the window into another program.
+pub const DRAGS_OUT: bool = true;
+
 /// How near the picture must come to the clip's shape to snap to it while the window is resized by hand.
 const MAGNET: f64 = 0.03;
-/// How near a new window must come to the clip's own size, or half of it, to open at exactly that.
-const CLEAN: f64 = 0.08;
-/// Smallest picture, in points. The same goes to winit as the smallest inner size.
-pub const SMALLEST: [f32; 2] = [360.0, 220.0];
 /// The strip along the top edge that resizes, in points. The other edges have borders outside the picture for that.
 const GRIP: i32 = 6;
 /// The part of the title strip, in points from the top, that a window pulled out of fullscreen may be held by.
@@ -58,38 +61,28 @@ const WM_OPEN_MENU: u32 = WM_APP + 0x22;
 
 const STAY: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0);
 
-/// What a job is doing, for the taskbar button.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Progress {
-    None,
-    /// at work, and no telling how far
-    Busy,
-    /// 0 to 1
-    Part(f32),
-    Failed,
+pub type Handle = isize;
+
+pub fn handle(cc: &eframe::CreationContext<'_>) -> Handle {
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+        _ => 0,
+    }
 }
 
-/// What must not go to sleep while nobody touches the mouse.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Awake {
-    #[default]
-    Nothing,
-    /// a job is running
-    Computer,
-    /// a clip is playing
-    Screen,
+pub fn is_minimised() -> bool {
+    unsafe { IsIconic(shell::window()) }.as_bool()
 }
 
-/// What the user has set in Windows and the interface goes by.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Preferences {
-    /// "Animation effects"
-    pub animations: bool,
-    /// how long a message stays, in seconds
-    pub message: f32,
-    /// longest time between the clicks of a double-click, in seconds
-    pub double_click: f32,
-    pub high_contrast: bool,
+/// Off the screen at once, for whatever still has to be done before the process can end.
+pub fn hide() {
+    let _ = unsafe { ShowWindow(shell::window(), SW_HIDE) };
+}
+
+/// Before other programs that keep the processor busy, or among them.
+pub fn go_first(first: bool) {
+    let class = if first { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
 }
 
 impl Preferences {
@@ -170,7 +163,7 @@ pub struct Native {
 
 impl Native {
     /// Once, from the app's constructor, while the window is still hidden. Stays until the process ends.
-    pub fn attach(window: isize, ctx: &Context) -> &'static Native {
+    pub fn attach(window: Handle, ctx: &Context) -> &'static Native {
         let window = HWND(window as *mut c_void);
         shell::set_window(window);
         let native: &'static Native = Box::leak(Box::new(Native {
@@ -327,15 +320,20 @@ impl Native {
         }
     }
 
+    pub fn can_stay_on_top(&self) -> bool {
+        true
+    }
+
     /// The menu every title bar has, at this point of the picture. Like a drag it starts from a message of its own, so the picture
-    /// goes on moving until something is chosen.
-    pub fn system_menu(&self, at: Pos2) {
+    /// goes on moving until something is chosen. False where there is none, which here there always is.
+    pub fn system_menu(&self, at: Pos2) -> bool {
         let scale = self.ctx.pixels_per_point();
         let mut p = POINT { x: (at.x * scale).round() as i32, y: (at.y * scale).round() as i32 };
         unsafe {
             let _ = ClientToScreen(self.window, &mut p);
             let _ = PostMessageW(Some(self.window), WM_OPEN_MENU, WPARAM(0), packed(p));
         }
+        true
     }
 
     /// Whether our own file is under the pointer right now.
@@ -665,19 +663,6 @@ fn is_allowed(window: HWND, r: &RECT) -> bool {
     wide(r) >= limits.ptMinTrackSize.x && high(r) >= limits.ptMinTrackSize.y
 }
 
-/// The picture for a clip that opens in a window of `area`: that much of it in the clip's shape, but neither smaller than `least`
-/// nor larger than the `room`; a clip too long for both gets bars. If the clip's own size or half of it is near, exactly that, so
-/// that its pixels stay clean.
-pub fn fit(clip: (u32, u32), area: f64, least: [f64; 2], room: [f64; 2]) -> [f64; 2] {
-    let whole = clip.0 as f64;
-    let shape = whole / clip.1 as f64;
-    let (narrowest, widest) = (least[0].max(least[1] * shape), room[0].min(room[1] * shape));
-    let w = (area * shape).sqrt().max(narrowest).min(widest);
-    let clean = [whole, whole / 2.0].into_iter().find(|clean| (w / clean - 1.0).abs() < CLEAN && (narrowest..=widest).contains(clean));
-    let w = clean.unwrap_or(w);
-    [w.max(least[0]), (w / shape).max(least[1])]
-}
-
 /// `r` moved so far that it lies within `room`, and cut to it where it is too large.
 fn inside(r: RECT, room: RECT) -> RECT {
     let (w, h) = (wide(&r).min(wide(&room)), high(&r).min(high(&room)));
@@ -847,20 +832,6 @@ pub(crate) mod tests {
     /// what the taskbar leaves of it
     const ROOM: RECT = RECT { left: 0, top: 0, right: 2560, bottom: 1392 };
     const WIDE: f64 = 16.0 / 9.0;
-
-    #[test]
-    fn a_new_window_takes_the_shape_of_the_clip() {
-        let fit = |clip, area| fit(clip, area, [360.0, 220.0], [2560.0, 1392.0]).map(|side| side.round() as i32);
-        assert_eq!(fit((2560, 1440), 1280.0 * 700.0), [1280, 720], "half the clip is near enough to be exactly that");
-        assert_eq!(fit((1280, 720), 1240.0 * 700.0), [1280, 720], "and so is the clip itself");
-        assert_eq!(fit((2560, 1440), 960.0 * 540.0), [960, 540], "otherwise the area stays");
-        assert_eq!(fit((1080, 1920), 1280.0 * 720.0), [720, 1280], "a phone clip stands upright");
-        assert_eq!(fit((3840, 2160), 4000.0 * 3000.0), [2475, 1392], "nothing is larger than the screen");
-        assert_eq!(fit((320, 240), 100.0 * 100.0), [360, 270], "nor smaller than the interface can take");
-        assert_eq!(fit((340, 255), 100.0 * 100.0), [360, 270], "not even to match the clip");
-        assert_eq!(fit((6400, 100), 1280.0 * 720.0), [2560, 220], "a strip that is thinner than that gets bars");
-        assert_eq!(fit((100, 4000), 1280.0 * 720.0), [360, 1392]);
-    }
 
     #[test]
     fn a_window_from_a_screen_that_is_gone_moves_onto_one_that_is_there() {

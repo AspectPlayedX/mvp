@@ -121,8 +121,8 @@ impl Robot {
 
     /// The middle of what is written like this, the topmost one if there are several.
     fn find(&self, text: &str) -> Option<Pos2> {
-        let whole = self.texts.iter().rfind(|(t, _)| t == text);
-        whole.or_else(|| self.texts.iter().rfind(|(t, _)| t.starts_with(text))).map(|(_, rect)| rect.center())
+        let whole = self.texts.iter().rfind(|(t, _)| t.eq_ignore_ascii_case(text));
+        whole.or_else(|| self.texts.iter().rfind(|(t, _)| t.to_lowercase().starts_with(&text.to_lowercase()))).map(|(_, rect)| rect.center())
     }
 
     pub fn play(&mut self, ctx: &Context, raw: &mut RawInput, at_rest: bool) {
@@ -280,11 +280,13 @@ impl super::Player {
         let at_rest = (self.transport.now().loaded || self.error.is_some() || self.clip.is_none())
             && !self.transport.is_opening()
             && self.transport.is_settled()
+            && self.transport.is_covered() == [false; 2]
+            && (self.cinema.is_settled() || !self.panel.as_ref().is_some_and(|panel| matches!(panel.name(), "vertical" | "look")))
             && !self.jobs.is_running()
             && self.asked.is_empty();
         let Some(robot) = &mut self.robot else { return };
         if robot.sweep.is_some() {
-            eprintln!("OVER {{\"at\": {:.4}, {}, \"position\": {:.4}, \"drawn\": {}}}", robot.began.elapsed().as_secs_f64(), self.timeline.told_over(), self.transport.mpv.state().position, crate::mpv::DRAWN.load(std::sync::atomic::Ordering::Relaxed));
+            eprintln!("OVER {{\"at\": {:.4}, {}, \"position\": {:.4}, \"shown\": {:.4}, \"drawn\": {}}}", robot.began.elapsed().as_secs_f64(), self.timeline.told_over(), self.transport.mpv.state().position, self.transport.now().position, crate::mpv::DRAWN.load(std::sync::atomic::Ordering::Relaxed));
         }
         robot.play(ctx, raw, at_rest);
         let (curious, open, dropped) = (std::mem::take(&mut robot.curious), robot.open.take(), robot.dropped.take());
@@ -305,6 +307,7 @@ impl super::Player {
             Some("vertical") => self.open_vertical(ctx, at),
             Some("merge") => self.show_merge(ctx),
             Some("volume") => self.show_volume_of_tracks(),
+            Some("look") => self.show_look(),
             Some("uploads") => self.panel = Some(super::dialogs::Panel::Uploads),
             Some("settings") => self.panel = Some(super::dialogs::Panel::Settings),
             _ => {}
@@ -314,7 +317,10 @@ impl super::Player {
         let now = self.transport.now();
         let trim = self.trim.map_or("null".to_owned(), |t| format!("[{:.4}, {:.4}, {}]", t.start, t.end, t.anchor.is_some()));
         let heard = self.clip.as_ref().map(|c| c.heard.clone()).unwrap_or_default();
-        let subtitles = self.transport.mpv.state().tracks.iter().filter(|t| t.kind == crate::mpv::Kind::Subtitle && t.selected).count();
+        let seen: Vec<i64> = self.transport.mpv.state().tracks.iter().filter(|t| t.kind == crate::mpv::Kind::Subtitle && t.selected).map(|t| t.id).collect();
+        let subtitles = seen.len();
+        let small = self.cinema.now();
+        let inner = format!("[{:.3}, {:.3}, {}, {}]", small.position, small.duration, small.paused, small.ended);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map_or("null".to_owned(), |r| format!("[{:.0}, {:.0}]", r.rect.center().x, r.rect.center().y));
         let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -324,7 +330,7 @@ impl super::Player {
         let listed: Vec<String> = listed.iter().map(|e| name(&e.path)).collect();
         let dirs: Vec<String> = if self.clip.is_none() && self.settings.browsing { self.start.browse.shown.dirs.iter().map(|dir| format!("{}{}", name(&dir.path), if dir.hidden { " (hidden)" } else { "" })).collect() } else { Vec::new() };
         eprintln!(
-            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"cursor\": {:?}, \"aim\": {:?}, \"picked\": {picked:?}, \"listed\": {listed:?}, \"dirs\": {dirs:?}, \"list\": {}, \"naming\": {}, \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
+            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"seen\": {seen:?}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"cursor\": {:?}, \"aim\": {:?}, \"picked\": {picked:?}, \"listed\": {listed:?}, \"dirs\": {dirs:?}, \"list\": {}, \"naming\": {}, \"inner\": {inner}, \"menu\": [{}, {}], \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
             self.clip.as_ref().map_or("", |c| c.name.as_str()),
             now.loaded,
             now.position,
@@ -344,6 +350,8 @@ impl super::Player {
             self.start.aim.as_ref().map(|(path, _)| name(path)).unwrap_or_default(),
             self.clips.is_open(),
             self.naming.is_some(),
+            self.settings.menu_size,
+            self.settings.menu_follows,
         );
     }
 }

@@ -32,11 +32,11 @@ pub struct Tools {
 
 impl Tools {
     pub(crate) fn ffmpeg(&self) -> Result<&Path, String> {
-        self.ffmpeg.as_deref().ok_or_else(|| "ffmpeg not found".into())
+        self.ffmpeg.as_deref().ok_or_else(|| "FFmpeg Not Found".into())
     }
 
     pub(crate) fn ffprobe(&self) -> Result<&Path, String> {
-        self.ffprobe.as_deref().ok_or_else(|| "ffprobe not found".into())
+        self.ffprobe.as_deref().ok_or_else(|| "FFprobe Not Found".into())
     }
 }
 
@@ -48,28 +48,34 @@ fn exe(name: &str) -> String {
     }
 }
 
-fn hidden(program: &Path, priority: u32) -> Command {
+fn hidden(program: &Path, gives_way: bool) -> Command {
     let mut c = Command::new(program);
     c.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW | priority);
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        c.creation_flags(CREATE_NO_WINDOW | if gives_way { BELOW_NORMAL_PRIORITY_CLASS } else { 0 });
     }
+    #[cfg(target_os = "linux")]
+    if gives_way {
+        crate::job::give_way(&mut c);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = gives_way;
     c
 }
 
 /// A command that never waits for input and never flashes a console window. For what someone waits a second or two for:
 /// at a lower priority a busy PC would let it starve.
 pub(crate) fn command(program: &Path) -> Command {
-    hidden(program, 0)
+    hidden(program, false)
 }
 
 /// The same for encodes, which take minutes and every processor core: a game running beside them must keep its frames.
 pub(crate) fn worker(program: &Path) -> Command {
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
-    hidden(program, BELOW_NORMAL_PRIORITY_CLASS)
+    hidden(program, true)
 }
 
 // Locating ffmpeg
@@ -95,7 +101,7 @@ fn find_in_winget_packages(packages: &Path, exe_name: &str) -> Option<PathBuf> {
 }
 
 /// Locate a system-wide ffmpeg/ffprobe on the path, or in the usual Windows install spots.
-fn find_system_tool(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_system_tool(name: &str) -> Option<PathBuf> {
     let exe_name = exe(name);
     if let Some(paths) = env::var_os("PATH") {
         if let Some(found) = env::split_paths(&paths).map(|d| d.join(&exe_name)).find(|c| c.is_file()) {
@@ -184,7 +190,7 @@ pub(crate) fn run_until(command: &mut Command, timeout: Duration, cancel: &Cance
     let Ok(stdout) = stdout else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("ffmpeg took too long".into());
+        return Err("FFmpeg Took Too Long".into());
     };
     if cancel.is_cancelled() {
         let _ = child.wait();
@@ -221,7 +227,7 @@ fn truncate(text: &str, max: usize) -> String {
 /// so a machine with no NVIDIA card still lists hevc_nvenc. The only reliable check is to encode a fraction of a second
 /// of blank video and see whether it succeeds. Returns ffmpeg's own complaint when it doesn't.
 fn encoder_works(tools: &Tools, name: &str, until: Instant) -> Result<(), String> {
-    let Some(ffmpeg) = &tools.ffmpeg else { return Err("ffmpeg is not installed".into()) };
+    let Some(ffmpeg) = &tools.ffmpeg else { return Err("FFmpeg Is Not Installed".into()) };
     let mut reason = String::new();
     // Some encoders reject very small frames, so a failure at the smaller size is retried larger before it counts.
     for size in ["640x480", "1280x720"] {

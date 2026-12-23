@@ -4,6 +4,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::ops::Range;
+#[cfg(not(windows))]
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+#[cfg(windows)]
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -133,19 +136,57 @@ impl Desk {
 }
 
 /// A file that Windows keeps in its cache rather than on the disk, and deletes when we close it, however we end.
+#[cfg(windows)]
 fn scratch() -> Option<File> {
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const TEMPORARY: u32 = 0x100;
-    static NUMBER: AtomicU32 = AtomicU32::new(0);
-    let name = format!("mvp-next-{}-{}.pictures", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
+    let name = scratch_name();
     let mut open = OpenOptions::new();
     open.read(true).write(true).create(true).truncate(true).share_mode(0).attributes(TEMPORARY).custom_flags(DELETE_ON_CLOSE);
     open.open(std::env::temp_dir().join(name)).ok()
 }
 
+/// A file that has no name from the start, and so goes when we close it, however we end. Where there is a choice it isn't in /tmp,
+/// which on many systems is memory.
+#[cfg(not(windows))]
+fn scratch() -> Option<File> {
+    let disk = [std::path::PathBuf::from("/var/tmp"), std::env::temp_dir()];
+    disk.iter().find_map(|dir| {
+        let path = dir.join(scratch_name());
+        let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).ok()?;
+        std::fs::remove_file(&path).ok()?;
+        Some(file)
+    })
+}
+
+fn scratch_name() -> String {
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    format!("mvp-next-{}-{}.pictures", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+    file.seek_read(into, at)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, from: &[u8], at: u64) -> std::io::Result<usize> {
+    file.seek_write(from, at)
+}
+
+#[cfg(not(windows))]
+fn read_at(file: &File, into: &mut [u8], at: u64) -> std::io::Result<usize> {
+    FileExt::read_at(file, into, at)
+}
+
+#[cfg(not(windows))]
+fn write_at(file: &File, from: &[u8], at: u64) -> std::io::Result<usize> {
+    FileExt::write_at(file, from, at)
+}
+
 fn read_all(file: &File, mut into: &mut [u8], mut at: u64) -> Option<()> {
     while !into.is_empty() {
-        let n = file.seek_read(into, at).ok().filter(|n| *n > 0)?;
+        let n = read_at(file, into, at).ok().filter(|n| *n > 0)?;
         (into, at) = (&mut into[n..], at + n as u64);
     }
     Some(())
@@ -153,7 +194,7 @@ fn read_all(file: &File, mut into: &mut [u8], mut at: u64) -> Option<()> {
 
 fn write_all(file: &File, mut from: &[u8], mut at: u64) -> Option<()> {
     while !from.is_empty() {
-        let n = file.seek_write(from, at).ok().filter(|n| *n > 0)?;
+        let n = write_at(file, from, at).ok().filter(|n| *n > 0)?;
         (from, at) = (&from[n..], at + n as u64);
     }
     Some(())

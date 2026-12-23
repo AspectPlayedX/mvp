@@ -95,7 +95,9 @@ impl Clips {
         let stays = |e: &&Entry| !folder.is_leaving(&e.path);
         match self.of {
             Of::All => self.all.iter().filter(stays).cloned().collect(),
-            Of::Folder => folder.entries().to_vec(),
+            Of::Folder if folder.is_by_name() => folder.entries().to_vec(),
+            // the newest first, as everywhere
+            Of::Folder => folder.entries().iter().rev().cloned().collect(),
             Of::Starred => self.stars.get().into_iter().flatten().filter(stays).cloned().collect(),
         }
     }
@@ -156,7 +158,7 @@ impl Player {
         part.painter().add(theme::pane(self.glass(), theme::Pane::Dialog).paint(place));
         let chosen = self.clip_rows(&mut part, place).filter(|_| self.clips.open);
         if let Some(path) = chosen {
-            self.load(ctx, &path, 0.0, true);
+            self.open(ctx, &path);
         }
     }
 
@@ -172,7 +174,7 @@ impl Player {
 
         let head = rect.with_max_y(rect.top() + HEAD).shrink2(vec2(EDGE, 8.0));
         let mut of = self.clips.of;
-        let picked = ui.scope_builder(UiBuilder::new().max_rect(head), |ui| theme::segmented(ui, &mut of, &[(Of::All, "All clips"), (Of::Folder, "This folder"), (Of::Starred, "Favourites")])).inner;
+        let picked = ui.scope_builder(UiBuilder::new().max_rect(head), |ui| theme::segmented(ui, &mut of, &[(Of::All, "All Clips"), (Of::Folder, "This Folder"), (Of::Starred, "Favourites")])).inner;
         if picked {
             (self.clips.of, self.clips.shown, self.clips.view[1], self.clips.cursor) = (of, None, 0.0, None);
             self.picked.clear();
@@ -186,7 +188,7 @@ impl Player {
         if entries.is_empty() {
             self.picked.clear();
             if self.clips.found.get().is_some() {
-                ui.painter().text(body.center(), Align2::CENTER_CENTER, if of == Of::Starred { "No favourites" } else { "No clips" }, theme::text(13.0), T2);
+                ui.painter().text(body.center(), Align2::CENTER_CENTER, if of == Of::Starred { "No Favourites" } else { "No Clips" }, theme::text(13.0), T2);
             }
             return None;
         }
@@ -194,7 +196,7 @@ impl Player {
         let body = if picked > 0 {
             // what is selected may be out of view
             let line = body.with_max_y(body.top() + SELECTED);
-            theme::figures(ui.painter(), pos2(line.left() + 16.0, line.top() + 9.0), &format!("{picked} selected"), &theme::text(12.0), T1);
+            theme::figures(ui.painter(), pos2(line.left() + 16.0, line.top() + 9.0), &format!("{picked} Selected"), &theme::text(12.0), T1);
             body.with_min_y(line.bottom())
         } else {
             body

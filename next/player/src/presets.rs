@@ -1,5 +1,5 @@
-//! Blur configs saved under a name: one file each in %APPDATA%\Mvp Next\blur, in Blur's own form, so that they can be
-//! passed on and pasted there as well. What was used last is kept beside them, saved or not.
+//! Blur configs saved under a name: one file each in the folder blur beside the settings, in Blur's own form, so that
+//! they can be passed on and pasted there as well. What was used last is kept beside them, saved or not.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -13,7 +13,7 @@ use crate::settings;
 pub const DEFAULT: &str = "Default";
 pub const FROM_BLUR: &str = "From Blur";
 
-const TAKEN: &str = "Name already used";
+const TAKEN: &str = "Name Already Used";
 
 #[derive(Default)]
 pub struct Presets {
@@ -66,7 +66,7 @@ impl Presets {
     /// A name for something new. Windows has the last word on it; the error is for the screen.
     fn free(&self, typed: &str, except: Option<&str>) -> Result<String, String> {
         if typed.trim().is_empty() {
-            return Err("Name it first".into());
+            return Err("Name It First".into());
         }
         let name = recoder::file_name(typed.trim(), "");
         let same = |other: &str| other.to_lowercase() == name.to_lowercase();
@@ -92,7 +92,7 @@ impl Presets {
     pub fn rename(&mut self, name: &str, typed: &str) -> Result<String, String> {
         let new = self.free(typed, Some(name))?;
         let (from, to) = self.file(name).zip(self.file(&new)).ok_or(NOT_SAVED)?;
-        fs::rename(from, to).map_err(|e| if e.kind() == ErrorKind::NotFound { "Preset not found" } else { NOT_SAVED })?;
+        fs::rename(from, to).map_err(|e| if e.kind() == ErrorKind::NotFound { "Preset Not Found" } else { NOT_SAVED })?;
         self.look();
         Ok(new)
     }
@@ -120,7 +120,7 @@ impl Presets {
     }
 }
 
-const NOT_SAVED: &str = "Can't save preset";
+const NOT_SAVED: &str = "Can't Save Preset";
 
 fn read(file: &Path) -> Option<BlurConfig> {
     BlurConfig::parse(&String::from_utf8_lossy(&fs::read(file).ok()?))
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(presets.save_as("dbd", &hard), Ok("dbd".into()));
         assert_eq!(presets.names(), ["dbd", "Valorant 60 fps"]);
         assert_eq!(presets.load("Valorant 60 fps"), Some(soft.clone()));
-        for (typed, why) in [("DBD", TAKEN), ("default", TAKEN), ("  ", "Name it first")] {
+        for (typed, why) in [("DBD", TAKEN), ("default", TAKEN), ("  ", "Name It First")] {
             assert_eq!(presets.save_as(typed, &soft), Err(why.into()), "{typed}");
         }
         // over itself, and then under another name, if only in another case

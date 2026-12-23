@@ -10,7 +10,7 @@ use crate::cut::MP4_LIKE;
 use crate::errors::{explain, explain_io};
 use crate::ffmpeg::{command, run_until, worker, Tools};
 pub(crate) use crate::job::Canceller;
-use crate::job::{run_job, QUIET, REPORT};
+use crate::job::{run_job, QUIET, REPORT, TIMED};
 use crate::names::{extended, file_size, same_path, sweep, unique_path, Kind, Scratch, Work};
 use crate::probe::{accept, keeps_subtitles, probe, probe_until, Audio, MediaInfo, Video};
 use crate::sound::{self, Sound};
@@ -140,6 +140,7 @@ impl<'a> Recipe<'a> {
             }
             a.extend(["-pix_fmt", pixel_format(v, self.codec, encoder)].map(String::from));
         }
+        a.extend(TIMED.map(String::from));
         a
     }
 
@@ -151,6 +152,7 @@ impl<'a> Recipe<'a> {
             // the graphics card reads the source too, to spare the processor
             a.extend(["-hwaccel", "auto"].map(OsString::from));
         }
+        a.extend(self.info.whole().into_iter().map(OsString::from));
         a.push("-i".into());
         a.push(self.info.path.clone().into());
         a.extend(self.picture(encoder).into_iter().map(OsString::from));

@@ -11,7 +11,7 @@ use recoder::{
     CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, MergeOptions, Part, Reel, Scaler, ToolSource, Tools, UpscaleOptions, VerticalOptions, Way,
 };
 
-const DAMAGED: &str = "File is damaged or incomplete";
+const DAMAGED: &str = "File Is Damaged Or Incomplete";
 
 fn tools() -> Option<Tools> {
     let tools = match std::env::var_os("RECODER_TEST_FFMPEG_DIR") {
@@ -89,14 +89,15 @@ impl Room {
     /// Every frame, upright, at this size. The file must decode without a complaint.
     fn pictures(&self, path: &Path, (width, height): (usize, usize), format: &str, bytes: usize) -> Vec<Vec<u8>> {
         let size = format!("scale={width}:{height}:flags=area");
-        let out = self.ffmpeg().arg("-i").arg(path).args(["-map", "0:V:0", "-fps_mode", "passthrough", "-vf", &size, "-f", "rawvideo", "-pix_fmt", format, "-"]).output().unwrap();
+        let out = self.ffmpeg().arg("-i").arg(path).args(["-map", "0:V:0", "-enc_time_base", "demux", "-fps_mode", "passthrough", "-vf", &size, "-f", "rawvideo", "-pix_fmt", format, "-"]).output().unwrap();
         assert!(out.stderr.is_empty(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
         out.stdout.chunks_exact(width * height * bytes).map(<[u8]>::to_vec).collect()
     }
 
-    /// The same in grey.
+    /// The same in grey, by the colours seen: stored brightness depends on how a clip mixes them.
     fn frames(&self, path: &Path, size: (usize, usize)) -> Vec<Vec<u8>> {
-        self.pictures(path, size, "gray", 1)
+        let grey = |p: &[u8]| ((u32::from(p[0]) * 3 + u32::from(p[1]) * 6 + u32::from(p[2])) / 10) as u8;
+        self.pictures(path, size, "rgb24", 3).iter().map(|picture| picture.chunks_exact(3).map(grey).collect()).collect()
     }
 
     /// The numbers its frames carry.
@@ -228,7 +229,7 @@ fn a_plain_cut_copies_from_the_keyframe_before_the_mark() {
     assert!((part.duration - 0.7).abs() < 0.05, "{part:?}");
     let silent = room.make("silent.mp4", &[&numbered("25", 1)], &h264("25"));
     let sound = CutOptions { source: silent, audio_only: true, start: 0.2, end: 0.8, ..options.clone() };
-    assert_eq!(cut(&room.tools, &sound, &Canceller::default(), |_| {}).unwrap_err(), "No sound in this file");
+    assert_eq!(cut(&room.tools, &sound, &Canceller::default(), |_| {}).unwrap_err(), "No Sound In This File");
 
     // the source itself is never a valid target
     let onto_source = CutOptions { target: source.clone(), overwrite: true, ..options };
@@ -470,7 +471,8 @@ fn small_pictures_stand_upright() {
         assert!(room.ffmpeg().args(["-display_rotation:v:0", degrees, "-i"]).arg(&sideways).args(["-c", "copy"]).arg(&source).status().unwrap().success());
         for (way, reel, pictures) in reeled(&room, &source) {
             let [w, h] = reel.size().map(|n| n as usize);
-            let whole = room.frames(&source, (w, h));
+            // they are brightness as it is stored
+            let whole = room.pictures(&source, (w, h), "gray", 1);
             let far = apart(&pictures[10][..w * h], &whole[30]);
             assert!(far < 12.0, "{way:?} {degrees}: {far}");
         }
@@ -653,7 +655,7 @@ fn every_scaler_makes_the_same_picture_larger() {
     let options = larger(&source, Scaler::Point, CodecKey::H264);
     let why = |options: UpscaleOptions| upscale(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap_err();
     assert_eq!(why(UpscaleOptions { lines: 180, ..options.clone() }), "Already 180p");
-    assert_eq!(why(UpscaleOptions { scaler: Scaler::Fsrcnnx, ..options }), "FSRCNNX shader not found");
+    assert_eq!(why(UpscaleOptions { scaler: Scaler::Fsrcnnx, ..options }), "FSRCNNX Shader Not Found");
     assert!(room.files().iter().all(|name| !name.contains("-temp")));
 }
 
@@ -686,7 +688,7 @@ fn a_clip_is_blurred_with_its_sound() {
     assert!((made.duration - 2.0).abs() < 0.1, "{}", made.duration);
     assert_eq!(made.path.file_name().unwrap(), "Schnée 'n' ice - blur.mp4");
     assert!(fractions.is_sorted() && fractions.iter().all(|f| (0.0..1.0).contains(f)));
-    assert!(!pictures.is_empty() && pictures.iter().all(|p| (p.width, p.height, p.rgba.len()) == (214, 120, 214 * 120 * 4)), "{} pictures", pictures.len());
+    assert!(!pictures.is_empty() && pictures.iter().all(|p| (p.width, p.height, p.rgba.len()) == (320, 180, 320 * 180 * 4)), "{} pictures", pictures.len());
     let sharp = room.frames(&source, (320, 180));
     let soft = room.frames(&made.path, (320, 180));
     assert!(apart(&sharp[60], &soft[60]) > 0.5, "nothing was blurred");
@@ -705,11 +707,11 @@ fn a_clip_is_blurred_with_its_sound() {
 
     // what it can't do it says, and leaves nothing behind
     let wrong = |config: BlurConfig| blur(&room.tools, &engine, &blurry(&source, config), &cancel, &mut |_| {}).unwrap_err();
-    assert_eq!(wrong(BlurConfig { interpolated_fps: "fast".into(), ..config.clone() }), "Interpolated fps isn't a number");
+    assert_eq!(wrong(BlurConfig { interpolated_fps: "fast".into(), ..config.clone() }), "Interpolated FPS Isn't A Number");
     let nonsense = BlurConfig { advanced: true, manual_svp: true, super_string: "?".into(), smooth_string: "{}".into(), ..config.clone() };
     eprintln!("a wrong manual string: {}", wrong(nonsense));
     let nonsense = BlurConfig { advanced: true, custom_ffmpeg: "-c:v no_such_encoder".into(), ..config };
-    assert_eq!(wrong(nonsense), "This ffmpeg lacks the encoder");
+    assert_eq!(wrong(nonsense), "This FFmpeg Lacks The Encoder");
     assert_eq!(room.files().len(), 3, "{:?}", room.files());
 }
 
@@ -841,14 +843,14 @@ fn a_file_that_cannot_be_read_says_why() {
     fs::write(&text, "not a clip").unwrap();
     let why = |path: &Path| probe(&room.tools, path).unwrap_err();
     assert_eq!(why(&text), DAMAGED);
-    assert_eq!(why(&room.folder.join("gone.mp4")), "File not found");
+    assert_eq!(why(&room.folder.join("gone.mp4")), "File Not Found");
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         // a recorder that lets nobody else in
         let recorder = fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&clip).unwrap();
-        assert_eq!(why(&clip), "File in use");
-        assert_eq!(room.cut(&clip, "part.mp4", (0.2, 0.8), true).unwrap_err(), "File in use");
+        assert_eq!(why(&clip), "File In Use");
+        assert_eq!(room.cut(&clip, "part.mp4", (0.2, 0.8), true).unwrap_err(), "File In Use");
         drop(recorder);
     }
     assert!(probe(&room.tools, &clip).is_ok());
@@ -860,7 +862,7 @@ fn a_recording_that_was_never_finished_is_as_good_as_any() {
     let Some(room) = Room::new("unfinished") else { return };
     let whole = room.make("whole.mkv", &[&numbered("30", 5), "sine=d=5"], &h264("30"));
     // into a pipe, where nothing can be filled in at the end
-    let live = room.ffmpeg().arg("-i").arg(&whole).args(["-c", "copy", "-f", "matroska", "-"]).output().unwrap();
+    let live = room.ffmpeg().arg("-i").arg(&whole).args(["-c", "copy", "-copyts", "-f", "matroska", "-"]).output().unwrap();
     let source = room.folder.join("recording.mkv");
     fs::write(&source, live.stdout).unwrap();
     assert!((room.probe(&source).duration - 5.0).abs() < 0.05);
@@ -954,7 +956,7 @@ fn parts_follow_each_other_to_the_frame() {
     assert!(at(4.6, 1000.0) > 0.05 && at(4.6, 440.0) < 0.01);
 
     let why = |parts: Vec<Part>| merge(&room.tools, &MergeOptions { parts, ..options.clone() }, &Canceller::default(), &mut |_| {}).unwrap_err();
-    assert_eq!(why(vec![part(&first, None, &[0])]), "Nothing to merge");
+    assert_eq!(why(vec![part(&first, None, &[0])]), "Nothing To Merge");
     assert_eq!(why(vec![part(&first, None, &[0]); 25]), "24 clips at most");
     let stopped = Canceller::default();
     stopped.cancel();
@@ -982,7 +984,7 @@ fn an_upright_piece_is_cut_where_it_was_put() {
     assert_eq!([colour(0.0), colour(0.5), colour(1.0)], [0, 1, 2]);
     let tall = room.make("tall.mp4", &["testsrc2=s=180x320:r=15:d=1"], &h264("30"));
     let options = VerticalOptions { part: Part { source: tall, ..Part::default() }, at: 0.5, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
-    assert_eq!(vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap_err(), "Already vertical");
+    assert_eq!(vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap_err(), "Already Vertical");
 }
 
 #[test]

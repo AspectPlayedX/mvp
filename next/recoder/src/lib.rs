@@ -80,7 +80,7 @@ pub static CODECS: [Codec; 4] = [
     Codec {
         key: CodecKey::H264,
         name: "H.264 (AVC)",
-        description: "Most compatible",
+        description: "Most Compatible",
         software: "libx264",
         hardware: &["h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi"],
         soft_range: (30, 16),

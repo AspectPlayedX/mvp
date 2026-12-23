@@ -21,10 +21,24 @@ rfd = "0.18"
 recoder = { path = "../recoder" }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+# eframe's own switches for these two would put a second renderer in the lock file
+egui_glow = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+glutin = { version = "0.32", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
+glutin-winit = { version = "0.5", default-features = false, features = ["egl", "glx", "wayland", "x11"] }
+libc = "0.2"
+wayland-client = "0.31"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+x11rb = { version = "0.13", features = ["screensaver"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(windows)'.dependencies]
 # what #[implement] writes out names this one directly
 windows-core = "0.62"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",

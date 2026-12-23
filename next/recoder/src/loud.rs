@@ -36,7 +36,7 @@ pub struct Loudness {
 
 /// Decode audio tracks (counted from 0) and measure them, `step` seconds at a time. Blocks until done or cancelled.
 pub fn loudness(tools: &Tools, source: &Path, tracks: &[usize], duration: f64, step: f64, cancel: &Canceller) -> Result<Loudness, String> {
-    let Some(ffmpeg) = &tools.ffmpeg else { return Err("ffmpeg not found".into()) };
+    let Some(ffmpeg) = &tools.ffmpeg else { return Err("FFmpeg Not Found".into()) };
     let tracks = &tracks[..tracks.len().min(MOST_TRACKS)];
     if tracks.is_empty() {
         return Ok(Loudness::default());
@@ -44,7 +44,7 @@ pub fn loudness(tools: &Tools, source: &Path, tracks: &[usize], duration: f64, s
     let args = arguments(source, tracks, duration);
     // One thread for a moment. At a lower priority it would wait for as long as a game or a build keeps the PC busy.
     let mut child = command(ffmpeg).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-    let Some(mut sound) = child.stdout.take() else { return Err("ffmpeg gave no output".into()) };
+    let Some(mut sound) = child.stdout.take() else { return Err("FFmpeg Gave No Output".into()) };
     cancel.watch(child);
 
     let mut meter = Meter::new(tracks.len(), ((step * RATE as f64).round() as usize).max(1));

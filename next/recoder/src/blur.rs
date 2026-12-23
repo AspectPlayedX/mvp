@@ -375,23 +375,23 @@ impl BlurConfig {
             None => text.parse::<u32>().is_ok_and(|n| n > 0),
         };
         if self.blur && !WEIGHTINGS.contains(&self.weighting.as_str()) && listed(&self.weighting).is_none() {
-            return Some("Weighting isn't a list of numbers");
+            return Some("Weighting Isn't A List Of Numbers");
         }
         if self.interpolate && !fps(&self.interpolated_fps) || self.pre_interpolates() && !fps(&self.pre_interpolated_fps) {
-            return Some("Interpolated fps isn't a number");
+            return Some("Interpolated FPS Isn't A Number");
         }
         if self.advanced {
             if self.deduplicate && self.deduplicate_threshold.parse::<f64>().is_err() {
-                return Some("Threshold isn't a number");
+                return Some("Threshold Isn't A Number");
             }
             if bound(&self.gaussian_bound).is_none_or(|[from, to]| from == to) {
-                return Some("Gaussian bound must be like [0,2]");
+                return Some("Gaussian Bound Must Be Like [0,2]");
             }
             if self.container.is_empty() || !self.container.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Some("Unknown container");
+                return Some("Unknown Container");
             }
             if self.timescale && (self.custom_ffmpeg.contains("-c:a copy") || self.custom_ffmpeg.contains("-codec:a copy")) {
-                return Some("Timescale needs the audio re-encoded");
+                return Some("Timescale Needs The Audio Re-encoded");
             }
         }
         None
@@ -595,6 +595,8 @@ pub struct BlurEngine {
     rife_card: i32,
     /// encoder presets somebody has added in Blur: for which cards, the name and ffmpeg's arguments
     presets: Vec<[String; 3]>,
+    /// Linux: where VapourSynth's own libraries are, if that had to be said in Blur
+    libraries: String,
 }
 
 /// Blur's own: name, and what encodes it on the processor, with NVIDIA, AMD and Intel.
@@ -611,21 +613,49 @@ impl BlurEngine {
     pub fn find() -> Option<BlurEngine> {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let own = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
-        let installed = [own, var("ProgramFiles(x86)"), var("ProgramFiles"), var("LOCALAPPDATA").map(|dir| dir.join("Programs")), var("LOCALAPPDATA")];
-        let installed = installed.into_iter().flatten().map(|dir| dir.join("blur"));
+        let usual = if cfg!(windows) {
+            vec![var("ProgramFiles(x86)"), var("ProgramFiles"), var("LOCALAPPDATA").map(|dir| dir.join("Programs")), var("LOCALAPPDATA")]
+        } else {
+            let home = |rest: &str| var("HOME").map(|home| home.join(rest));
+            vec![var("XDG_DATA_HOME"), home(".local/share"), home(".local/lib"), Some("/opt".into()), Some("/usr/share".into()), Some("/usr/lib".into())]
+        };
+        let installed = [own].into_iter().chain(usual).flatten().map(|dir| dir.join("blur"));
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let folder = installed.chain(std::env::split_paths(&path)).find(|dir| BlurEngine::is_in(dir))?;
-        let settings = var("APPDATA").map(|dir| dir.join("blur")).unwrap_or_default();
+        // on Linux what is there may be a link to the program, and its own folder elsewhere
+        let linked = std::env::split_paths(&path).filter_map(|dir| dir.join("blur").canonicalize().ok()?.parent().map(Path::to_path_buf));
+        let folder = installed.chain(std::env::split_paths(&path)).chain(linked).find(|dir| BlurEngine::is_in(dir))?;
+        let settings = settings_folder().unwrap_or_default();
         let read = |name: &str| fs::read_to_string(settings.join(name)).unwrap_or_default();
         Some(BlurEngine::new(folder, &read("blur.cfg"), &read("presets.cfg")))
     }
 
     fn is_in(folder: &Path) -> bool {
-        folder.join(r"lib\blur.py").is_file() && folder.join(r"lib\vapoursynth\vspipe.exe").is_file()
+        lib(folder, "blur.py").is_file() && vspipe(folder).is_some()
+    }
+
+    /// What runs Blur's scripts. Only on Windows does it bring its own.
+    fn runner(&self, start: fn(&Path) -> Command) -> Command {
+        let mut run = start(&vspipe(&self.folder).unwrap_or_else(|| "vspipe".into()));
+        if !self.libraries.is_empty() {
+            run.env("LD_LIBRARY_PATH", &self.libraries).env("PYTHONPATH", format!("{}/python3.12/site-packages", self.libraries));
+        }
+        run
+    }
+
+    /// How its scripts find the plugins that read the clip.
+    fn plugins(&self) -> &'static str {
+        if cfg!(windows) {
+            "enable_lsmash=true"
+        } else if self.folder.join("vapoursynth-plugins").is_dir() {
+            "linux_bundled=true"
+        } else {
+            "linux_bundled=false"
+        }
     }
 
     fn new(folder: PathBuf, app: &str, presets: &str) -> BlurEngine {
-        let card = app.lines().filter_map(|line| line.split_once(':')).find(|(key, _)| key.trim() == "rife gpu number");
+        let said = |key: &str| app.lines().filter_map(|line| line.split_once(':')).find(|(name, _)| name.trim() == key).map(|(_, value)| value.trim());
+        let libraries = said("vapoursynth lib path").filter(|_| !cfg!(windows)).unwrap_or_default().to_owned();
         let mut group = String::new();
         let mut added = Vec::new();
         for line in presets.lines().map(str::trim) {
@@ -635,17 +665,16 @@ impl BlurEngine {
                 added.push([group.clone(), name.trim().to_owned(), arguments.trim().to_owned()]);
             }
         }
-        BlurEngine { folder, rife_card: card.and_then(|(_, n)| n.trim().parse().ok()).unwrap_or(0), presets: added }
+        BlurEngine { folder, rife_card: said("rife gpu number").and_then(|n| n.parse().ok()).unwrap_or(0), presets: added, libraries }
     }
 
     /// The settings that Blur itself was last used with.
     pub fn own_config() -> Option<BlurConfig> {
-        let path = PathBuf::from(std::env::var_os("APPDATA")?).join(r"blur\.blur-config.cfg");
-        BlurConfig::parse(&fs::read_to_string(path).ok()?)
+        BlurConfig::parse(&fs::read_to_string(settings_folder()?.join(".blur-config.cfg")).ok()?)
     }
 
     fn models_folder(&self) -> PathBuf {
-        self.folder.join(r"lib\models")
+        lib(&self.folder, "models")
     }
 
     /// What RIFE can work with, by name.
@@ -691,8 +720,12 @@ impl BlurEngine {
 
     /// The graphics cards RIFE can run on, with the number it knows each by. Takes a second or two.
     pub fn rife_cards(&self) -> Vec<(i32, String)> {
-        let mut ask = command(&self.folder.join(r"lib\vapoursynth\vspipe.exe"));
-        ask.args(["-c", "y4m"]).arg(self.folder.join(r"lib\get_rife_gpus.py")).arg("-");
+        let mut ask = self.runner(command);
+        ask.args(["-c", "y4m"]);
+        if !cfg!(windows) {
+            ask.args(["-a", self.plugins()]);
+        }
+        ask.arg(lib(&self.folder, "get_rife_gpus.py")).arg("-");
         let said = crate::ffmpeg::run(&mut ask, PATIENCE).map(|ran| ran.stderr.to_string() + &ran.text()).unwrap_or_default();
         // "[0 NVIDIA GeForce RTX 5070] queueC=2[8]  queueG=0[16]"
         let mut cards: Vec<(i32, String)> = said
@@ -716,21 +749,41 @@ impl BlurEngine {
 
     /// The script on its way to ffmpeg, as raw pictures. `only`: this one alone, counted in the frames that come out.
     fn script(&self, info: &MediaInfo, video: &Video, config: &BlurConfig, card: &str, only: Option<u64>) -> Command {
-        let mut run = worker(&self.folder.join(r"lib\vapoursynth\vspipe.exe"));
+        let mut run = self.runner(worker);
         let (top, bottom) = video.rate.split_once('/').unwrap_or((&video.rate, "1"));
         let range = if video.colour.range.is_empty() { "undefined" } else { &video.colour.range };
         let path = std::path::absolute(&info.path).unwrap_or_else(|_| info.path.clone()).to_string_lossy().replace('\\', "/");
         run.args(["-c", "y4m"]);
         let settings = config.json(self, card);
-        for (key, value) in [("video_path", path.as_str()), ("fps_num", top), ("fps_den", bottom), ("color_range", range), ("settings", &settings), ("enable_lsmash", "true")] {
+        for (key, value) in [("video_path", path.as_str()), ("fps_num", top), ("fps_den", bottom), ("color_range", range), ("settings", &settings)] {
             run.arg("-a").arg(format!("{key}={value}"));
         }
+        run.args(["-a", self.plugins()]);
         if let Some(frame) = only {
             run.args(["-s", &frame.to_string(), "-e", &frame.to_string()]);
         }
-        run.arg(self.folder.join(r"lib\blur.py")).arg("-");
+        run.arg(lib(&self.folder, "blur.py")).arg("-");
         run
     }
+}
+
+fn lib(folder: &Path, name: &str) -> PathBuf {
+    folder.join("lib").join(name)
+}
+
+fn vspipe(folder: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        Some(lib(folder, "vapoursynth").join("vspipe.exe")).filter(|vspipe| vspipe.is_file())
+    } else {
+        crate::ffmpeg::find_system_tool("vspipe")
+    }
+}
+
+/// Where Blur keeps what was set in it.
+fn settings_folder() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let all = if cfg!(windows) { var("APPDATA") } else { var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))) };
+    Some(all?.join("blur"))
 }
 
 /// Which of `CARDS` encodes.
@@ -788,12 +841,14 @@ pub struct BlurOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BlurEvent {
     Progress(f64),
-    /// what has just been rendered, small, if `BlurConfig::preview` asks for it
+    /// what has just been rendered, if `BlurConfig::preview` asks for it
     Picture(Picture),
 }
 
-/// How high that is.
-const SMALL: u32 = 120;
+/// How high that is at most.
+const LOOK: u32 = 540;
+/// Ten times a second by the clock on the wall, whether a second of the clip takes a moment to render or a minute.
+const NOW_AND_THEN: &str = "select='if(gte(time(0)-ld(0),0.1),st(0,time(0)),0)'";
 
 /// How the picture has to be turned, and labelled as the source was: neither goes through the pipe.
 fn after(video: &Video) -> Vec<String> {
@@ -871,7 +926,7 @@ pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &
 
     let mut render = |gpu: bool| {
         let mut encode = worker(ffmpeg);
-        encode.args(QUIET).args(["-i", "-", "-fflags", "+genpts", "-i"]).arg(&info.path).args(["-map", "0:v", "-map", "1:a?"]);
+        encode.args(QUIET).args(["-i", "-", "-fflags", "+genpts"]).args(info.whole()).arg("-i").arg(&info.path).args(["-map", "0:v", "-map", "1:a?"]);
         let filters = after(video);
         if !filters.is_empty() {
             encode.args(["-vf", &filters.join(",")]);
@@ -888,12 +943,13 @@ pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &
             }
             encode.args(arguments_of(&config.custom_ffmpeg));
         }
-        encode.args(if config.preview { REPORT_ASIDE } else { REPORT }).arg(&*work);
-        let small = config.preview.then(|| shrunk(video, SMALL));
+        encode.args(if config.preview { &REPORT_ASIDE[..] } else { &REPORT[..] }).arg(&*work);
+        let small = config.preview.then(|| shrunk(video, LOOK));
         if let Some((width, height)) = small {
-            let mut filters = after(video);
-            filters.push(format!("fps=4,scale={width}:{height},format=rgba"));
-            encode.args(["-map", "0:v", "-vf", &filters.join(","), "-f", "rawvideo", "pipe:1"]);
+            let mut filters = vec![NOW_AND_THEN.to_owned()];
+            filters.extend(after(video));
+            filters.push(format!("scale={width}:{height},format=rgba"));
+            encode.args(["-map", "0:v", "-vf", &filters.join(","), "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]);
         }
         let card = CARDS[card(gpu, &options.encoders)];
         piped(engine.script(&info, video, config, card, None), encode, length, cancel, small, on_event)
@@ -920,9 +976,9 @@ fn piped(mut script: Command, mut encode: Command, length: f64, cancel: &Cancell
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    let missing = |_| "Blur can't be started".to_owned();
+    let missing = |_| "Blur Can't Be Started".to_owned();
     let mut child = spawn(script.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(missing)?;
-    let (pictures, said) = (child.stdout.take().ok_or("Blur can't be started")?, child.stderr.take());
+    let (pictures, said) = (child.stdout.take().ok_or("Blur Can't Be Started")?, child.stderr.take());
     let rendering = Canceller::default();
     rendering.watch(child);
     let stop = rendering.clone();
@@ -956,14 +1012,14 @@ fn piped(mut script: Command, mut encode: Command, length: f64, cancel: &Cancell
     }
     match (encoded, code) {
         (Ok(()), Some(0)) => Ok(()),
-        (encoded, _) => Err(why(&said).or(encoded.err()).unwrap_or_else(|| "Blur stopped unexpectedly".into())),
+        (encoded, _) => Err(why(&said).or(encoded.err()).unwrap_or_else(|| "Blur Stopped Unexpectedly".into())),
     }
 }
 
 /// What the script complained about: Python puts the reason last.
 fn why(said: &str) -> Option<String> {
     if said.contains("out of memory") || said.contains("OutOfMemory") || said.contains("vkAllocateMemory") {
-        return Some("Out of graphics memory".into());
+        return Some("Out Of Graphics Memory".into());
     }
     let line = said.lines().map(str::trim).rfind(|line| line.contains("Error: ") || line.contains("Exception: ") || line.starts_with("Error"))?;
     let line = line.rsplit_once("Error: ").or(line.rsplit_once("Exception: ")).map_or(line, |(_, why)| why);
@@ -990,8 +1046,8 @@ pub fn blurred_frame(tools: &Tools, engine: &BlurEngine, config: &BlurConfig, so
     shrink.args(QUIET).args(["-i", "-", "-vf", &filters.join(","), "-frames:v", "1", "-f", "rawvideo", "-"]);
 
     let mut script = engine.script(&info, video, config, CARDS[0], Some(frame));
-    let mut child = spawn(script.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|_| "Blur can't be started")?;
-    let (pictures, said) = (child.stdout.take().ok_or("Blur can't be started")?, child.stderr.take());
+    let mut child = spawn(script.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|_| "Blur Can't Be Started")?;
+    let (pictures, said) = (child.stdout.take().ok_or("Blur Can't Be Started")?, child.stderr.take());
     let rendering = Canceller::default();
     rendering.watch(child);
     let stop = rendering.clone();
@@ -1018,7 +1074,7 @@ pub fn blurred_frame(tools: &Tools, engine: &BlurEngine, config: &BlurConfig, so
         return Err(CANCELLED.into());
     }
     if output.stdout.len() != wide as usize * tall as usize * 4 {
-        return Err(why(&said).unwrap_or_else(|| "No picture came out".into()));
+        return Err(why(&said).unwrap_or_else(|| "No Picture Came Out".into()));
     }
     Ok(Picture { width: wide, height: tall, rgba: output.stdout })
 }

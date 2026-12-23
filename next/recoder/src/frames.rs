@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use crate::ffmpeg::{command, run, run_until, Tools, PATIENCE};
 use crate::job::Canceller;
-use crate::probe::MediaInfo;
+use crate::probe::{began, MediaInfo};
 
 /// How far a mark may be off the frame it means.
 const SLACK: f64 = 0.001;
 /// Splitting this far before a frame is after the frame before it, up to a thousand frames a second.
 pub(crate) const GAP: f64 = 0.0005;
-pub(crate) const NO_FRAME: &str = "No frame there";
+pub(crate) const NO_FRAME: &str = "No Frame There";
 /// Anything shorter is a slip of the hand, not a clip.
 pub(crate) const SHORTEST: f64 = 0.05;
 
@@ -52,13 +52,14 @@ impl Keyframes {
 /// Reads the keyframe positions without decoding anything; a few seconds for a long film, so on a thread.
 pub fn keyframes(tools: &Tools, path: &Path, cancel: &Canceller) -> Keyframes {
     let Ok(ffprobe) = tools.ffprobe() else { return Keyframes::default() };
-    let entries = "format=start_time:stream=codec_name:packet=pts_time,dts_time,flags";
+    let entries = "format=format_name,start_time:stream=codec_name:packet=pts_time,dts_time,flags";
     let mut ask = command(ffprobe);
     ask.args(["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "csv"]).arg(path);
     run_until(&mut ask, Duration::from_secs(120), cancel).map_or(Keyframes::default(), |ran| parse_keyframes(&ran.text()))
 }
 
-/// ffprobe's csv: "packet,2.000000,1.966667,K__" for each video packet, plus "stream,h264" and "format,0.000000".
+/// ffprobe's csv: "packet,2.000000,1.966667,K__" for each video packet, plus "stream,h264" and
+/// "format,avi,0.000000".
 fn parse_keyframes(text: &str) -> Keyframes {
     let mut start_time = 0.0;
     let mut kf = Keyframes::default();
@@ -68,7 +69,7 @@ fn parse_keyframes(text: &str) -> Keyframes {
             // some old formats only say when a frame is decoded
             ["packet", shown, decoded, flags, ..] if flags.starts_with('K') && !flags.contains('C') => kf.times.extend(shown.parse().or(decoded.parse::<f64>())),
             ["stream", codec, ..] => kf.codec = codec.to_string(),
-            ["format", t, ..] => start_time = t.parse().unwrap_or(0.0),
+            ["format", .., t] => start_time = began(line, t.parse().unwrap_or(0.0)),
             _ => {}
         }
     }
@@ -168,7 +169,7 @@ pub(crate) struct Stretch {
 
 pub(crate) fn stretch(tools: &Tools, info: &MediaInfo, start: f64, end: f64) -> Result<Stretch, String> {
     if end - start < SHORTEST {
-        return Err("Selection too short".into());
+        return Err("Selection Too Short".into());
     }
     let around = frames_around(tools, info, start, start)?;
     let first = around.on_screen(start).ok_or(NO_FRAME)?;

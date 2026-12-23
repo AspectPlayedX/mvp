@@ -11,7 +11,7 @@ use crate::convert::quality_arguments;
 use crate::errors::DAMAGED;
 use crate::ffmpeg::{worker, Tools};
 use crate::frames::{stretch, Stretch, GAP};
-use crate::job::{run_job, Canceller, QUIET, REPORT};
+use crate::job::{run_job, Canceller, QUIET, REPORT, TIMED};
 use crate::names::{sweep, unique_path, Kind, Work};
 use crate::probe::{accept, probe, MediaInfo, Video};
 use crate::sound::{mix, voices};
@@ -109,11 +109,15 @@ impl Ready {
             run.args(["-threads", "2"]);
         }
         if let Some(s) = self.stretch {
-            run.args(["-noaccurate_seek", "-ss", &format!("{:.6}", s.key + GAP), "-t", &format!("{:.6}", s.start - s.key + self.length + 1.0)]);
+            run.args(["-noaccurate_seek", "-ss", &self.info.seek(s.key + GAP), "-t", &format!("{:.6}", s.start - s.key + self.length + 1.0)]);
+        } else {
+            run.args(self.info.whole());
         }
         run.arg("-i").arg(&self.info.path);
         if let Some(s) = self.stretch {
-            run.args(["-ss", &format!("{:.6}", s.start)]);
+            run.args(["-ss", &self.info.seek(s.start)]);
+        } else {
+            run.args(self.info.whole());
         }
         run.args(["-t", &format!("{:.6}", self.length), "-i"]).arg(&self.info.path);
     }
@@ -185,7 +189,7 @@ fn graph(parts: &[Ready], size: (u32, u32), rate: &str) -> (String, bool) {
 /// One part, or rather a piece of its picture.
 fn vertical_graph(part: &Ready, at: f64) -> Result<(String, bool), String> {
     let video = part.video();
-    let (wide, high) = vertical_frame(video.width, video.height).ok_or("Already vertical")?;
+    let (wide, high) = vertical_frame(video.width, video.height).ok_or("Already Vertical")?;
     let rate = if video.fps > VERTICAL_FPS + 0.5 { "60".into() } else { rate(video) };
     let mut chain = part.frames(&rate);
     let at = if at.is_finite() { at.clamp(0.0, 1.0) } else { 0.5 };
@@ -213,7 +217,7 @@ fn render(tools: &Tools, parts: &[Ready], (graph, heard): (String, bool), target
         let mut run = worker(ffmpeg);
         run.args(QUIET);
         parts.iter().for_each(|part| part.read(&mut run, gpu && parts.len() < MANY, parts.len() >= MANY));
-        run.args(["-filter_complex", &graph, "-map", "[picture]", "-c:v", encoder]);
+        run.args(["-filter_complex", &graph, "-map", "[picture]", "-c:v", encoder]).args(TIMED);
         run.args(quality_arguments(encoder, quality_value(codec, QUALITY, encoder != codec.software)));
         if heard {
             run.args(["-map", "[sound]", "-c:a", "aac", "-b:a", "192k"]);
@@ -246,7 +250,7 @@ pub fn merged(clips: &[&MediaInfo]) -> Option<(u32, u32, f64, bool)> {
 /// smaller ones are made as large as fits.
 pub fn merge(tools: &Tools, options: &MergeOptions, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<MediaInfo, String> {
     match options.parts.len() {
-        0 | 1 => return Err("Nothing to merge".into()),
+        0 | 1 => return Err("Nothing To Merge".into()),
         n if n > MOST_PARTS => return Err(format!("{MOST_PARTS} clips at most")),
         _ => {}
     }

@@ -19,19 +19,22 @@ use recoder::{
     FIT_HEIGHTS,
 };
 
-use crate::input;
-use crate::settings::{Settings, FIT_MB};
+use crate::settings::{Settings, FIT_MB, MENU_SIZES};
 use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3, WARN};
 use crate::upload::{Expiry, Host, Shared};
 use crate::work::{file_name, EncoderInfo};
+use crate::{folder, input, shell};
 
 mod blur;
+mod controls;
+mod look;
 mod merge;
 mod upscale;
 mod vertical;
 mod volume;
 
-pub use blur::{blur, BlurAction, BlurForm};
+pub use blur::{blur, texture, BlurAction, BlurForm, Render};
+pub use look::{look, LookForm};
 pub use merge::{merge, MergeAction, MergeForm, Piece};
 pub use upscale::{upscale, UpscaleAction, UpscaleForm};
 pub use vertical::{vertical, VerticalAction, VerticalForm};
@@ -74,10 +77,12 @@ impl Sheet {
             return Sheet { width, height: height.max(560.0).min(highest), padding };
         }
         let width: f32 = match width {
-            Width::Usual => 440.0,
+            Width::Usual => 456.0,
             // no wider than the picture gets high in this window
-            Width::Picture => ((highest - 212.0) * 16.0 / 9.0 + 48.0).min(window.x * 0.5).clamp(560.0, 960.0),
-            _ => 560.0,
+            Width::Picture => ((highest - 256.0) * 16.0 / 9.0 + 48.0).min(window.x * 0.5).clamp(440.0, 960.0),
+            // Inter is a little wider than Windows' own letters
+            _ if cfg!(windows) => 560.0,
+            _ => 600.0,
         };
         Sheet { width: width.min(widest), height: highest, padding }
     }
@@ -595,7 +600,7 @@ fn kind(ext: &str) -> String {
 /// `source` tells what "Same as source" comes to.
 fn format_combo(ui: &mut Ui, container: &mut Container, source: Option<&Path>) {
     let text = |c: Container| match c {
-        Container::Same => ("Same as source", source.map(|s| kind(&c.extension(s))).unwrap_or_default()),
+        Container::Same => ("Same As Source", source.map(|s| kind(&c.extension(s))).unwrap_or_default()),
         Container::Mp4 => ("MP4", String::new()),
         Container::Mkv => ("MKV", String::new()),
         Container::Mov => ("MOV", String::new()),
@@ -624,7 +629,7 @@ fn encoder_row(ui: &mut Ui, gpu: &mut bool, codec: CodecKey, encoders: Option<&E
     row(ui, "Encoder", COLUMN, |ui| {
         let possible = gpu_usable(codec, encoders) != Some(false);
         let mut on = *gpu && possible;
-        if theme::segmented_some(ui, &mut on, &[(false, "CPU", true), (true, if possible { "GPU" } else { "GPU unavailable" }, possible)]) {
+        if theme::segmented_some(ui, &mut on, &[(false, "CPU", true), (true, if possible { "GPU" } else { "GPU Unavailable" }, possible)]) {
             *gpu = on;
         }
         let why = encoders.filter(|_| !possible).and_then(|e| codec.codec().hardware.iter().find_map(|name| e.reasons.get(*name)));
@@ -641,11 +646,11 @@ fn encoder_row(ui: &mut Ui, gpu: &mut bool, codec: CodecKey, encoders: Option<&E
 /// How it will look. What that does to the size is said in the foot.
 fn quality_word(value: u8) -> &'static str {
     match value {
-        ..25 => "Very low",
+        ..25 => "Very Low",
         25..45 => "Low",
         45..65 => "Medium",
         65..85 => "High",
-        _ => "Very high",
+        _ => "Very High",
     }
 }
 
@@ -676,10 +681,13 @@ fn codec_rows(ui: &mut Ui, settings: &mut Settings, encoders: Option<&EncoderInf
     encoder_row(ui, &mut settings.hardware, settings.codec, encoders, None);
 }
 
-const RECYCLES: &str = "Original goes to the Recycle Bin";
+const TO_BIN: &str = if cfg!(windows) { "Move To Recycle Bin" } else { "Move To Trash" };
+/// Windows only lets the user choose, on a page of its own.
+const DEFAULT: &str = if cfg!(windows) { "Windows Settings" } else { "Set As Default" };
+const RECYCLES: &str = if cfg!(windows) { "Original Goes To The Recycle Bin" } else { "Original Goes To The Trash" };
 
 fn output_row(ui: &mut Ui, replace: &mut bool) {
-    row(ui, "Output", COLUMN, |ui| theme::segmented(ui, replace, &[(false, "New file"), (true, "Replace original")]));
+    row(ui, "Output", COLUMN, |ui| theme::segmented(ui, replace, &[(false, "New File"), (true, "Replace Original")]));
 }
 
 // What is known about a file
@@ -696,11 +704,11 @@ impl Facts {
     pub fn read(tools: &Tools, file: &Path, cancel: &Canceller) -> Result<Facts, String> {
         // whatever a dialog is about takes both
         if tools.ffmpeg.is_none() || tools.ffprobe.is_none() {
-            return Err("ffmpeg not found".into());
+            return Err("FFmpeg Not Found".into());
         }
         let info = recoder::probe_until(tools, file, cancel)?;
         if info.video.is_none() && info.audio.is_empty() {
-            return Err("No video or audio".into());
+            return Err("No Video Or Audio".into());
         }
         Ok(Facts { fit: FitSource::new(&info), info })
     }
@@ -769,7 +777,7 @@ type Problem<'a> = (&'a str, &'a str);
 
 /// Where the recoder can't tell why, its reason is that same line.
 fn unreadable(reason: &str) -> Problem<'_> {
-    const SAYS: &str = "Can't read file";
+    const SAYS: &str = "Can't Read File";
     (SAYS, if reason == SAYS { "" } else { reason })
 }
 
@@ -777,11 +785,11 @@ fn unreadable(reason: &str) -> Problem<'_> {
 fn picture_problem(known: Known) -> Option<Problem> {
     match known? {
         Err(reason) => Some(unreadable(reason)),
-        Ok(facts) => (!facts.has_video()).then_some(("No picture", "")),
+        Ok(facts) => (!facts.has_video()).then_some(("No Picture", "")),
     }
 }
 
-const NO_LENGTH: &str = "Length unknown";
+const NO_LENGTH: &str = "Length Unknown";
 
 /// A recording that broke off may not say how long it is. It can be copied, but not encoded down to a size: there is no
 /// telling how many bits a second that leaves.
@@ -824,17 +832,18 @@ impl ExportForm {
     /// Where a new file goes. The recoder won't write over what it reads, so the original's own name gets a number.
     fn target(&self, ext: &str, settings: &Settings) -> PathBuf {
         let target = clip_folder(&self.source, settings).join(recoder::file_name(&self.name, ext));
-        let plain = |path: &Path| std::path::absolute(path).unwrap_or_default().to_string_lossy().to_lowercase();
+        let plain = |path: &Path| folder::spelled(&std::path::absolute(path).unwrap_or_default());
         if plain(&target) == plain(&self.source) { recoder::unique_path(target) } else { target }
     }
 }
 
-/// What is wrong with a name. Lesser things, like an extension typed out of habit, `recoder::file_name` mends.
+/// What is wrong with a name. Lesser things, like an extension typed out of habit, `recoder::file_name` mends. What Windows has no
+/// room for is refused on other systems as well: clips are passed on, and kept on disks that belong to both.
 fn name_problem(name: &str) -> Option<Problem<'static>> {
     if name.trim_matches([' ', '.']).is_empty() {
-        Some(("Name required", ""))
+        Some(("Name Required", ""))
     } else if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || name.contains(char::is_control) {
-        Some(("Invalid name", "Not allowed: \\ / : * ? \" < > |"))
+        Some(("Invalid Name", "Not Allowed: \\ / : * ? \" < > |"))
     } else {
         None
     }
@@ -858,7 +867,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
     let (mut action, mut ext, mut replace) = (None, String::new(), false);
     let pressed = page(ui, "Export", Some((&times, "", T2)), |ui| {
         row(ui, "Content", COLUMN, |ui| {
-            theme::segmented_some(ui, &mut form.audio_only, &[(false, "Video", has_video), (true, "Audio only", has_audio)]);
+            theme::segmented_some(ui, &mut form.audio_only, &[(false, "Video", has_video), (true, "Audio Only", has_audio)]);
         });
         let sound = facts.and_then(Facts::audio_ext);
         row(ui, "Format", COLUMN, |ui| {
@@ -886,7 +895,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
                     None => {}
                 }
             });
-            row(ui, "File name", COLUMN, |ui| {
+            row(ui, "File Name", COLUMN, |ui| {
                 let mut original = form.source.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 form.name_edited |= name_field(ui, if replace { &mut original } else { &mut form.name }, &ext, &mut form.fresh);
             });
@@ -894,7 +903,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
         let exact_possible = facts.is_none_or(Facts::exact_possible);
         let mut never = false;
         let on = if exact_possible { &mut settings.exact_cut } else { &mut never };
-        check_row(ui, "Start", exact_possible && !form.audio_only, on, "Exact frame");
+        check_row(ui, "Start", exact_possible && !form.audio_only, on, "Exact Frame");
         when(ui, !form.audio_only, |ui| {
             let mut shown = form.replace && !form.audio_only;
             output_row(ui, &mut shown);
@@ -909,7 +918,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
         let outcome = match problem {
             Some((says, detail)) => Outcome::error(says, detail),
             None => {
-                let how = if settings.exact_cut && exact_possible && !form.audio_only { "Exact start, rest lossless" } else { "Lossless" };
+                let how = if settings.exact_cut && exact_possible && !form.audio_only { "Exact Start, Rest Lossless" } else { "Lossless" };
                 let whole = facts.map(|f| &f.info).filter(|info| info.duration > 0.0 && !form.audio_only);
                 let size = whole.map(|info| info.size as f64 * (length / info.duration).min(1.0));
                 let outcome = match (size, facts.is_some() || form.audio_only) {
@@ -1003,7 +1012,7 @@ impl RenameForm {
     }
 
     pub fn new_folder(dir: &Path) -> Self {
-        let name = file_name(&recoder::unique_path(dir.join("New folder")));
+        let name = file_name(&recoder::unique_path(dir.join("New Folder")));
         Self::of(None, dir, name, String::new())
     }
 
@@ -1016,16 +1025,17 @@ impl RenameForm {
         &self.ext
     }
 
-    /// Where it will be.
+    /// Where it will be. A name that nobody has touched stays, even one that couldn't be typed here.
     pub fn target(&self) -> PathBuf {
-        self.dir.join(recoder::file_name(&self.name, &self.ext))
+        let source = self.source.as_ref().filter(|source| file_name(source) == format!("{}{}", self.name, self.ext));
+        source.cloned().unwrap_or_else(|| self.dir.join(recoder::file_name(&self.name, &self.ext)))
     }
 
     /// The disk is only asked when the name has changed.
     fn is_taken(&mut self) -> bool {
         if self.taken.0 != self.name {
             let new = self.target();
-            let same = self.source.as_ref().is_some_and(|source| new.to_string_lossy().to_lowercase() == source.to_string_lossy().to_lowercase());
+            let same = self.source.as_ref().is_some_and(|source| folder::spelled(&new) == folder::spelled(source));
             self.taken = (self.name.clone(), !same && new.exists());
         }
         self.taken.1
@@ -1033,7 +1043,8 @@ impl RenameForm {
 
     /// What is wrong with the name, if anything, and more about it.
     pub fn problem(&mut self) -> Option<(&'static str, &'static str)> {
-        name_problem(&self.name).or_else(|| self.is_taken().then_some(("Name taken", "")))
+        let untouched = self.source.as_ref() == Some(&self.target());
+        name_problem(&self.name).filter(|_| !untouched).or_else(|| self.is_taken().then_some(("Name Taken", "")))
     }
 }
 
@@ -1046,11 +1057,11 @@ fn extension(file: &Path) -> String {
 pub fn rename(ui: &mut Ui, form: &mut RenameForm) -> Option<Option<PathBuf>> {
     let (title, about, does) = match &form.source {
         Some(source) => ("Rename", file_name(source), "Rename"),
-        None => ("New folder", crate::folder::dir_name(&form.dir), "Create"),
+        None => ("New Folder", crate::folder::dir_name(&form.dir), "Create"),
     };
     let pressed = page(ui, title, Some((&about, "", T2)), |ui| {
         let ext = form.ext.clone();
-        row(ui, if ext.is_empty() { "Name" } else { "File name" }, COLUMN, |ui| form.edited |= name_field(ui, &mut form.name, &ext, &mut form.fresh));
+        row(ui, if ext.is_empty() { "Name" } else { "File Name" }, COLUMN, |ui| form.edited |= name_field(ui, &mut form.name, &ext, &mut form.fresh));
         let problem = form.problem();
         let outcome = problem.map_or(Outcome::new("", ""), |(says, detail)| Outcome::error(says, detail));
         Foot { enabled: problem.is_none(), ..Foot::new(does, outcome) }
@@ -1061,14 +1072,14 @@ pub fn rename(ui: &mut Ui, form: &mut RenameForm) -> Option<Option<PathBuf>> {
 /// "1 video · 2 audio", and what this format leaves out.
 fn tracks_text(tracks: &Tracks, ext: &str, audio_only: bool) -> (String, &'static str) {
     if audio_only {
-        return (format!("{} audio", tracks.audio), "");
+        return (format!("{} Audio", tracks.audio), "");
     }
     let subtitles = tracks.kept(ext).saturating_sub(tracks.video + tracks.audio);
-    let kinds = [(tracks.video, "video"), (tracks.audio, "audio"), (subtitles, "subtitles")];
+    let kinds = [(tracks.video, "Video"), (tracks.audio, "Audio"), (subtitles, "Subtitles")];
     let kept = kinds.iter().filter(|(n, _)| *n > 0).map(|(n, kind)| format!("{n} {kind}")).collect::<Vec<_>>().join(" · ");
     let left_out = match (subtitles < tracks.subtitle, tracks.other > 0) {
-        (true, _) => "subtitles need MKV",
-        (false, true) => "data left out",
+        (true, _) => "Subtitles Need MKV",
+        (false, true) => "Data Left Out",
         (false, false) => "",
     };
     (kept, left_out)
@@ -1114,14 +1125,14 @@ pub enum AfterAction {
 
 pub fn after_export(ui: &mut Ui, form: &mut AfterExport, settings: &mut Settings, encoders: Option<&EncoderInfo>) -> Option<AfterAction> {
     let size = format!(" · {}", form.size);
-    let pressed = page(ui, "Finish clip", Some((&file_name(&form.exported), &size, T2)), |ui| {
-        row(ui, "Original", COLUMN, |ui| theme::check(ui, &mut form.recycle, "Move to Recycle Bin"));
+    let pressed = page(ui, "Finish Clip", Some((&file_name(&form.exported), &size, T2)), |ui| {
+        row(ui, "Original", COLUMN, |ui| theme::check(ui, &mut form.recycle, TO_BIN));
         // just the sound has no picture to re-encode
         if recoder::is_video_path(&form.exported) {
             row(ui, "Clip", COLUMN, |ui| theme::check(ui, &mut form.recode, "Re-encode"));
             when(ui, form.recode, |ui| codec_rows(ui, settings, encoders));
         }
-        let (aside, enabled) = (Aside::Button("Show in folder"), form.recycle || form.recode);
+        let (aside, enabled) = (Aside::Button("Show In Folder"), form.recycle || form.recode);
         Foot { aside, enabled, destructive: form.recycle, ..Foot::new("Finish", Outcome::UNKNOWN) }
     });
     pressed.map(|pressed| match pressed {
@@ -1178,7 +1189,7 @@ impl SizeEstimate {
             let size = match running.size.try_recv() {
                 Ok(size) => Some(size),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("Test encode failed".into())),
+                Err(TryRecvError::Disconnected) => Some(Err("Test Encode Failed".into())),
             };
             if let Some(size) = size {
                 self.known.push((running.wanted, size));
@@ -1259,12 +1270,12 @@ pub fn recode(
             (_, Some(f), Some(Ok(bytes))) => {
                 let size = format!("~{}", recoder::human_size((bytes as f64 * f.share(form.part.as_ref())) as u64));
                 match ((bytes as f64 / f.info.size.max(1) as f64 - 1.0) * 100.0).round() as i64 {
-                    0 => Outcome::new(size, "Same size"),
-                    n @ 1.. => Outcome::new(size, "").warn(format!("{n}% larger")),
-                    n => Outcome::new(size, format!("{}% smaller", -n)),
+                    0 => Outcome::new(size, "Same Size"),
+                    n @ 1.. => Outcome::new(size, "").warn(format!("{n}% Larger")),
+                    n => Outcome::new(size, format!("{}% Smaller", -n)),
                 }
             }
-            (_, _, Some(Err(why))) => Outcome::new("Size unknown", why),
+            (_, _, Some(Err(why))) => Outcome::new("Size Unknown", why),
             _ => Outcome::UNKNOWN,
         };
         let outcome = if form.replace && problem.is_none() { outcome.warn(RECYCLES) } else { outcome };
@@ -1278,9 +1289,9 @@ pub fn recode(
 /// What each of the sizes is for.
 fn fit_caption(mb: u64) -> &'static str {
     match mb {
-        20 => "Free accounts",
+        20 => "Free Accounts",
         50 => "Nitro Basic",
-        _ => "Link embeds",
+        _ => "Link Embeds",
     }
 }
 
@@ -1307,7 +1318,7 @@ struct Number<'a> {
 }
 
 /// The clip's own size or rate, as good as it gets.
-const ORIGINAL: &str = "original";
+const ORIGINAL: &str = "Original";
 
 impl Number<'_> {
     /// `comes_to` says what a choice leads to: the number, and a word for how it will look. Returns what may be typed
@@ -1368,7 +1379,7 @@ impl Number<'_> {
                 field.accessible_name(format!("Custom {}", name.to_lowercase()));
                 match read(&typed.text) {
                     Some(n) => *saved = Some(n - n % step),
-                    None => wrong = Some(format!("{} to {}", with_unit(*limits.start()), with_unit(*limits.end()))),
+                    None => wrong = Some(format!("{} To {}", with_unit(*limits.start()), with_unit(*limits.end()))),
                 }
                 if std::mem::take(&mut typed.fresh) {
                     select_all(ui.ctx(), id, &typed.text);
@@ -1453,11 +1464,11 @@ fn encoding_outcome(encoding: &Encoding) -> Outcome {
 const MB: u64 = 1_000_000;
 
 /// The picture stays as it is; only its wrapping or the sound changes.
-const UNTOUCHED: &str = "Original quality";
+const UNTOUCHED: &str = "Original Quality";
 
 /// How long a clip may be for what is left of it to fit: size and length go hand in hand.
 fn trim_to(duration: f64, target: u64, needed_mb: u64) -> String {
-    format!("Trim to {} min", (duration * target as f64 / (needed_mb * MB) as f64 / 60.0) as u64)
+    format!("Trim To {} Min", (duration * target as f64 / (needed_mb * MB) as f64 / 60.0) as u64)
 }
 
 /// How long a clip may be to keep more of its lines than this one can, e.g. " · 1080p up to 17 s".
@@ -1467,7 +1478,7 @@ fn up_to(clip: &FitSource, target: u64, prefs: FitPrefs) -> Option<String> {
     let most = clip.height().min(1080);
     let seconds = clip.clear_up_to(target, most, prefs.fps.unwrap_or(24), prefs.fast).floor();
     let length = if seconds < 60.0 { format!("{seconds} s") } else { length_text(seconds) };
-    (lines(&encoding) < most && seconds >= 3.0).then(|| format!(" · {most}p up to {length}"))
+    (lines(&encoding) < most && seconds >= 3.0).then(|| format!(" · {most}p Up To {length}"))
 }
 
 pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Settings, encoders: Option<&EncoderInfo>) -> Option<FitChoice> {
@@ -1477,7 +1488,7 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
     let after = facts.map(|f| size_text(f.info.size)).unwrap_or_default() + &length.unwrap_or_default();
     let (name, after, color) = match form.several {
         1 => about(&form.source, form.part.as_ref(), after),
-        n => (format!("{n} clips"), facts.map(|f| format!(" · longest {}", length_text(f.info.duration))).unwrap_or_default(), T2),
+        n => (format!("{n} Clips"), facts.map(|f| format!(" · Longest {}", length_text(f.info.duration))).unwrap_or_default(), T2),
     };
     let as_loud = |f: &Facts| if form.levels.is_empty() { f.fit.clone() } else { FitSource::new(&f.info.clone().at_levels(&form.levels)) };
     let clip = facts.map(|f| as_loud(f).hearing(&form.tracks)).map(|clip| match &form.part {
@@ -1495,8 +1506,8 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
         fast: s.fit_fast && gpu != Some(false),
     };
     let mut plan: Option<FitPlan> = None;
-    let pressed = page(ui, "Fit for Discord", Some((&name, &after, color)), |ui| {
-        row(ui, "Size limit", COLUMN, |ui| {
+    let pressed = page(ui, "Fit For Discord", Some((&name, &after, color)), |ui| {
+        row(ui, "Size Limit", COLUMN, |ui| {
             let names = FIT_MB.map(|mb| (mb, format!("{mb} MB")));
             theme::segmented(ui, &mut settings.fit_mb, &names.each_ref().map(|(mb, name)| (*mb, name.as_str())));
             theme::muted(ui, fit_caption(settings.fit_mb));
@@ -1519,8 +1530,8 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
         });
         let chosen = prefs(settings);
         let fps = Number {
-            name: "Frame rate",
-            unit: " fps",
+            name: "Frame Rate",
+            unit: " FPS",
             listed: &FIT_FPS,
             limits: rates.clone(),
             step: 1,
@@ -1533,7 +1544,7 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
             FitAction::AlreadyFits | FitAction::Remux => Some((clip?.fps().round() as u32, ORIGINAL)),
             FitAction::TooLong { .. } => None,
         }));
-        encoder_row(ui, &mut settings.fit_fast, CodecKey::H264, encoders, Some(["Sharper, slower", "Faster, slightly softer"]));
+        encoder_row(ui, &mut settings.fit_fast, CodecKey::H264, encoders, Some(["Sharper, Slower", "Faster, Slightly Softer"]));
         if let Some(heard) = &form.heard {
             row(ui, "Audio", COLUMN, |ui| fact(ui, Some((heard, ""))));
         }
@@ -1544,20 +1555,20 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
         let problem = problem.or(facts.zip(action).filter(|(f, a)| lacks_length(f, a)).map(|_| (NO_LENGTH, "")));
         let outcome = match (problem, &wrong, clip.zip(action)) {
             (Some((says, detail)), ..) => Outcome::error(says, detail),
-            (_, Some(limits), _) => Outcome::error("Out of range", limits),
+            (_, Some(limits), _) => Outcome::error("Out Of Range", limits),
             (.., None) => Outcome::UNKNOWN,
-            (.., Some((_, FitAction::AlreadyFits | FitAction::Remux))) if form.several > 1 => Outcome::new(format!("Under {} MB each", settings.fit_mb), ""),
-            (.., Some((_, FitAction::AlreadyFits))) => Outcome::new("Already fits", ""),
-            (.., Some((clip, FitAction::Remux))) => Outcome::new(format!("{}p · {} fps", clip.height(), clip.fps().round()), UNTOUCHED),
+            (.., Some((_, FitAction::AlreadyFits | FitAction::Remux))) if form.several > 1 => Outcome::new(format!("Under {} MB Each", settings.fit_mb), ""),
+            (.., Some((_, FitAction::AlreadyFits))) => Outcome::new("Already Fits", ""),
+            (.., Some((clip, FitAction::Remux))) => Outcome::new(format!("{}p · {} FPS", clip.height(), clip.fps().round()), UNTOUCHED),
             (.., Some((_, FitAction::Encode(e)))) => encoding_outcome(e),
             (.., Some((clip, FitAction::TooLong { needed_mb }))) => {
                 let trim = trim_to(clip.duration(), target, *needed_mb);
                 let bigger = FIT_MB.iter().find(|mb| *mb >= needed_mb);
-                Outcome::error("Too long", bigger.map_or(trim.clone(), |mb| format!("{trim} or choose {mb} MB")))
+                Outcome::error("Too Long", bigger.map_or(trim.clone(), |mb| format!("{trim} Or Choose {mb} MB")))
             }
         };
         let possible = problem.is_none() && wrong.is_none() && !matches!(action, Some(FitAction::TooLong { .. }));
-        let bright = if form.several == 1 && matches!(action, Some(FitAction::AlreadyFits)) { "Copy file" } else { "Fit" };
+        let bright = if form.several == 1 && matches!(action, Some(FitAction::AlreadyFits)) { "Copy File" } else { "Fit" };
         Foot { enabled: possible, ..Foot::new(bright, outcome) }
     });
     pressed.map(|pressed| match (pressed, plan.map(|p| p.action)) {
@@ -1626,19 +1637,19 @@ pub fn share(ui: &mut Ui, form: &mut ShareForm, known: Known, settings: &mut Set
             if theme::segmented(ui, &mut catbox, &[(true, "Catbox"), (false, "Litterbox")]) {
                 settings.share_host = if catbox { Host::Catbox } else { Host::Litterbox(form.expiry) };
             }
-            theme::muted(ui, if catbox { "Permanent, 200 MB max" } else { "Temporary, 1 GB max" });
+            theme::muted(ui, if catbox { "Permanent, 200 MB Max" } else { "Temporary, 1 GB Max" });
         });
         // one in the place of the other
         if settings.share_host == Host::Catbox {
             row(ui, "Userhash", COLUMN, |ui| {
-                let hint = RichText::new("Optional, to delete uploads").font(theme::text(13.0)).color(T3);
+                let hint = RichText::new("Optional, To Delete Uploads").font(theme::text(13.0)).color(T3);
                 let edit = TextEdit::singleline(&mut settings.catbox_userhash).password(true).char_limit(64).hint_text(hint);
                 theme::field(ui, edit, None).accessible_name("Userhash");
                 settings.catbox_userhash.retain(|c| c.is_ascii_alphanumeric());
             });
         } else {
-            row(ui, "Expires after", COLUMN, |ui| {
-                pick(ui, "Expires after", form.expiry.label(), "", |ui| {
+            row(ui, "Expires After", COLUMN, |ui| {
+                pick(ui, "Expires After", form.expiry.label(), "", |ui| {
                     let mut picked = false;
                     for expiry in Expiry::ALL {
                         if theme::choice(ui, expiry.label(), "", expiry == form.expiry) {
@@ -1651,11 +1662,11 @@ pub fn share(ui: &mut Ui, form: &mut ShareForm, known: Known, settings: &mut Set
         }
         let mut never = false;
         let on = if needed { &mut settings.share_fit_first } else { &mut never };
-        check_row(ui, "Video", needed, on, if size > EMBED_BYTES { "Shrink under 100 MB" } else { "Convert for Discord" });
+        check_row(ui, "Video", needed, on, if size > EMBED_BYTES { "Shrink Under 100 MB" } else { "Convert For Discord" });
 
         shrink = needed && settings.share_fit_first;
         let host = settings.share_host;
-        let public = |detail: &str| Outcome::new("Public link", detail);
+        let public = |detail: &str| Outcome::new("Public Link", detail);
         let (outcome, possible) = match (known, facts) {
             // it can go up as it is all the same
             (Some(Err(reason)), _) => (public("").warn(reason), true),
@@ -1666,29 +1677,29 @@ pub fn share(ui: &mut Ui, form: &mut ShareForm, known: Known, settings: &mut Set
                 match &action {
                     Some(FitAction::TooLong { needed_mb }) if shrink => {
                         let length = facts.info.duration * facts.share(form.part.as_ref());
-                        (Outcome::error("Too long to shrink", trim_to(length, EMBED_BYTES, *needed_mb)), false)
+                        (Outcome::error("Too Long To Shrink", trim_to(length, EMBED_BYTES, *needed_mb)), false)
                     }
-                    Some(_) if shrink && no_length => (Outcome::error("Can't shrink", NO_LENGTH), false),
+                    Some(_) if shrink && no_length => (Outcome::error("Can't Shrink", NO_LENGTH), false),
                     _ if sent > host.max_bytes() => {
                         let elsewhere = host == Host::Catbox && size <= Host::Litterbox(form.expiry).max_bytes();
                         let instead = match (needed && !too_long && !no_length, elsewhere) {
-                            (true, true) => "Shrink it or use Litterbox",
-                            (true, false) => "Shrink it or trim it",
-                            (false, true) => "Trim it or use Litterbox",
-                            (false, false) => "Trim it first",
+                            (true, true) => "Shrink It Or Use Litterbox",
+                            (true, false) => "Shrink It Or Trim It",
+                            (false, true) => "Trim It Or Use Litterbox",
+                            (false, false) => "Trim It First",
                         };
-                        (Outcome::error(format!("Too big for {}", host.name()), instead), false)
+                        (Outcome::error(format!("Too Big For {}", host.name()), instead), false)
                     }
                     Some(FitAction::Encode(e)) if shrink => {
                         let public = public(&format!("{}p · {}", lines(e), e.clarity.word()));
                         (Outcome { detail_color: clarity_color(e.clarity), ..public }, true)
                     }
                     Some(FitAction::Remux) if shrink => (public(UNTOUCHED), true),
-                    Some(_) if size > EMBED_BYTES => (public("").warn("Over 100 MB: no player in Discord"), true),
+                    Some(_) if size > EMBED_BYTES => (public("").warn("Over 100 MB: No Player In Discord"), true),
                     // so it isn't the picture that needs work, but the sound
-                    Some(FitAction::Remux) if facts.fit.plays_everywhere() => (public("").warn("Plays only the first audio track"), true),
-                    Some(FitAction::AlreadyFits) => (public("Plays in Discord"), true),
-                    Some(_) => (public("").warn("May not play in Discord"), true),
+                    Some(FitAction::Remux) if facts.fit.plays_everywhere() => (public("").warn("Plays Only The First Audio Track"), true),
+                    Some(FitAction::AlreadyFits) => (public("Plays In Discord"), true),
+                    Some(_) => (public("").warn("May Not Play In Discord"), true),
                     None => (public(""), true),
                 }
             }
@@ -1714,19 +1725,19 @@ pub enum SharedChoice {
 
 fn ago(seconds: i64) -> String {
     match seconds {
-        ..60 => "just now".into(),
-        60..3600 => format!("{} min ago", seconds / 60),
-        3600..86_400 => format!("{} h ago", seconds / 3600),
-        86_400..172_800 => "yesterday".into(),
-        _ => format!("{} days ago", seconds / 86_400),
+        ..60 => "Just Now".into(),
+        60..3600 => format!("{} Min Ago", seconds / 60),
+        3600..86_400 => format!("{} Hr Ago", seconds / 3600),
+        86_400..172_800 => "Yesterday".into(),
+        _ => format!("{} Days Ago", seconds / 86_400),
     }
 }
 
 fn left(seconds: i64) -> String {
     match seconds {
-        ..=0 => "expired".into(),
-        1..3600 => format!("expires in {} min", (seconds + 59) / 60),
-        _ => format!("expires in {} h", (seconds + 3599) / 3600),
+        ..=0 => "Expired".into(),
+        1..3600 => format!("Expires In {} Min", (seconds + 59) / 60),
+        _ => format!("Expires In {} Hr", (seconds + 3599) / 3600),
     }
 }
 
@@ -1737,7 +1748,7 @@ pub fn shared(ui: &mut Ui, list: &[Shared], userhash: &str, now: u64) -> Option<
         ui.spacing_mut().item_spacing.y = 0.0;
         if list.is_empty() {
             let (_, place) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-            long_text(ui, place, ("No uploads", T2), "", theme::text(13.0));
+            long_text(ui, place, ("No Uploads", T2), "", theme::text(13.0));
         }
         for (i, item) in list.iter().enumerate().rev() {
             // `page` draws a line of its own where the rows go on out of sight, and two close together look like a mistake
@@ -1767,7 +1778,7 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
     let expires = item.expires_in(now);
     let gone = expires.is_some_and(|s| s <= 0);
     let last = if item.host == Host::Catbox && !userhash.is_empty() { "Delete" } else { "Forget" };
-    let names: &[&str] = if gone { &[last] } else { &["Copy link", "Open", last] };
+    let names: &[&str] = if gone { &[last] } else { &["Copy Link", "Open", last] };
     // as wide as what it asks, so that nothing moves when it does
     let widest = |name| if name == last { "Confirm" } else { name };
     let widths: Vec<f32> = names.iter().map(|name| theme::button_width(ui, widest(name), 56.0)).collect();
@@ -1791,8 +1802,8 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
         let (id, time) = (id.with(name), ui.input(|i| i.time));
         let since = time - ui.data(|d| d.get_temp(id)).unwrap_or(f64::NEG_INFINITY);
         let (shown, fill, lasts) = match name {
-            "Copy link" if since < COPIED => ("Copied", Fill::Quiet, COPIED),
-            "Copy link" | "Open" => (name, Fill::Quiet, COPIED),
+            "Copy Link" if since < COPIED => ("Copied", Fill::Quiet, COPIED),
+            "Copy Link" | "Open" => (name, Fill::Quiet, COPIED),
             _ if since < ASKING => ("Confirm", Fill::Light, ASKING),
             _ => (name, Fill::Quiet, ASKING),
         };
@@ -1800,13 +1811,13 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
             ui.ctx().request_repaint_after(Duration::from_secs_f64(lasts - since));
         }
         let mut button = theme::button_at(ui, Rect::from_min_size(at, vec2(width, 28.0)), id, shown, fill, true);
-        if name == "Copy link" {
+        if name == "Copy Link" {
             button = theme::tip(button, &item.url, "");
         }
         if button.clicked() {
             let (url, mut clicked) = (item.url.clone(), time);
             choice = match name {
-                "Copy link" => Some(SharedChoice::Copy(url)),
+                "Copy Link" => Some(SharedChoice::Copy(url)),
                 "Open" => Some(SharedChoice::Open(url)),
                 // an expired link is no loss, but any other can't be found again
                 _ if !gone && !(DOUBLE..ASKING).contains(&since) => None,
@@ -1823,13 +1834,74 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
     choice
 }
 
+// Numbers
+
+/// Room for the number beside a slider.
+const NUMBER: f32 = 72.0;
+
+/// Without zeros at its end.
+fn trimmed(number: f64, digits: usize) -> String {
+    let text = format!("{number:.digits$}");
+    if digits == 0 { text } else { text.trim_end_matches('0').trim_end_matches('.').to_owned() }
+}
+
+/// Where a slider goes, how fine, and what may be typed in beside it.
+struct Scale {
+    range: RangeInclusive<f64>,
+    step: f64,
+    leap: f64,
+    typed: RangeInclusive<f64>,
+    unit: &'static str,
+}
+
+impl Scale {
+    fn new(range: RangeInclusive<f64>, step: f64, leap: f64) -> Scale {
+        Scale { typed: range.clone(), range, step, leap, unit: "" }
+    }
+
+    fn digits(&self) -> usize {
+        if self.step >= 1.0 { 0 } else if self.step >= 0.1 { 1 } else { 2 }
+    }
+}
+
+/// A slider with its number beside it, which can be typed in as well. True when it was changed.
+fn number(ui: &mut Ui, name: &str, value: &mut f64, scale: &Scale) -> bool {
+    let before = *value;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        let width = ui.available_width() - NUMBER - GAP;
+        theme::slide(ui, name, value, scale.range.clone(), scale.step, scale.leap, width);
+        let id = ui.scope_id().with("typed");
+        let kept = Some(ui.memory(|m| m.has_focus(id))).filter(|typing| *typing).and_then(|_| ui.data(|d| d.get_temp::<String>(id)));
+        let mut text = kept.unwrap_or_else(|| trimmed(*value, scale.digits()));
+        let suffix = RichText::new(scale.unit).font(theme::text(13.0)).color(T2);
+        let field = theme::field(ui, TextEdit::singleline(&mut text).id(id).char_limit(6).suffix(suffix), Some(NUMBER));
+        if field.changed() {
+            if let Some(n) = text.trim().replace(',', ".").parse().ok().filter(|n| scale.typed.contains(n)) {
+                *value = n;
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(id, text));
+        not_for_the_dialog(ui, &field);
+        field.accessible_name(format!("{name}, Typed"));
+    });
+    *value != before
+}
+
+/// Enter only finishes what was typed in, instead of pressing the bright button.
+fn not_for_the_dialog(ui: &Ui, field: &Response) {
+    if field.lost_focus() {
+        input::fresh(ui.ctx(), Key::Enter);
+    }
+}
+
 // Settings
 
 pub enum SettingsAction {
     Close,
     Shortcuts,
     /// where Windows lets the default player be chosen
-    WindowsSettings,
+    Default,
     /// ask for a folder and put it in `settings.export_folder`
     Folder,
 }
@@ -1838,7 +1910,7 @@ pub enum SettingsAction {
 pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<SettingsAction> {
     const COLUMN: f32 = 148.0;
     let mut action = None;
-    let warning = ffmpeg_missing.then_some(("ffmpeg not found", "", WARN));
+    let warning = ffmpeg_missing.then_some(("FFmpeg Not Found", "", WARN));
     let pressed = page(ui, "Settings", warning, |ui| {
         // more rows than elsewhere: closer together, and in groups, they all fit into the usual window, the warning as well
         let (gap, between) = match (stacked(ui, COLUMN), ffmpeg_missing) {
@@ -1847,24 +1919,36 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<S
             (_, true) => (4.0, 10.0),
         };
         ui.spacing_mut().item_spacing.y = gap;
-        // and a tick box needn't be as high as a button
-        let tick = |ui: &mut Ui, name: &str, on: &mut bool, string: &str| {
+        // and a tick box needn't be as high as a button, nor have a row of its own
+        let ticks = |ui: &mut Ui, name: &str, ticks: [Option<(&mut bool, &str)>; 2]| {
             let usual = ui.spacing().interact_size.y;
             ui.spacing_mut().interact_size.y = usual.min(24.0);
-            row(ui, name, COLUMN, |ui| theme::check(ui, on, string));
+            row(ui, name, COLUMN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    ticks.into_iter().flatten().for_each(|(on, string)| drop(theme::check(ui, on, string)));
+                })
+            });
             ui.spacing_mut().interact_size.y = usual;
         };
         row(ui, "Look", COLUMN, |ui| theme::segmented(ui, &mut s.glass, &[(true, "Glass"), (false, "Solid")]));
-        row(ui, "Spectrograph timeline", COLUMN, |ui| theme::segmented(ui, &mut s.spectrograph, &[(true, "Enabled"), (false, "Disabled")]));
-        tick(ui, "Black bars", &mut s.ambient, "Ambient light");
-        tick(ui, "Audio", &mut s.hear_all, "All tracks");
+        row(ui, "Spectrograph Timeline", COLUMN, |ui| theme::segmented(ui, &mut s.spectrograph, &[(true, "Enabled"), (false, "Disabled")]));
+        row(ui, "Menu Size", COLUMN, |ui| {
+            // the slider has air enough below its line
+            ui.spacing_mut().item_spacing.y = 0.0;
+            number(ui, "Menu Size", &mut s.menu_size, &Scale { unit: "%", ..Scale::new(MENU_SIZES, 1.0, 5.0) });
+            let usual = ui.spacing().interact_size.y;
+            ui.spacing_mut().interact_size.y = usual.min(24.0);
+            theme::check(ui, &mut s.menu_follows, "Scale With Window");
+        });
+        ticks(ui, "Playback", [Some((&mut s.ambient, "Ambient Light")), Some((&mut s.hear_all, "All Audio Tracks"))]);
 
         ui.add_space(between);
-        tick(ui, "Clip start", &mut s.exact_cut, "Exact frame");
-        row(ui, "Clip format", COLUMN, |ui| format_combo(ui, &mut s.container, None));
-        row(ui, "Clip folder", COLUMN, |ui| {
-            let folder = s.export_folder.as_ref().map_or("Same as source".into(), |f| f.to_string_lossy());
-            match folder_field(ui, "Clip folder", &folder, s.export_folder.is_some()) {
+        ticks(ui, "Clip Start", [Some((&mut s.exact_cut, "Exact Frame")), None]);
+        row(ui, "Clip Format", COLUMN, |ui| format_combo(ui, &mut s.container, None));
+        row(ui, "Clip Folder", COLUMN, |ui| {
+            let folder = s.export_folder.as_ref().map_or("Same As Source".into(), |f| f.to_string_lossy());
+            match folder_field(ui, "Clip Folder", &folder, s.export_folder.is_some()) {
                 Some(FolderPressed::Choose) => action = Some(SettingsAction::Folder),
                 Some(FolderPressed::Reset) => s.export_folder = None,
                 None => {}
@@ -1872,11 +1956,10 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<S
         });
 
         ui.add_space(between);
-        tick(ui, "Start screen", &mut s.recent, "Recent clips");
-        tick(ui, "Dialogs", &mut s.movable_dialogs, "Draggable");
-        row(ui, "Default player", COLUMN, |ui| {
-            if theme::secondary(ui, "Windows settings").clicked() {
-                action = Some(SettingsAction::WindowsSettings);
+        ticks(ui, "Interface", [Some((&mut s.recent, "Recent Clips")), Some((&mut s.movable_dialogs, "Movable Dialogs"))]);
+        row(ui, "Default Player", COLUMN, |ui| {
+            if theme::secondary(ui, DEFAULT).clicked() {
+                action = Some(SettingsAction::Default);
             }
         });
         Foot::close(Aside::Button("Shortcuts"))
@@ -1892,9 +1975,9 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<S
 
 /// The window was to close while `job` was running. True: close it all the same.
 pub fn leaving(ui: &mut Ui, job: &str) -> Option<bool> {
-    let pressed = page(ui, "Still working", Some((job, "", T2)), |_| {
+    let pressed = page(ui, "Still Working", Some((job, "", T2)), |_| {
         let foot = Foot::close(Aside::Nothing);
-        Foot { quiet: Some("Keep open"), bright: "Stop and close", hold: true, ..foot }
+        Foot { quiet: Some("Keep Open"), bright: "Stop And Close", hold: true, ..foot }
     });
     pressed.map(|pressed| pressed == Pressed::Bright)
 }
@@ -1909,30 +1992,30 @@ const SHORTCUTS: [&[Group]; 2] = [
         (
             "Playback",
             &[
-                ("Play or pause", &["Space", "K"]),
-                ("Seek, hold to glide", &["←", "→"]),
-                ("Start or end", &["Ctrl+←", "Ctrl+→"]),
-                ("Previous or next, twice", &["Ctrl+←", "Ctrl+→"]),
-                ("Frame by frame", &[",", "."]),
-                ("Slower or faster", &["J", "L"]),
+                ("Play Or Pause", &["Space", "K"]),
+                ("Seek, Hold To Glide", &["←", "→"]),
+                ("Start Or End", &["Ctrl+←", "Ctrl+→"]),
+                ("Previous Or Next ×2", &["Ctrl+←", "Ctrl+→"]),
+                ("Frame By Frame", &[",", "."]),
+                ("Slower Or Faster", &["J", "L"]),
             ],
         ),
-        ("Sound", &[("Volume", &["↑", "↓", "Wheel"]), ("Mute", &["M"]), ("Audio track", &["A"])]),
+        ("Sound", &[("Volume", &["↑", "↓", "Wheel"]), ("Mute", &["M"]), ("Audio Track", &["A"])]),
         ("View", &[("Fullscreen", &["F", "F11", "Enter"]), ("Subtitles", &["S"]), ("Shortcuts", &["F1"]), ("Back", &["Esc"])]),
         (
             "Browse",
-            &[("Move", &["Arrows", "WASD"]), ("Play", &["Enter"]), ("Select", &["Shift+Arrows"]), ("Select all", &["Ctrl+A"]), ("Search", &["Ctrl+F"])],
+            &[("Move", &["Arrows", "WASD"]), ("Play", &["Enter"]), ("Select", &["Shift+Arrows"]), ("Select All", &["Ctrl+A"]), ("Search", &["Ctrl+F"])],
         ),
     ],
     &[
         (
             "Trim",
             &[
-                ("Mark start, then end", &["T"]),
-                ("Set start or end", &["I", "O"]),
-                ("Go to start or end", &["Ctrl+←", "Ctrl+→"]),
+                ("Mark Start, Then End", &["T"]),
+                ("Set Start Or End", &["I", "O"]),
+                ("Go To Start Or End", &["Ctrl+←", "Ctrl+→"]),
                 ("Cut", &["Enter"]),
-                ("Cut and copy", &["Ctrl+C"]),
+                ("Cut And Copy", &["Ctrl+C"]),
                 ("Export", &["E"]),
             ],
         ),
@@ -1940,13 +2023,13 @@ const SHORTCUTS: [&[Group]; 2] = [
             "Clip",
             &[
                 ("Open", &["O", "Ctrl+O"]),
-                ("Previous or next", &["Page Up", "Page Down"]),
+                ("Previous Or Next", &["Page Up", "Page Down"]),
                 ("Newest", &["N"]),
-                ("Copy file", &["Ctrl+C"]),
-                ("Copy frame", &["Ctrl+Shift+C"]),
+                ("Copy File", &["Ctrl+C"]),
+                ("Copy Frame", &["Ctrl+Shift+C"]),
                 ("Rename", &["F2"]),
                 ("Favourite", &["B"]),
-                ("Recycle", &["Delete"]),
+                (shell::RECYCLE, &["Delete"]),
                 ("Undo", &["Ctrl+Z"]),
             ],
         ),
@@ -2026,8 +2109,11 @@ pub fn length_text(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cinema::Cinema;
+    use crate::desktop::native_path;
     use crate::presets::Presets;
     use std::cell::{Cell, RefCell};
+    use std::env::consts::EXE_SUFFIX;
     use std::process::Command;
     use std::sync::OnceLock;
 
@@ -2187,7 +2273,7 @@ mod tests {
     /// None without ffmpeg: what needs it isn't tested then.
     fn tools() -> Option<Tools> {
         let tools = match std::env::var_os("RECODER_TEST_FFMPEG_DIR").map(PathBuf::from) {
-            Some(dir) => Tools { ffmpeg: Some(dir.join("ffmpeg.exe")), ffprobe: Some(dir.join("ffprobe.exe")), source: recoder::ToolSource::System },
+            Some(dir) => Tools { ffmpeg: Some(dir.join(format!("ffmpeg{EXE_SUFFIX}"))), ffprobe: Some(dir.join(format!("ffprobe{EXE_SUFFIX}"))), source: recoder::ToolSource::System },
             None => recoder::find_tools(),
         };
         (tools.ffmpeg.is_some() && tools.ffprobe.is_some()).then_some(tools)
@@ -2262,7 +2348,7 @@ mod tests {
 
     /// Each dialog in turn, as full as it gets.
     fn each(window: Vec2, known: Known, mut look: impl FnMut(&str, Room)) {
-        let source = || PathBuf::from("C:\\Users\\someone\\Videos\\Radeon ReLive\\Counter-Strike 2").join(LONG);
+        let source = || native_path("C:\\Users\\someone\\Videos\\Radeon ReLive\\Counter-Strike 2").join(LONG);
         let export_folder = source().parent().map(Path::to_path_buf);
         let settings = || Settings { export_folder: export_folder.clone(), fit_height: Some(1000), fit_fps: Some(45), ..Settings::default() };
         let (encoders, tools) = (all_encoders(), no_tools());
@@ -2271,12 +2357,12 @@ mod tests {
         look("Export", Room::new(window, Width::Usual, |ui| drop(export_options(ui, &mut form, known, &mut s))));
         let (mut s, mut form) = (settings(), AfterExport::new(source(), source(), "12.4 MB".into(), &settings()));
         (form.recycle, form.recode) = (true, true);
-        look("Finish clip", Room::new(window, Width::Usual, |ui| drop(after_export(ui, &mut form, &mut s, Some(&encoders)))));
+        look("Finish Clip", Room::new(window, Width::Usual, |ui| drop(after_export(ui, &mut form, &mut s, Some(&encoders)))));
         let (mut s, mut form) = (settings(), RecodeForm::new(source()));
         look("Re-encode", Room::new(window, Width::Usual, |ui| drop(recode(ui, &mut form, known, &mut s, Some(&encoders), &tools))));
         let heard = "Game + Microphone + Voice chat + Soundboard and some more";
         let (mut s, mut form) = (settings(), FitForm::new(source(), Some(heard.into())).hearing(vec![0, 1]));
-        look("Fit for Discord", Room::new(window, Width::Usual, |ui| drop(fit(ui, &mut form, known, &mut s, Some(&encoders)))));
+        look("Fit For Discord", Room::new(window, Width::Usual, |ui| drop(fit(ui, &mut form, known, &mut s, Some(&encoders)))));
         for host in [Host::Catbox, Host::Litterbox(Expiry::Day)] {
             let mut s = Settings { share_host: host, ..settings() };
             let mut form = ShareForm::new(source(), &s);
@@ -2287,7 +2373,7 @@ mod tests {
             let mut s = Settings { upscale_filter: recoder::Scaler::Fsrcnnx, ..settings() };
             let mut form = UpscaleForm::new(source()).of(part.clone());
             form.has_shader = false;
-            look("CTT upscale", Room::new(window, Width::Usual, |ui| drop(upscale(ui, &mut form, known, &mut s, Some(&encoders)))));
+            look("CTT Upscale", Room::new(window, Width::Usual, |ui| drop(upscale(ui, &mut form, known, &mut s, Some(&encoders)))));
             // everything on, and a name being typed in
             let mut s = Settings { blur_preset: LONG.into(), ..settings() };
             let mut form = BlurForm::new(source(), 1.0, None, Presets::default(), &mut s).of(part);
@@ -2295,18 +2381,20 @@ mod tests {
             (c.pre_interpolate, c.deduplicate, c.timescale, c.filters, c.advanced, c.manual_svp) = (true, true, true, true, true, true);
             c.weighting = "1, 2, 3, 2, 1".into();
             form.name(None, "Mine");
-            let broad = Room::open(window, Width::Broad, |ui| drop(blur(ui, &mut form, known, &mut s, Some(&encoders), None)));
+            let broad = Room::open(window, Width::Broad, |ui| drop(blur(ui, &mut form, known, &mut s, Some(&encoders), None, None)));
             look("Blur", broad.rested());
         }
         let mut s = settings();
         let mut form = VerticalForm::new(source(), 1.0).of(part());
-        look("Vertical crop", Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), None))));
+        look("Vertical Crop", Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), &mut Cinema::default()))));
+        let (mut form, mut chosen) = (LookForm::new(source(), 1.0), crate::subtitles::Look { plate: true, ..Default::default() });
+        look("Visual Options", Room::new(window, Width::Broad, |ui| _ = super::look(ui, &mut form, &mut chosen, &mut Cinema::default(), window)));
         let (mut s, piece) = (settings(), |range| Piece { source: source(), range, heard: None });
         let mut form = MergeForm::new(vec![piece(None), piece(Some((2.0, 9.5))), piece(None)], true);
         look("Merge", Room::new(window, Width::Wide, |ui| drop(merge(ui, &mut form, |_| known, &mut s, Some(&encoders)))));
         let names = ["Game", LONG, "Voice chat"].map(String::from).to_vec();
         let mut form = VolumeForm::new(source(), names, &[1.0, 0.4], &[0, 1]);
-        look("Track volume", Room::new(window, Width::Usual, |ui| drop(volume(ui, &mut form))));
+        look("Track Volume", Room::new(window, Width::Usual, |ui| drop(volume(ui, &mut form))));
         let list = uploads();
         look("Uploads", Room::new(window, Width::Wide, |ui| drop(shared(ui, &list, "abc", NOW))));
         let mut s = settings();
@@ -2316,9 +2404,9 @@ mod tests {
         }));
         let mut form = RenameForm::new(&source());
         look("Rename", Room::new(window, Width::Usual, |ui| drop(rename(ui, &mut form))));
-        let mut form = RenameForm::new_folder(Path::new("C:\\Clips"));
-        look("New folder", Room::new(window, Width::Usual, |ui| drop(rename(ui, &mut form))));
-        look("Still working", Room::new(window, Width::Usual, |ui| {
+        let mut form = RenameForm::new_folder(&native_path("C:\\Clips"));
+        look("New Folder", Room::new(window, Width::Usual, |ui| drop(rename(ui, &mut form))));
+        look("Still Working", Room::new(window, Width::Usual, |ui| {
             leaving(ui, "Uploading to Catbox");
         }));
     }
@@ -2354,7 +2442,7 @@ mod tests {
         let tower = vec2(780.0, 3200.0);
         for window in [tower, HIGH, SMALL, LEAST] {
             each(window, facts(), |dialog, mut room| {
-                let foot = ["Cancel", "Close", "Keep open"].into_iter().find(|name| room.has(name)).unwrap();
+                let foot = ["Cancel", "Close", "Close Menu", "Keep Open"].into_iter().find(|name| room.has(name)).unwrap();
                 let foot = room.find(foot).rect.top();
                 let expected = room.controls().len();
                 // Export starts out in its name field
@@ -2381,8 +2469,8 @@ mod tests {
         each(HIGH, None, |dialog, room| {
             let focused = room.focused().map(|n| n.name);
             let field = match dialog {
-                "Export" | "Rename" => Some("File name"),
-                "New folder" => Some("Name"),
+                "Export" | "Rename" => Some("File Name"),
+                "New Folder" => Some("Name"),
                 _ => None,
             };
             assert_eq!(focused.as_deref(), field, "{dialog}");
@@ -2412,20 +2500,20 @@ mod tests {
 
     #[test]
     fn enter_exports_from_the_name_field_and_replacing_takes_a_click() {
-        let (mut s, mut form, asked) = (Settings::default(), ExportForm::new("C:\\v\\a.mp4".into(), 1.0, 3.0), RefCell::new(None));
+        let (mut s, mut form, asked) = (Settings::default(), ExportForm::new(native_path("C:\\v\\a.mp4"), 1.0, 3.0), RefCell::new(None));
         let mut room = Room::new(HIGH, Width::Usual, |ui| {
             if let Some(action) = export_options(ui, &mut form, None, &mut s) {
                 *asked.borrow_mut() = Some(action);
             }
         });
         let answer = || asked.borrow_mut().take();
-        assert!(!room.find("Replace original").on, "never remembered");
+        assert!(!room.find("Replace Original").on, "never remembered");
         room.write("ace");
         room.press(Key::Enter);
         let Some(ExportAction::Export { cut, replace: false }) = answer() else { panic!("no export") };
-        assert_eq!(cut.target, Path::new("C:\\v\\ace.mp4"));
+        assert_eq!(cut.target, native_path("C:\\v\\ace.mp4"));
 
-        room.click("Replace original");
+        room.click("Replace Original");
         assert!(room.has(RECYCLES));
         room.press(Key::Enter);
         assert!(answer().is_none(), "Enter alone must not cost anyone the original");
@@ -2435,15 +2523,15 @@ mod tests {
 
     #[test]
     fn a_refused_enter_leaves_the_cursor_in_the_field() {
-        let (mut s, mut form, asked) = (Settings::default(), ExportForm::new("C:\\v\\a.mp4".into(), 1.0, 3.0), Cell::new(false));
+        let (mut s, mut form, asked) = (Settings::default(), ExportForm::new(native_path("C:\\v\\a.mp4"), 1.0, 3.0), Cell::new(false));
         let mut room = Room::new(HIGH, Width::Usual, |ui| {
             asked.set(export_options(ui, &mut form, None, &mut s).is_some() || asked.get());
         });
         room.write("what?");
-        assert!(room.nodes.iter().any(|n| n.name.starts_with("Invalid name")));
+        assert!(room.nodes.iter().any(|n| n.name.starts_with("Invalid Name")));
         room.press(Key::Enter);
         assert!(!asked.get());
-        assert_eq!(room.focused().unwrap().name, "File name");
+        assert_eq!(room.focused().unwrap().name, "File Name");
         room.press(Key::Backspace);
         room.press(Key::Enter);
         assert!(asked.get());
@@ -2451,7 +2539,7 @@ mod tests {
 
     #[test]
     fn a_list_is_worked_by_the_keys_alone() {
-        let (mut s, mut form, asked) = (Settings::default(), ExportForm::new("C:\\v\\a.mp4".into(), 1.0, 3.0), Cell::new(false));
+        let (mut s, mut form, asked) = (Settings::default(), ExportForm::new(native_path("C:\\v\\a.mp4"), 1.0, 3.0), Cell::new(false));
         let mut room = Room::new(HIGH, Width::Usual, |ui| {
             asked.set(export_options(ui, &mut form, None, &mut s).is_some() || asked.get());
         });
@@ -2483,7 +2571,7 @@ mod tests {
         let folder = Folder::new("facts");
         let source = folder.0.join(LONG);
         let film = std::fs::File::create(&source).unwrap();
-        let answers = [recording(|_| {}), recording(|i| i.size = 9 * MB), recording(|i| i.duration = 5400.0), Err("ffmpeg not found".into())];
+        let answers = [recording(|_| {}), recording(|i| i.size = 9 * MB), recording(|i| i.duration = 5400.0), Err("FFmpeg Not Found".into())];
         for (window, answer) in SIZES.into_iter().flat_map(|w| answers.iter().map(move |a| (w, a))) {
             film.set_len(answer.as_ref().map_or(1, |f| f.info.size)).unwrap();
             let known = Cell::new(None);
@@ -2515,7 +2603,7 @@ mod tests {
             compare(Room::new(window, Width::Usual, |ui| drop(upscale(ui, &mut form, known.get(), &mut s, Some(&encoders)))));
             let mut s = settings();
             let mut form = BlurForm::new(source.clone(), 1.0, None, Presets::default(), &mut s);
-            compare(Room::new(window, Width::Broad, |ui| drop(blur(ui, &mut form, known.get(), &mut s, Some(&encoders), None))));
+            compare(Room::new(window, Width::Broad, |ui| drop(blur(ui, &mut form, known.get(), &mut s, Some(&encoders), None, None))));
         }
     }
 
@@ -2533,18 +2621,18 @@ mod tests {
         let small = |i: &mut MediaInfo| i.size = 9 * MB;
         let long = |minutes: f64| move |i: &mut MediaInfo| (i.size, i.duration) = (900 * MB, minutes * 60.0);
         for (facts, mb, says, can) in [
-            (recording(|i| (small(i), i.audio.truncate(1)).1), 20, "Already fits", "go"),
-            (recording(small), 20, "1440p · 60 fps, Original quality", "go"),
-            (recording(|i| (small(i), i.duration = 0.0).1), 20, "1440p · 60 fps, Original quality", "go"),
-            (recording(|i| i.duration = 0.0), 20, "Length unknown", "no"),
-            (recording(long(40.0)), 20, "Too long, Trim to 9 min or choose 100 MB", "no"),
-            (recording(long(120.0)), 100, "Too long, Trim to 48 min", "no"),
-            (recording(|i| i.video = None), 20, "No picture", "no"),
+            (recording(|i| (small(i), i.audio.truncate(1)).1), 20, "Already Fits", "go"),
+            (recording(small), 20, "1440p · 60 FPS, Original Quality", "go"),
+            (recording(|i| (small(i), i.duration = 0.0).1), 20, "1440p · 60 FPS, Original Quality", "go"),
+            (recording(|i| i.duration = 0.0), 20, "Length Unknown", "no"),
+            (recording(long(40.0)), 20, "Too Long, Trim To 9 Min Or Choose 100 MB", "no"),
+            (recording(long(120.0)), 100, "Too Long, Trim To 48 Min", "no"),
+            (recording(|i| i.video = None), 20, "No Picture", "no"),
         ] {
             let mut s = Settings { fit_mb: mb, ..Settings::default() };
-            let mut form = FitForm::new("C:\\v\\a.mp4".into(), None);
+            let mut form = FitForm::new(native_path("C:\\v\\a.mp4"), None);
             let room = Room::new(HIGH, Width::Usual, |ui| drop(fit(ui, &mut form, Some(&facts), &mut s, None)));
-            assert_eq!(promise(&room, &["Fit", "Copy file"]), (says.into(), can));
+            assert_eq!(promise(&room, &["Fit", "Copy File"]), (says.into(), can));
         }
     }
 
@@ -2554,7 +2642,7 @@ mod tests {
             let prefs = FitPrefs { fps, fast, ..FitPrefs::default() };
             let clip = recording(|i| (i.size, i.duration) = (2000 * MB, 400.0)).unwrap().fit;
             let said = up_to(&clip, mb * MB, prefs).unwrap();
-            let words: Vec<&str> = said.strip_prefix(" · 1080p up to ").unwrap().split(' ').collect();
+            let words: Vec<&str> = said.strip_prefix(" · 1080p Up To ").unwrap().split(' ').collect();
             let seconds: f64 = match words[..] {
                 [s, "s"] => s.parse().unwrap(),
                 [min, "min", s, "s"] => min.parse::<f64>().unwrap() * 60.0 + s.parse::<f64>().unwrap(),
@@ -2574,17 +2662,17 @@ mod tests {
     fn what_was_ticked_after_a_cut_is_ticked_the_next_time() {
         let mut s = Settings::default();
         let finish = |s: &mut Settings, clicks: &[&str], file: &str| {
-            let mut form = AfterExport::new("C:\\v\\a.mp4".into(), file.into(), "1 MB".into(), s);
+            let mut form = AfterExport::new(native_path("C:\\v\\a.mp4"), file.into(), "1 MB".into(), s);
             let ticked = (form.recycle, form.recode);
             let mut room = Room::new(HIGH, Width::Usual, |ui| drop(after_export(ui, &mut form, s, None)));
             clicks.iter().for_each(|name| room.click(name));
             ticked
         };
-        assert_eq!(finish(&mut s, &["Move to Recycle Bin", "Cancel"], "C:\\v\\b.mp4"), (false, false));
-        assert_eq!(finish(&mut s, &["Move to Recycle Bin", "Re-encode", "Finish"], "C:\\v\\b.mp4"), (false, false));
+        assert_eq!(finish(&mut s, &[TO_BIN, "Cancel"], "C:\\v\\b.mp4"), (false, false));
+        assert_eq!(finish(&mut s, &[TO_BIN, "Re-encode", "Finish"], "C:\\v\\b.mp4"), (false, false));
         // just the sound can't be re-encoded, which says nothing about the next clip
-        assert_eq!(finish(&mut s, &["Move to Recycle Bin", "Move to Recycle Bin", "Finish"], "C:\\v\\b.m4a"), (true, false));
-        assert_eq!(finish(&mut s, &["Move to Recycle Bin", "Finish"], "C:\\v\\b.mp4"), (true, true));
+        assert_eq!(finish(&mut s, &[TO_BIN, TO_BIN, "Finish"], "C:\\v\\b.m4a"), (true, false));
+        assert_eq!(finish(&mut s, &[TO_BIN, "Finish"], "C:\\v\\b.mp4"), (true, true));
         assert_eq!(finish(&mut s, &[], "C:\\v\\b.mp4"), (false, true));
     }
 
@@ -2594,19 +2682,19 @@ mod tests {
         let one_track = |i: &mut MediaInfo| (i.size, i.audio) = (9 * MB, i.audio[..1].to_vec());
         let film = |i: &mut MediaInfo| (i.size, i.duration) = (1500 * MB, 10_000.0);
         for (facts, shrink, says, can) in [
-            (recording(one_track), true, "Public link, Plays in Discord", "go"),
-            (recording(of_size(9)), true, "Public link, Original quality", "go"),
-            (recording(of_size(9)), false, "Public link, Plays only the first audio track", "go"),
-            (recording(of_size(148)), true, "Public link, 1440p · sharp", "go"),
-            (recording(of_size(148)), false, "Public link, Over 100 MB: no player in Discord", "go"),
-            (recording(of_size(300)), false, "Too big for Catbox, Shrink it or use Litterbox", "no"),
-            (recording(film), true, "Too long to shrink, Trim to 48 min", "no"),
-            (recording(film), false, "Too big for Catbox, Trim it first", "no"),
-            (recording(|i| i.duration = 0.0), true, "Can't shrink, Length unknown", "no"),
-            (recording(|i| (i.size, i.video) = (9 * MB, None)), true, "Public link", "go"),
+            (recording(one_track), true, "Public Link, Plays In Discord", "go"),
+            (recording(of_size(9)), true, "Public Link, Original Quality", "go"),
+            (recording(of_size(9)), false, "Public Link, Plays Only The First Audio Track", "go"),
+            (recording(of_size(148)), true, "Public Link, 1440p · Sharp", "go"),
+            (recording(of_size(148)), false, "Public Link, Over 100 MB: No Player In Discord", "go"),
+            (recording(of_size(300)), false, "Too Big For Catbox, Shrink It Or Use Litterbox", "no"),
+            (recording(film), true, "Too Long To Shrink, Trim To 48 Min", "no"),
+            (recording(film), false, "Too Big For Catbox, Trim It First", "no"),
+            (recording(|i| i.duration = 0.0), true, "Can't Shrink, Length Unknown", "no"),
+            (recording(|i| (i.size, i.video) = (9 * MB, None)), true, "Public Link", "go"),
         ] {
             let mut s = Settings { share_fit_first: shrink, ..Settings::default() };
-            let mut form = ShareForm::new("C:\\v\\a.mp4".into(), &s);
+            let mut form = ShareForm::new(native_path("C:\\v\\a.mp4"), &s);
             let room = Room::new(HIGH, Width::Usual, |ui| drop(share(ui, &mut form, Some(&facts), &mut s)));
             assert_eq!(promise(&room, &["Upload"]), (says.into(), can));
         }
@@ -2614,7 +2702,7 @@ mod tests {
 
     #[test]
     fn a_number_of_ones_own_is_typed_right_away() {
-        let (mut s, mut form) = (Settings::default(), FitForm::new("C:\\v\\a.mp4".into(), None));
+        let (mut s, mut form) = (Settings::default(), FitForm::new(native_path("C:\\v\\a.mp4"), None));
         let (saved, last) = (Cell::new(None), RefCell::new(None));
         let mut room = Room::new(HIGH, Width::Usual, |ui| {
             if let Some(choice) = fit(ui, &mut form, facts(), &mut s, None) {
@@ -2633,7 +2721,7 @@ mod tests {
         room.click("Custom resolution");
         (0..4).for_each(|_| room.press(Key::Backspace));
         room.write("99");
-        assert!(room.nodes.iter().any(|n| n.name.starts_with("Out of range")));
+        assert!(room.nodes.iter().any(|n| n.name.starts_with("Out Of Range")));
         room.press(Key::Enter);
         assert!(last.take().is_none());
         assert_eq!(saved.get(), Some(998), "what made sense last is kept");
@@ -2649,12 +2737,12 @@ mod tests {
                 *last.borrow_mut() = Some(choice);
             }
         });
-        assert!(room.has("Catbox · 5.0 MB · yesterday") && room.has("Litterbox · 5.0 MB · expired"));
-        room.click("Copy link");
+        assert!(room.has("Catbox · 5.0 MB · Yesterday") && room.has("Litterbox · 5.0 MB · Expired"));
+        room.click("Copy Link");
         assert!(matches!(last.take(), Some(SharedChoice::Copy(url)) if url.ends_with("a.mp4")));
-        assert!(room.has("Copied") && !room.has("Copy link"));
+        assert!(room.has("Copied") && !room.has("Copy Link"));
         room.wait(2.0);
-        assert!(room.has("Copy link"));
+        assert!(room.has("Copy Link"));
 
         let place = room.find("Delete").rect;
         room.click("Delete");
@@ -2676,6 +2764,8 @@ mod tests {
     fn a_clip_is_renamed_to_what_is_free() {
         let dir = std::env::temp_dir().join(format!("mvp-next-rename-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // only for Windows are these the same
+        const TAKEN: &str = if cfg!(windows) { "taken" } else { "Taken" };
         for name in ["Ace.MP4", "Taken.MP4"] {
             std::fs::write(dir.join(name), "x").unwrap();
         }
@@ -2684,7 +2774,7 @@ mod tests {
             form.name = name.into();
             assert_eq!(form.target(), dir.join(file));
         }
-        for (name, taken) in [("Ace", false), ("ace", false), ("taken", true), ("Free", false)] {
+        for (name, taken) in [("Ace", false), ("ace", false), (TAKEN, true), ("Free", false)] {
             form.name = name.into();
             assert_eq!(form.is_taken(), taken, "{name}");
         }
@@ -2700,36 +2790,41 @@ mod tests {
         assert_eq!(last.take(), Some(None));
         drop(room);
         // a folder's name has no extension, whatever it looks like
-        std::fs::create_dir_all(dir.join("New folder")).unwrap();
+        std::fs::create_dir_all(dir.join("New Folder")).unwrap();
         let mut form = RenameForm::folder(&dir.join("Season 1.5"));
         assert_eq!((form.name.as_str(), form.target()), ("Season 1.5", dir.join("Season 1.5")));
-        form.name = "new folder".into();
-        assert_eq!(form.problem(), Some(("Name taken", "")));
-        assert_eq!(RenameForm::new_folder(&dir).target(), dir.join("New folder (2)"));
+        form.name = if cfg!(windows) { "new folder" } else { "New Folder" }.into();
+        assert_eq!(form.problem(), Some(("Name Taken", "")));
+        // nobody is made to change a name that another system has allowed, but once it is changed, it must be right
+        let mut form = RenameForm::new(&dir.join("Ace 12:30.mp4"));
+        assert_eq!((form.problem(), form.target()), (None, dir.join("Ace 12:30.mp4")));
+        form.name.push('?');
+        assert_eq!(form.problem().map(|p| p.0), Some("Invalid Name"));
+        assert_eq!(RenameForm::new_folder(&dir).target(), dir.join("New Folder (2)"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_clip_always_gets_an_extension_and_never_two() {
-        let (mut form, settings) = (ExportForm::new("C:\\v\\a.mp4".into(), 1.0, 3.0), Settings::default());
+        let (mut form, settings) = (ExportForm::new(native_path("C:\\v\\a.mp4"), 1.0, 3.0), Settings::default());
         for (typed, name) in [("ace", "ace.mkv"), ("clutch 1.5k", "clutch 1.5k.mkv"), ("clip.", "clip.mkv"), (" clip.MP4 ", "clip.mkv"), ("ü", "ü.mkv")] {
             form.name = typed.into();
             assert_eq!(name_problem(&form.name), None, "{typed}");
-            assert_eq!(form.target(".mkv", &settings), Path::new("C:\\v").join(name));
+            assert_eq!(form.target(".mkv", &settings), native_path("C:\\v").join(name));
         }
         for typed in ["", "  ", "...", "a/b", "a:b", "what?", "a\tb"] {
             form.name = typed.into();
             assert!(name_problem(&form.name).is_some(), "{typed}");
         }
         form.name = "ü".repeat(300);
-        assert_eq!(form.target(".mkv", &settings).file_stem().unwrap().to_string_lossy().chars().count(), LONGEST);
+        assert_eq!(form.target(".mkv", &settings).file_stem().unwrap().to_string_lossy().chars().count(), if cfg!(windows) { LONGEST } else { LONGEST / "ü".len() });
     }
 
     #[test]
     fn a_long_name_leaves_room_for_the_times() {
         let form = ExportForm::new(PathBuf::from("😀".repeat(120) + ".mp4"), 1.0, 3.0);
         assert!(form.name.encode_utf16().count() <= LONGEST && form.name.ends_with("00.00.01.000-00.00.03.000"), "{}", form.name);
-        assert_eq!(ExportForm::new("C:\\v\\a.b.mp4".into(), 1.0, 3.0).name, "a.b-00.00.01.000-00.00.03.000");
+        assert_eq!(ExportForm::new(native_path("C:\\v\\a.b.mp4"), 1.0, 3.0).name, "a.b-00.00.01.000-00.00.03.000");
     }
 
     #[test]
@@ -2743,7 +2838,8 @@ mod tests {
             ("ace", Container::Same, "ace.mp4"),
             ("clutch 1.5k", Container::Mkv, "clutch 1.5k.mkv"),
             ("clip.", Container::Same, "clip.mp4"),
-            ("Film", Container::Same, "Film (2).mp4"),
+            // for Windows that is the clip itself, whatever the capitals
+            if cfg!(windows) { ("Film", Container::Same, "Film (2).mp4") } else { ("film", Container::Same, "film (2).mp4") },
         ] {
             let mut s = Settings { container, ..Settings::default() };
             let (mut form, asked) = (ExportForm::new(film_.clone(), 1.0, 2.0), RefCell::new(None));
@@ -2793,18 +2889,22 @@ mod tests {
     #[test]
     fn clips_are_put_in_order_before_they_are_merged() {
         let settings = RefCell::new(Settings::default());
-        let form = RefCell::new(MergeForm::new(["a", "b", "c"].map(|name| PathBuf::from(format!("C:\\v\\{name}.mp4")).into()).to_vec(), true));
-        assert_eq!(form.borrow().target(), Path::new("C:\\v\\a - Merged.mp4"));
+        let form = RefCell::new(MergeForm::new(["a", "b", "c"].map(|name| native_path("C:\\v").join(format!("{name}.mp4")).into()).to_vec(), true));
+        assert_eq!(form.borrow().target(), native_path("C:\\v\\a - Merged.mp4"));
         let order = || form.borrow().pieces().iter().map(|p| p.source.file_stem().unwrap().to_string_lossy().into_owned()).collect::<String>();
         let asked = RefCell::new(None);
         let mut room = Room::new(HIGH, Width::Wide, |ui| {
             let answer = merge(ui, &mut form.borrow_mut(), |_| facts(), &mut settings.borrow_mut(), None);
             *asked.borrow_mut() = answer.or(asked.take());
         });
-        assert!(room.has("3 clips") && room.has("1 min 12 s · 2560 × 1440, 60 fps"), "{:?}", room.nodes);
-        let button = |room: &Room, name: &str, n: usize| room.controls().iter().filter(|c| c.name == name).nth(n).unwrap().rect.center();
+        assert!(room.has("3 Clips") && room.has("1 min 12 s · 2560 × 1440, 60 FPS"), "{:?}", room.nodes);
+        let button = |room: &Room, name: &str, n: usize| {
+            let mut all: Vec<Pos2> = room.controls().iter().filter(|c| c.name == name).map(|c| c.rect.center()).collect();
+            all.sort_by(|a, b| a.y.total_cmp(&b.y));
+            all[n]
+        };
         // the first can't go up, so the first of these is the one of the second clip
-        let at = button(&room, "Move up", 0);
+        let at = button(&room, "Move Up", 0);
         room.click_at(at);
         assert_eq!(order(), "bac");
         // pulled past the last one
@@ -2818,24 +2918,24 @@ mod tests {
         assert!(matches!(asked.take(), Some(MergeAction::Merge)));
         let at = button(&room, "Remove", 1);
         room.click_at(at);
-        assert!(room.has("Add another clip") && !room.find("Merge").usable, "{:?}", room.nodes);
+        assert!(room.has("Add Another Clip") && !room.find("Merge").usable, "{:?}", room.nodes);
     }
 
     #[test]
     fn a_clip_that_cannot_be_read_is_named() {
         let (mut settings, mut form) = (Settings::default(), MergeForm::new(["a", "gone"].map(|name| PathBuf::from(format!("{name}.mp4")).into()).to_vec(), false));
-        let gone = Err("File not found".to_string());
+        let gone = Err("File Not Found".to_string());
         let known = |file: &Path| if file == Path::new("gone.mp4") { Some(&gone) } else { facts() };
         let room = Room::new(HIGH, Width::Wide, |ui| drop(merge(ui, &mut form, known, &mut settings, None)));
-        assert!(room.has("Can't read file, gone.mp4") && !room.find("Merge").usable, "{:?}", room.nodes);
+        assert!(room.has("Can't Read File, gone.mp4") && !room.find("Merge").usable, "{:?}", room.nodes);
     }
 
     #[test]
     fn the_frame_goes_where_it_is_pulled() {
-        let (settings, form) = (RefCell::new(Settings::default()), RefCell::new(VerticalForm::new("C:\\v\\a.mp4".into(), 1.0)));
-        let mut room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, None)));
-        assert!(room.has("1080 × 1920 · 60 fps, From 810 × 1440"), "{:?}", room.nodes);
-        let place = room.nodes.iter().find(|n| n.name == "Frame" || n.role == Role::Slider).unwrap().rect;
+        let (settings, form) = (RefCell::new(Settings::default()), RefCell::new(VerticalForm::new(native_path("C:\\v\\a.mp4"), 1.0)));
+        let mut room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, &mut Cinema::default())));
+        assert!(room.has("1080 × 1920 · 60 FPS, From 810 × 1440"), "{:?}", room.nodes);
+        let place = room.find("Frame").rect;
         assert!((place.width() / place.height() - 16.0 / 9.0).abs() < 0.02 && place.width() > 400.0, "{place:?}");
         assert_eq!(form.borrow().at, 0.5);
         room.pull(place.center(), place.center() + vec2(place.width() / 8.0, 0.0));
@@ -2850,16 +2950,16 @@ mod tests {
         room.press(Key::Tab);
         room.press(Key::ArrowLeft);
         assert!((form.borrow().at - 0.48).abs() < 1e-9, "{:?} {}", room.focused(), form.borrow().at);
-        assert_eq!(form.borrow().target(), Path::new("C:\\v\\a - Vertical.mp4"));
+        assert_eq!(form.borrow().target(), native_path("C:\\v\\a - Vertical.mp4"));
     }
 
     #[test]
     fn the_picture_is_as_large_as_the_window_allows() {
         for window in [vec2(960.0, 540.0), vec2(1280.0, 720.0), vec2(1600.0, 900.0), vec2(2560.0, 1440.0)] {
             let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
-            let room = Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, facts(), &mut settings, None, None)));
+            let room = Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, facts(), &mut settings, None, &mut Cinema::default())));
             let (place, sheet) = (room.find("Frame").rect, room.sheet);
-            assert!(place.width() > sheet.width() - 60.0 && sheet.height() - place.height() < 240.0, "{window}: {place:?} in {sheet:?}");
+            assert!(place.width() > sheet.width() - 60.0 && sheet.height() - place.height() < 284.0, "{window}: {place:?} in {sheet:?}");
         }
     }
 
@@ -2867,12 +2967,12 @@ mod tests {
     fn what_is_upright_already_stays() {
         let tall = recording(|info| info.video.iter_mut().for_each(|v| (v.width, v.height) = (1080, 1920)));
         let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
-        let room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form, Some(&tall), &mut settings, None, None)));
-        assert!(room.has("Already vertical") && !room.find("Crop").usable, "{:?}", room.nodes);
+        let room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form, Some(&tall), &mut settings, None, &mut Cinema::default())));
+        assert!(room.has("Already Vertical") && !room.find("Crop").usable, "{:?}", room.nodes);
     }
 
     #[test]
-    fn a_track_is_heard_as_it_is_set_once_the_slider_rests() {
+    fn a_track_is_heard_as_the_slider_moves_and_set_once_it_rests() {
         let form = RefCell::new(VolumeForm::new("a.mp4".into(), vec!["Game".into(), "Mic".into()], &[], &[0, 1]));
         let said = RefCell::new(Vec::new());
         let mut room = Room::new(HIGH, Width::Usual, |ui| said.borrow_mut().extend(volume(ui, &mut form.borrow_mut())));
@@ -2882,13 +2982,14 @@ mod tests {
         for _ in 0..4 {
             room.press(Key::ArrowLeft);
         }
-        assert_eq!((form.borrow().levels(), said.borrow().len()), (vec![1.0, 0.8], 0), "not yet");
-        room.wait(0.4);
-        assert_eq!(said.take(), [VolumeAction::Hear], "once");
+        assert_eq!(form.borrow().levels(), [1.0, 0.8]);
+        assert!(said.borrow().len() == 4 && said.take().iter().all(|s| *s == VolumeAction::Hear), "at every step");
+        room.wait(0.5);
+        assert_eq!(said.take(), [VolumeAction::Set], "once");
         room.press(Key::Space);
         assert_eq!(said.take(), [VolumeAction::Play]);
         room.click("Reset");
-        assert_eq!((form.borrow().levels(), said.take()), (vec![1.0, 1.0], vec![VolumeAction::Hear]));
+        assert_eq!((form.borrow().levels(), said.take()), (vec![1.0, 1.0], vec![VolumeAction::Set]));
         room.click("Close");
         assert_eq!(said.take(), [VolumeAction::Close]);
     }
@@ -2896,10 +2997,10 @@ mod tests {
     #[test]
     fn times_are_said_the_way_people_do() {
         let said: Vec<String> = [5, 59, 61, 3599, 7200, 86_399, 90_000, 172_799, 172_800, 900_000].map(ago).into();
-        assert_eq!(said[..5], ["just now", "just now", "1 min ago", "59 min ago", "2 h ago"]);
-        assert_eq!(said[5..], ["23 h ago", "yesterday", "yesterday", "2 days ago", "10 days ago"]);
+        assert_eq!(said[..5], ["Just Now", "Just Now", "1 Min Ago", "59 Min Ago", "2 Hr Ago"]);
+        assert_eq!(said[5..], ["23 Hr Ago", "Yesterday", "Yesterday", "2 Days Ago", "10 Days Ago"]);
         let said = [0, 30, 61, 3600, 7100].map(left);
-        assert_eq!(said, ["expired", "expires in 1 min", "expires in 2 min", "expires in 1 h", "expires in 2 h"]);
+        assert_eq!(said, ["Expired", "Expires In 1 Min", "Expires In 2 Min", "Expires In 1 Hr", "Expires In 2 Hr"]);
         let said = [0.0, 6.04, 59.94, 59.97, 65.2, 3599.7, 3725.0].map(length_text);
         assert_eq!(said, ["0.0 s", "6.0 s", "59.9 s", "1 min 00 s", "1 min 05 s", "1 h 00 min", "1 h 02 min"]);
         assert_eq!([9.8534, 3723.5].map(precise_time), ["0:09.853", "1:02:03.500"]);
@@ -2907,10 +3008,11 @@ mod tests {
 
     #[test]
     fn a_path_loses_whole_folders_from_its_front() {
-        let path = "C:\\Users\\someone\\Videos\\Radeon ReLive\\Apex Legends\\Clips";
+        let path = native_path("C:\\Users\\someone\\Videos\\Radeon ReLive\\Apex Legends\\Clips");
+        let path = path.to_str().unwrap();
         let to = |path, most| shorten(path, |s| s.chars().count() <= most);
         assert_eq!(to(path, 100), path);
-        assert_eq!(to(path, 35), "Radeon ReLive\\Apex Legends\\Clips");
+        assert_eq!(to(path, 35), ["Radeon ReLive", "Apex Legends", "Clips"].join(std::path::MAIN_SEPARATOR_STR));
         assert_eq!(to(path, 3), "Clips");
         assert_eq!(to("D:\\", 1), "D:\\");
     }
@@ -2918,9 +3020,9 @@ mod tests {
     #[test]
     fn a_problem_the_rows_hide_is_said_under_the_title() {
         for (window, hides) in [(LEAST, true), (HIGH, false)] {
-            let (mut s, mut form) = (Settings::default(), ExportForm::new("C:\\v\\a.mp4".into(), 1.0, 3.0));
+            let (mut s, mut form) = (Settings::default(), ExportForm::new(native_path("C:\\v\\a.mp4"), 1.0, 3.0));
             let mut room = Room::new(window, Width::Usual, |ui| drop(export_options(ui, &mut form, None, &mut s)));
-            let (times, problem) = ("0:01.000 – 0:03.000 · 2.0 s", "Invalid name · Not allowed: \\ / : * ? \" < > |");
+            let (times, problem) = ("0:01.000 – 0:03.000 · 2.0 s", "Invalid Name · Not Allowed: \\ / : * ? \" < > |");
             assert!(room.has(times));
             room.write("what?");
             assert_eq!((room.has(problem), room.has(times)), (hides, !hides), "at {window}");
@@ -2934,14 +3036,14 @@ mod tests {
         for ffmpeg_missing in [false, true] {
             let mut s = Settings::default();
             let room = Room::new(vec2(960.0, 540.0), Width::Usual, |ui| drop(settings(ui, &mut s, ffmpeg_missing)));
-            let below_the_rows = room.find("Close").rect.top() - room.find("Windows settings").rect.bottom();
+            let below_the_rows = room.find("Close").rect.top() - room.find(DEFAULT).rect.bottom();
             assert_eq!(below_the_rows, 24.0, "with rows out of sight it would be less");
         }
     }
 
     #[test]
     fn a_long_list_can_be_read_to_its_end_in_a_low_window() {
-        let (mut s, mut form) = (Settings::default(), FitForm::new("C:\\v\\a.mp4".into(), None));
+        let (mut s, mut form) = (Settings::default(), FitForm::new(native_path("C:\\v\\a.mp4"), None));
         let mut room = Room::new(LEAST, Width::Usual, |ui| drop(fit(ui, &mut form, None, &mut s, None)));
         while !room.focused().is_some_and(|n| n.name == "Resolution: Auto") {
             room.press(Key::Tab);
@@ -2969,8 +3071,8 @@ mod tests {
 
     #[test]
     fn a_file_nothing_is_known_about_can_be_shared_but_not_worked_on() {
-        let failed = Some(Err("File is damaged or incomplete".to_owned()));
-        let source = || PathBuf::from("C:\\v\\a.mp4");
+        let failed = Some(Err("File Is Damaged Or Incomplete".to_owned()));
+        let source = || native_path("C:\\v\\a.mp4");
         let (tools, choice) = (no_tools(), RefCell::new(None));
         let (mut s, mut form) = (Settings::default(), ShareForm::new(source(), &Settings::default()));
         let mut room = Room::new(HIGH, Width::Usual, |ui| {
@@ -2978,7 +3080,7 @@ mod tests {
                 *choice.borrow_mut() = Some(chosen);
             }
         });
-        assert!(room.has("Public link, File is damaged or incomplete") && !room.find("Convert for Discord").usable);
+        assert!(room.has("Public Link, File Is Damaged Or Incomplete") && !room.find("Convert For Discord").usable);
         room.click("Upload");
         assert!(matches!(choice.take(), Some(ShareChoice::Upload { shrink: false })));
         drop(room);
@@ -2986,7 +3088,7 @@ mod tests {
 
         let (mut s, mut form) = (Settings::default(), ExportForm::new(source(), 1.0, 3.0));
         let room = Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, failed.as_ref(), &mut s)));
-        let says = "Can't read file, File is damaged or incomplete";
+        let says = "Can't Read File, File Is Damaged Or Incomplete";
         assert!(room.has("Unknown") && room.has(says) && !room.find("Export").usable);
         let (mut s, mut form) = (Settings::default(), RecodeForm::new(source()));
         let room = Room::new(HIGH, Width::Usual, |ui| drop(recode(ui, &mut form, failed.as_ref(), &mut s, None, &tools)));
@@ -2995,25 +3097,25 @@ mod tests {
         let room = Room::new(HIGH, Width::Usual, |ui| drop(fit(ui, &mut form, failed.as_ref(), &mut s, None)));
         assert!(room.has(says) && !room.find("Fit").usable);
 
-        let failed = Some(Err("Can't read file".to_owned()));
+        let failed = Some(Err("Can't Read File".to_owned()));
         let (mut s, mut form) = (Settings::default(), FitForm::new(source(), None));
         let room = Room::new(HIGH, Width::Usual, |ui| drop(fit(ui, &mut form, failed.as_ref(), &mut s, None)));
-        assert!(room.has("Can't read file"), "once is enough");
+        assert!(room.has("Can't Read File"), "once is enough");
     }
     fn part(start: f64, end: f64) -> Option<CutOptions> {
-        Some(quick_cut(Path::new("C:\\v\\a.mp4"), start, end, &Settings::default()))
+        Some(quick_cut(&native_path("C:\\v\\a.mp4"), start, end, &Settings::default()))
     }
 
     #[test]
     fn a_dialog_about_a_part_counts_with_that_part_alone() {
-        let source = || PathBuf::from("C:\\v\\a.mp4");
+        let source = || native_path("C:\\v\\a.mp4");
         let marks = "Selection 0:03.000 – 0:09.000 · 6.0 s";
         // 40 minutes don't fit into 20 MB, six seconds of them do
         let long = recording(|i| (i.size, i.duration) = (900 * MB, 2400.0));
         for (part, can) in [(None, "no"), (part(3.0, 9.0), "go")] {
             let (mut s, mut form) = (Settings { fit_mb: 20, ..Settings::default() }, FitForm::new(source(), None).of(part.clone()));
             let room = Room::new(HIGH, Width::Usual, |ui| drop(fit(ui, &mut form, Some(&long), &mut s, None)));
-            assert_eq!((promise(&room, &["Fit", "Copy file"]).1, room.has(marks)), (can, part.is_some()));
+            assert_eq!((promise(&room, &["Fit", "Copy File"]).1, room.has(marks)), (can, part.is_some()));
         }
         // of 148 MB in 24 seconds a quarter
         let (mut s, mut form) = (Settings::default(), ShareForm::new(source(), &Settings::default()).of(part(3.0, 9.0)));
@@ -3025,7 +3127,7 @@ mod tests {
             let whole = part.is_none();
             let (mut s, mut form) = (Settings::default(), RecodeForm::new(source()).of(part));
             let room = Room::new(HIGH, Width::Usual, |ui| drop(recode(ui, &mut form, facts(), &mut s, None, &tools)));
-            assert_eq!((room.has("Replace original"), room.has(marks)), (whole, !whole));
+            assert_eq!((room.has("Replace Original"), room.has(marks)), (whole, !whole));
         }
     }
 
@@ -3033,14 +3135,14 @@ mod tests {
     fn upscaling_promises_what_will_come_of_it() {
         let tall = |height: u32, fps: f64| recording(|i| i.video.iter_mut().for_each(|v| (v.width, v.height, v.fps) = (height * 16 / 9, height, fps)));
         for (facts, lines, says, can) in [
-            (tall(1080, 60.0), 2160, "3840 × 2160 · 60 fps, Higher bitrate on YouTube", "go"),
-            (tall(1080, 120.0), 1440, "2560 × 1440 · 120 fps, YouTube caps at 60 fps", "go"),
-            (tall(1080, 60.0), 4320, "7680 × 4320 · 60 fps, H.264 this size encodes on the CPU", "go"),
-            (tall(2160, 60.0), 2160, "Already 2160p, Pick a higher resolution", "no"),
-            (recording(|i| i.video = None), 2160, "No picture", "no"),
+            (tall(1080, 60.0), 2160, "3840 × 2160 · 60 FPS, Higher Bitrate On YouTube", "go"),
+            (tall(1080, 120.0), 1440, "2560 × 1440 · 120 FPS, YouTube Caps At 60 FPS", "go"),
+            (tall(1080, 60.0), 4320, "7680 × 4320 · 60 FPS, H.264 This Size Encodes On The CPU", "go"),
+            (tall(2160, 60.0), 2160, "Already 2160p, Pick A Higher Resolution", "no"),
+            (recording(|i| i.video = None), 2160, "No Picture", "no"),
         ] {
             let (mut s, encoders) = (Settings { upscale_lines: lines, ..Settings::default() }, all_encoders());
-            let mut form = UpscaleForm::new("C:\\v\\a.mp4".into());
+            let mut form = UpscaleForm::new(native_path("C:\\v\\a.mp4"));
             let room = Room::new(HIGH, Width::Usual, |ui| drop(upscale(ui, &mut form, Some(&facts), &mut s, Some(&encoders))));
             assert_eq!(promise(&room, &["Upscale"]), (says.into(), can));
         }
@@ -3052,15 +3154,15 @@ mod tests {
         let presets = || Presets::new(Some(folder.0.clone()));
         let asked = RefCell::new(Vec::new());
         let mut s = Settings { blur_preset: "Default".into(), ..Settings::default() };
-        let mut form = BlurForm::new("C:\\v\\a.mp4".into(), 1.0, None, presets(), &mut s);
-        let mut room = Room::new(HIGH, Width::Broad, |ui| asked.borrow_mut().extend(blur(ui, &mut form, facts(), &mut s, None, None)));
+        let mut form = BlurForm::new(native_path("C:\\v\\a.mp4"), 1.0, None, presets(), &mut s);
+        let mut room = Room::new(HIGH, Width::Broad, |ui| asked.borrow_mut().extend(blur(ui, &mut form, facts(), &mut s, None, None, None)));
         assert!(room.has("Preset: Default"));
         // from the menu by the keys alone, the focus is on a button by then
         room.press(Key::Tab);
         assert!(room.focused().is_some());
         room.frame(vec![Event::Paste("not a config".into())], 0.02);
         room.wait(0.2);
-        assert!(room.has("No Blur config on the clipboard") && room.has("Preset: Default"));
+        assert!(room.has("No Blur Config On The Clipboard") && room.has("Preset: Default"));
 
         room.frame(vec![Event::Paste("[blur v2.42]\n\n- blur\nblur: true\nblur amount: 0.5\nblur output fps: 30\n".into())], 0.02);
         room.wait(0.2);
@@ -3069,14 +3171,14 @@ mod tests {
         room.press(Key::Escape);
         room.wait(0.2);
         assert!(!room.closed && !room.has("Name") && room.has("Preset: Unsaved"));
-        room.click("Preset options");
-        room.click("Save as");
+        room.click("Preset Options");
+        room.click("Save As");
         room.write("Default");
         room.press(Key::Enter);
         room.wait(0.2);
-        assert!(room.has("Name already used"));
+        assert!(room.has("Name Already Used"));
         room.click("Save");
-        assert!(room.has("Name already used"));
+        assert!(room.has("Name Already Used"));
         room.frame(vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }], 0.02);
         while !room.focused().is_some_and(|n| n.role == Role::TextInput) {
             room.press(Key::Tab);
@@ -3089,26 +3191,26 @@ mod tests {
         assert_eq!(presets().load("DbD").map(|c| (c.amount, c.output_fps)), Some((0.5, 30)));
 
         // changed, it is still that one, but says so until it is saved or taken back
-        room.click("Motion blur");
-        assert!(room.has("Preset: DbD, edited"));
-        room.click("Preset options");
-        room.click("Reset changes");
-        assert!(room.has("Preset: DbD") && room.find("Motion blur").on);
-        room.click("Motion blur");
-        room.click("Preset options");
+        room.click("Motion Blur");
+        assert!(room.has("Preset: DbD, Edited"));
+        room.click("Preset Options");
+        room.click("Reset Changes");
+        assert!(room.has("Preset: DbD") && room.find("Motion Blur").on);
+        room.click("Motion Blur");
+        room.click("Preset Options");
         room.click("Save");
         assert!(room.has("Preset: DbD") && !presets().load("DbD").unwrap().blur);
 
         room.click("Preset: DbD");
         room.click("Default");
-        assert!(room.has("Preset: Default") && room.find("Motion blur").on);
+        assert!(room.has("Preset: Default") && room.find("Motion Blur").on);
         room.click("Preset: Default");
         room.click("DbD");
-        assert!(room.has("Preset: DbD") && !room.find("Motion blur").on);
+        assert!(room.has("Preset: DbD") && !room.find("Motion Blur").on);
 
-        room.click("Preset options");
-        room.click("Copy config");
-        room.click("Preset options");
+        room.click("Preset Options");
+        room.click("Copy Config");
+        room.click("Preset Options");
         room.click("Delete");
         assert!(room.has("Preset: Unsaved") && !room.closed);
         drop(room);
@@ -3116,20 +3218,70 @@ mod tests {
         let asked = asked.into_inner();
         let [BlurAction::Copy(text), BlurAction::Recycle(file)] = &asked[..] else { panic!("{} answers", asked.len()) };
         assert!(recoder::BlurConfig::parse(text).is_some_and(|c| !c.blur), "{text}");
-        assert!(file.ends_with("blur\\DbD.cfg") && file.exists());
+        assert!(file.ends_with(Path::new("blur").join("DbD.cfg")) && file.exists());
         // the next time it goes on from here
         let mut s = Settings::default();
-        let form = BlurForm::new("C:\\v\\a.mp4".into(), 1.0, None, presets(), &mut s);
+        let form = BlurForm::new(native_path("C:\\v\\a.mp4"), 1.0, None, presets(), &mut s);
         assert!(!form.config.blur && form.config.amount == 0.5);
+    }
+
+    #[test]
+    fn a_render_is_watched_and_stopped_where_it_was_started() {
+        let (how, asked) = (RefCell::new(None), RefCell::new(Vec::new()));
+        let mut s = Settings { blur_preset: "Default".into(), ..Settings::default() };
+        let mut form = BlurForm::new(native_path("C:\\v\\a.mp4"), 1.0, None, Presets::default(), &mut s);
+        let config = form.config.clone();
+        form.follow(1, config);
+        assert_eq!(form.ticket(), Some(1));
+        let says = |says: &str| Some(Render::Running { says: says.into(), share: Some(0.4), stopping: false, picture: None });
+        *how.borrow_mut() = says("40% · 0:18 left");
+        let mut room = Room::new(HIGH, Width::Broad, |ui| {
+            let render = how.borrow_mut().take();
+            let again = match &render {
+                Some(Render::Running { says, share, stopping, .. }) => Some(Render::Running { says: says.clone(), share: *share, stopping: *stopping, picture: None }),
+                Some(Render::Waiting) => Some(Render::Waiting),
+                Some(Render::Done(facts)) => Some(Render::Done(facts)),
+                Some(Render::Failed(why)) => Some(Render::Failed(why)),
+                None => None,
+            };
+            asked.borrow_mut().extend(blur(ui, &mut form, facts(), &mut s, None, None, render));
+            *how.borrow_mut() = again;
+        });
+        room.wait(1.0);
+        assert!(room.has("40%, 0:18 left") && room.has("Close Menu") && !room.has("Cancel") && room.has("Live Preview"), "{:?}", room.nodes);
+        assert!(!room.find("Motion Blur").usable, "it has its settings");
+        room.press(Key::Enter);
+        assert!(asked.borrow().is_empty(), "the Enter that started it mustn't stop it");
+        room.click("Stop");
+        room.wait(0.1);
+        assert!(asked.borrow().is_empty() && room.has("Stop Blur?, 40% · 0:18 left"), "{:?}", room.nodes);
+        room.click("Keep Going");
+        room.wait(0.1);
+        assert!(asked.borrow().is_empty() && room.has("40%, 0:18 left"));
+        room.click("Stop");
+        room.wait(0.1);
+        room.click("Stop");
+        assert!(matches!(asked.take()[..], [BlurAction::Stop]));
+        *how.borrow_mut() = Some(Render::Running { says: "40%".into(), share: Some(0.4), stopping: true, picture: None });
+        room.wait(0.1);
+        assert!(room.has("Stopping") && !room.find("Stop").usable);
+        *how.borrow_mut() = Some(Render::Done("19.3 MB"));
+        room.wait(0.1);
+        assert!(room.has("Blurred, 19.3 MB") && room.find("Motion Blur").usable && !room.has("Stop"));
+        room.click("Motion Blur");
+        room.wait(0.1);
+        assert!(!room.has("Blurred, 19.3 MB"), "it is about something else now");
+        room.click("Close Menu");
+        assert!(matches!(asked.take()[..], [BlurAction::Close]));
     }
 
     #[test]
     fn numbers_can_be_typed_and_enter_only_finishes_them() {
         let asked = Cell::new(false);
         let mut s = Settings { blur_preset: "Default".into(), ..Settings::default() };
-        let mut form = BlurForm::new("C:\\v\\a.mp4".into(), 1.0, None, Presets::default(), &mut s);
-        let mut room = Room::new(HIGH, Width::Broad, |ui| asked.set(blur(ui, &mut form, facts(), &mut s, None, None).is_some() || asked.get()));
-        room.click("Output fps, typed");
+        let mut form = BlurForm::new(native_path("C:\\v\\a.mp4"), 1.0, None, Presets::default(), &mut s);
+        let mut room = Room::new(HIGH, Width::Broad, |ui| asked.set(blur(ui, &mut form, facts(), &mut s, None, None, None).is_some() || asked.get()));
+        room.click("Output FPS, Typed");
         let all = || vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }];
         room.frame(all(), 0.02);
         room.write("30");
@@ -3137,7 +3289,7 @@ mod tests {
         room.wait(0.1);
         assert!(!asked.get() && !room.closed);
         // nonsense changes nothing
-        room.click("Gamma, typed");
+        room.click("Gamma, Typed");
         room.frame(all(), 0.02);
         room.write("99x");
         room.press(Key::Enter);

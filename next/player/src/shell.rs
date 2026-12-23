@@ -34,6 +34,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+/// What the place for deleted files is called here, and what is written on the way there.
+pub const BIN: &str = "Recycle Bin";
+pub const RECYCLE: &str = "Recycle";
+pub const NOT_RECYCLED: &str = "Recycling Failed";
+
 /// The player's window, which anything that Windows has to ask belongs to.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
@@ -79,7 +84,7 @@ pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
     // the same file, when only capitals change
     let same = old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase();
     if !same && new.exists() {
-        return Err("The name is taken".into());
+        return Err("The Name Is Taken".into());
     }
     std::fs::rename(old, new).map_err(|e| why(&e))
 }
@@ -87,9 +92,9 @@ pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
 /// In few words.
 pub fn why(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        Some(32) => "The file is in use".into(),
-        Some(5) => "No access".into(),
-        Some(183) => "The name is taken".into(),
+        Some(32) => "The File Is In Use".into(),
+        Some(5) => "No Access".into(),
+        Some(183) => "The Name Is Taken".into(),
         _ => error.to_string(),
     }
 }
@@ -97,7 +102,7 @@ pub fn why(error: &std::io::Error) -> String {
 /// Moves a file into a folder, which may be on another disk. A number is added to its name where that is taken. Returns where it is
 /// from then on.
 pub fn move_into(file: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let to = recoder::unique_path(dir.join(file.file_name().ok_or("Not a file")?));
+    let to = recoder::unique_path(dir.join(file.file_name().ok_or("Not A File")?));
     move_to(file, &to).map(|()| to)
 }
 
@@ -122,7 +127,7 @@ pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
         return Err(why);
     }
     // both are there, which is better than neither
-    std::fs::remove_file(from).map_err(|_| "Copied, original in use".into())
+    std::fs::remove_file(from).map_err(|_| "Copied, Original In Use".into())
 }
 
 /// COM on this thread, for as long as it is held.
@@ -190,7 +195,7 @@ pub fn show_in_folder(file: &Path) {
 pub fn copy_files(files: &[PathBuf]) -> Result<(), String> {
     let files = files.iter().map(std::path::absolute).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     if !files.iter().all(|file| file.exists()) {
-        return Err("File not found".into());
+        return Err("File Not Found".into());
     }
     fill_clipboard(&[(CF_HDROP.0 as u32, file_list(&files))])
 }
@@ -258,7 +263,7 @@ fn fill_clipboard(forms: &[(u32, Vec<u8>)]) -> Result<(), String> {
 
 fn fill_clipboard_for(owner: Option<HWND>, forms: &[(u32, Vec<u8>)]) -> Result<(), String> {
     // everything is ready before the clipboard is taken, because meanwhile nobody else can use it
-    let forms: Vec<(u32, Memory)> = forms.iter().map(|(format, bytes)| Some((*format, Memory::with(bytes)?))).collect::<Option<_>>().ok_or("Out of memory")?;
+    let forms: Vec<(u32, Memory)> = forms.iter().map(|(format, bytes)| Some((*format, Memory::with(bytes)?))).collect::<Option<_>>().ok_or("Out Of Memory")?;
     let _open = Clipboard::open(owner)?;
     unsafe { EmptyClipboard() }.map_err(|e| reason(e.code()))?;
     for (format, memory) in forms {
@@ -299,7 +304,7 @@ struct Clipboard;
 impl Clipboard {
     fn open(owner: Option<HWND>) -> Result<Clipboard, String> {
         let open = || unsafe { OpenClipboard(owner) }.is_ok();
-        patiently(open).then_some(Clipboard).ok_or("Clipboard in use".into())
+        patiently(open).then_some(Clipboard).ok_or("Clipboard In Use".into())
     }
 }
 
@@ -332,7 +337,7 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     let file = std::path::absolute(file).map_err(|e| e.to_string())?;
     if file.is_dir() {
         // never everything that is in it
-        return Err("Not a file".into());
+        return Err("Not A File".into());
     }
     let _com = Apartment::enter();
     let seen = Rc::default();
@@ -383,15 +388,15 @@ fn note_about(data: &Path) -> Option<PathBuf> {
 fn reason(code: HRESULT) -> String {
     let is = |list: &[HRESULT]| list.contains(&code);
     if is(&[COPYENGINE_E_SHARING_VIOLATION_SRC, ERROR_SHARING_VIOLATION.to_hresult()]) {
-        "File in use".into()
+        "File In Use".into()
     } else if is(&[COPYENGINE_E_ACCESS_DENIED_SRC, ERROR_ACCESS_DENIED.to_hresult()]) {
-        "Access denied".into()
+        "Access Denied".into()
     } else if is(&[COPYENGINE_E_PATH_NOT_FOUND_SRC, ERROR_FILE_NOT_FOUND.to_hresult(), ERROR_PATH_NOT_FOUND.to_hresult()]) {
-        "File not found".into()
+        "File Not Found".into()
     } else if is(&[ERROR_ALREADY_EXISTS.to_hresult()]) {
-        "File name taken".into()
+        "File Name Taken".into()
     } else {
-        format!("Windows error {:#010x}", code.0)
+        format!("Windows Error {:#010x}", code.0)
     }
 }
 
@@ -499,12 +504,12 @@ mod tests {
 
         // a virus scanner looks at what has just moved
         let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&trashed.data).unwrap();
-        assert_eq!(restore(&trashed), Err("File in use".into()));
+        assert_eq!(restore(&trashed), Err("File In Use".into()));
         drop(open);
 
         // another clip has taken the name since
         std::fs::write(&file, "second").unwrap();
-        assert_eq!(restore(&trashed), Err("File name taken".into()));
+        assert_eq!(restore(&trashed), Err("File Name Taken".into()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
 
         // even the folder is gone
@@ -513,7 +518,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
         assert_eq!(file.metadata().unwrap().modified().unwrap(), written);
         assert!(!trashed.data.exists() && !note.exists(), "nothing of it stays in the bin");
-        assert_eq!(restore(&trashed), Err("File not found".into()));
+        assert_eq!(restore(&trashed), Err("File Not Found".into()));
     }
 
     #[test]
@@ -523,7 +528,7 @@ mod tests {
         assert_eq!(first.file, second.file);
         assert_eq!(restore(&first), Ok(()));
         assert_eq!(std::fs::read_to_string(&first.file).unwrap(), "first");
-        assert_eq!(restore(&second), Err("File name taken".into()));
+        assert_eq!(restore(&second), Err("File Name Taken".into()));
         std::fs::remove_file(&first.file).unwrap();
         assert_eq!(restore(&second), Ok(()));
         assert_eq!(std::fs::read_to_string(&second.file).unwrap(), "second");
@@ -549,12 +554,12 @@ mod tests {
         let file = scratch.file("open");
         // open for reading only, as another program would have it
         let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
-        assert_eq!(trash(&file), Err("File in use".into()));
+        assert_eq!(trash(&file), Err("File In Use".into()));
         assert!(file.exists());
         drop(open);
-        assert_eq!(trash(&scratch.0.join("gone.mp4")), Err("File not found".into()));
-        assert_eq!(trash(&scratch.0), Err("Not a file".into()));
-        assert_eq!(copy_files(&[scratch.0.join("gone.mp4")]), Err("File not found".into()));
+        assert_eq!(trash(&scratch.0.join("gone.mp4")), Err("File Not Found".into()));
+        assert_eq!(trash(&scratch.0), Err("Not A File".into()));
+        assert_eq!(copy_files(&[scratch.0.join("gone.mp4")]), Err("File Not Found".into()));
     }
 
     #[test]
@@ -574,9 +579,9 @@ mod tests {
         assert_eq!([&there, &numbered].map(|file| std::fs::read_to_string(file).unwrap()), ["first", "second"]);
         // and back, as long as nobody has taken the place
         assert_eq!(move_to(&there, &file), Ok(()));
-        assert_eq!(move_to(&numbered, &file), Err("File name taken".into()));
+        assert_eq!(move_to(&numbered, &file), Err("File Name Taken".into()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
-        assert_eq!(move_into(&scratch.0.join("gone.mp4"), &dir), Err("File not found".into()));
+        assert_eq!(move_into(&scratch.0.join("gone.mp4"), &dir), Err("File Not Found".into()));
     }
 
     #[test]

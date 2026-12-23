@@ -3,38 +3,59 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[cfg(not(windows))]
+#[path = "linux/bus.rs"]
+mod bus;
+mod chosen;
 mod chrome;
+mod cinema;
 mod clock;
+mod desktop;
+#[cfg_attr(not(windows), path = "linux/drag.rs")]
 mod drag;
 mod ffi;
 mod folder;
+#[cfg_attr(not(windows), path = "linux/fonts.rs")]
+mod fonts;
 mod icons;
 mod input;
+#[cfg_attr(not(windows), path = "linux/instance.rs")]
 mod instance;
 mod later;
 mod library;
-#[cfg(test)]
+#[cfg(any(test, not(windows)))]
 mod mark;
 mod motion;
 mod mpv;
+#[cfg_attr(not(windows), path = "linux/native.rs")]
 mod native;
+#[cfg(not(windows))]
+#[path = "linux/outputs.rs"]
+mod outputs;
 mod panels;
 mod peek;
 mod pick;
 mod presets;
 mod reel;
+mod rewind;
 mod scan;
 mod scene;
 mod settings;
 mod shader;
+#[cfg_attr(not(windows), path = "linux/shell.rs")]
 mod shell;
+mod subtitles;
 mod theme;
 mod timeline;
 mod transport;
 mod trim;
 mod upload;
 mod wake;
+mod watched;
 mod work;
+#[cfg(not(windows))]
+#[path = "linux/x.rs"]
+mod x;
 
 use std::path::Path;
 use std::thread;
@@ -63,27 +84,34 @@ fn main() -> eframe::Result {
     // the slowest parts of starting, while Windows makes the window
     let volume = settings.volume.clamp(5.0, 100.0).to_string();
     let hearing = app::Hearing::new(settings.hear_all);
-    let (choose, first) = (hearing.choose(), file.clone().map(|file| (file, settings.loop_playback)));
+    let watched = watched::Watched::load();
+    let at = file.as_ref().map_or(0.0, |file| watched.place_in(file));
+    let (choose, first) = (hearing.choose(), file.clone().map(|file| (file.clone(), at, settings.loop_playback && hearing.added_to(&file).is_none())));
     let mpv = thread::spawn(move || {
         let mut options = vec![("volume", volume.as_str()), ("audio-client-name", app::NAME)];
-        // a player under test makes no sound, and can be told more, as in MVP_MPV="vd-lavc-threads=2;cache=no"
-        let more = if robot { std::env::var("MVP_MPV").unwrap_or_default() } else { String::new() };
-        if robot {
-            options.push(("ao", "null"));
-            options.extend(more.split(';').filter_map(|option| option.split_once('=')));
-        }
+        let more = mpv::for_tests();
+        options.extend(more.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         mpv::Started::new(&options, choose, first)
     });
     let tools = thread::spawn(recoder::find_tools);
+    #[cfg(not(windows))]
+    fonts::look_ahead();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(app::NAME)
         .with_inner_size([960.0, 540.0])
         .with_min_inner_size(native::SMALLEST)
-        .with_decorations(false)
+        .with_decorations(false);
+    #[cfg(windows)]
+    {
         // `native` brings its own icons and its own way of dropping files
-        .with_icon(egui::IconData::default())
-        .with_drag_and_drop(false);
+        viewport = viewport.with_icon(egui::IconData::default()).with_drag_and_drop(false);
+    }
+    #[cfg(not(windows))]
+    {
+        // the name is what a desktop knows the installed player by
+        viewport = viewport.with_icon(native::icon()).with_app_id("mvp-next").with_drag_and_drop(true);
+    }
     if robot {
         let place = std::env::var("MVP_PLACE").unwrap_or_default();
         let numbers: Vec<f32> = place.split(',').filter_map(|n| n.trim().parse().ok()).collect();
@@ -91,7 +119,18 @@ fn main() -> eframe::Result {
             viewport = viewport.with_position([x, y]).with_inner_size([w, h]).with_active(false);
         }
     }
-    let begun = app::Begun { file, listener, settings, mpv, hearing, tools };
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(app::NAME, options, Box::new(|cc| Ok(Box::new(app::Player::new(cc, begun)?))))
+    let begun = app::Begun { file, at, listener, settings, watched, mpv, hearing, tools };
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(not(windows))]
+    native::choose_display(&mut options);
+    let ended = eframe::run_native(app::NAME, options, Box::new(|cc| Ok(Box::new(app::Player::new(cc, begun)?))));
+    // Ending in the usual way, a graphics driver takes itself apart while mpv may still be decoding with it. Everything is
+    // saved by now, so there is no need to wait for either.
+    #[cfg(not(windows))]
+    if ended.is_ok() {
+        // SAFETY: it only ends the program
+        unsafe { libc::_exit(0) };
+    }
+    ended
 }

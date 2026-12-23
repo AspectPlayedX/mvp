@@ -36,7 +36,7 @@ impl Container {
 
     pub fn label(self, source: &Path) -> String {
         match self {
-            Container::Same => format!("Same as source ({})", Self::Same.extension(source).trim_start_matches('.')),
+            Container::Same => format!("Same As Source ({})", Self::Same.extension(source).trim_start_matches('.')),
             Container::Mp4 => "mp4".into(),
             Container::Mkv => "mkv".into(),
             Container::Mov => "mov".into(),
@@ -167,7 +167,7 @@ fn read(info: &MediaInfo, key: f64, to: f64) -> Vec<OsString> {
     let mut a = os(&["-copyts"]);
     if key > 0.0 {
         // a hair past it, so seeking can't round down to the one before
-        a.extend(os(&["-ss", &format!("{:.6}", key + GAP)]));
+        a.extend(os(&["-ss", &info.seek(key + GAP)]));
     }
     if to.is_finite() {
         // and on past the end, for frames that are stored late
@@ -349,7 +349,9 @@ fn join_arguments(info: &MediaInfo, video: &Video, target: &Path, list: &Path, p
     a.extend(os(&["-f", "concat", "-safe", "0", "-i"]));
     a.push(list.into());
     if plan.start > 0.0 {
-        a.extend(os(&["-ss", &format!("{:.6}", plan.start)]));
+        a.extend(os(&["-ss", &info.seek(plan.start)]));
+    } else {
+        a.extend(info.whole().into_iter().map(OsString::from));
     }
     if plan.end.is_finite() {
         a.extend(os(&["-t", &format!("{:.6}", plan.end - plan.start)]));
@@ -396,10 +398,10 @@ pub fn cut(tools: &Tools, options: &CutOptions, cancel: &Canceller, on_fraction:
 pub fn cut_probed(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut on_fraction: impl FnMut(f64)) -> Result<MediaInfo, String> {
     let ffmpeg = tools.ffmpeg()?;
     if options.end - options.start < SHORTEST {
-        return Err("Selection too short".into());
+        return Err("Selection Too Short".into());
     }
     if same_path(&options.target, &options.source) {
-        return Err("Same name as the source".into());
+        return Err("Same Name As The Source".into());
     }
     let target = if options.overwrite { options.target.clone() } else { unique_path(options.target.clone()) };
     if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -410,7 +412,7 @@ pub fn cut_probed(tools: &Tools, options: &CutOptions, cancel: &Canceller, mut o
     info.known_length()?;
     let only_sound = options.audio_only || info.video.is_none();
     if only_sound && info.audio.is_empty() {
-        return Err("No sound in this file".into());
+        return Err("No Sound In This File".into());
     }
     let work = Work::on(&target, Kind::Cut);
     let hides_frames = MP4_LIKE.contains(&ext_of(&target).as_str());

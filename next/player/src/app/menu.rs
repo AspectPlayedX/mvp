@@ -6,22 +6,26 @@ use std::time::Duration;
 
 use eframe::egui::containers::menu::{MenuConfig, SubMenu};
 use eframe::egui::{
-    self, pos2, Context, FocusDirection, Id, Key, LayerId, Modifiers, Order, Popup, PopupKind, Pos2, Rect, Response, SetOpenCommand, Stroke, StrokeKind, Ui, Vec2,
-    ViewportCommand,
+    self, pos2, Align2, Area, Context, FocusDirection, Id, Key, LayerId, Modifiers, Order, Popup, PopupKind, Pos2, Rect, Response, SetOpenCommand, Stroke,
+    StrokeKind, Ui, Vec2, ViewportCommand,
 };
 
 use super::{dialogs::Panel, jobs::Do, picked, sound, Facts, Player};
 use crate::chrome::{speed_text, TITLE};
 use crate::clock::length;
 use crate::folder::Entry;
+use crate::icons::menu::{self as icon, Icon};
 use crate::input::{fresh, fresh_with};
 use crate::motion;
 use crate::mpv::Kind;
 use crate::panels::Piece;
-use crate::theme::{self, menu_item, menu_list, menu_more, menu_rule};
+use crate::shell::RECYCLE;
+use crate::theme::{self, menu_list, menu_more, menu_row, menu_rule};
 
 /// How near it comes to the edges of the window.
 const EDGE: f32 = 4.0;
+/// For so many seconds Settings shows the menu after its size was changed.
+pub(super) const SAMPLED: f64 = 1.2;
 const SPEEDS: [f64; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
 
 enum Choice {
@@ -42,8 +46,10 @@ enum Choice {
     Recycle,
     Hear(sound::Choice),
     Subtitles(Option<i64>),
+    SubtitleLook,
     Speed(f64),
     Loop,
+    LoopSelection,
     OnTop,
     Open,
     Directory,
@@ -64,6 +70,52 @@ enum Choice {
     /// into a folder, by a click on it
     Enter,
     Hide(bool),
+}
+
+impl Choice {
+    /// None for the values of something: those have a tick at the one that is chosen.
+    fn icon(&self, on: bool) -> Option<Icon> {
+        Some(match self {
+            Choice::Hear(_) | Choice::Subtitles(_) | Choice::Speed(_) => return None,
+            Choice::Trim => icon::trim,
+            Choice::Cut => icon::cut,
+            Choice::CutAndCopy => icon::cut_and_copy,
+            Choice::Export => icon::export,
+            Choice::Fit | Choice::FitAll | Choice::Do(Do::Fit(..)) => icon::fit,
+            Choice::Blur => icon::blur,
+            Choice::Upscale => icon::upscale,
+            Choice::Share => icon::share,
+            Choice::Recode => icon::recode,
+            Choice::Copy | Choice::Do(Do::Copy(..)) => icon::copy,
+            Choice::CopyFrame => icon::picture,
+            Choice::Rename => icon::rename,
+            Choice::Do(Do::Play(_)) => icon::play,
+            Choice::Do(Do::Show(_)) => icon::show_in_folder,
+            Choice::Do(_) => icon::finish,
+            Choice::Recycle => icon::recycle,
+            Choice::Loop => icon::repeat,
+            Choice::LoopSelection => icon::repeat_part,
+            Choice::OnTop => icon::on_top,
+            Choice::Open => icon::open,
+            Choice::Directory => icon::directory,
+            Choice::Newest => icon::newest,
+            Choice::Uploads => icon::uploads,
+            Choice::Shortcuts => icon::shortcuts,
+            Choice::Settings => icon::settings,
+            Choice::Favourite if on => icon::star_full,
+            Choice::Favourite => icon::star,
+            Choice::Merge | Choice::MergeAll => icon::merge,
+            Choice::AddToMerge => icon::add_to_merge,
+            Choice::Vertical => icon::vertical,
+            Choice::SubtitleLook => icon::look,
+            Choice::TrackVolume => icon::track_volume,
+            Choice::NewFolder => icon::new_folder,
+            Choice::ShowHidden => icon::hidden_folders,
+            Choice::Enter => icon::enter,
+            Choice::Hide(true) => icon::hide,
+            Choice::Hide(false) => icon::unhide,
+        })
+    }
 }
 
 /// What a menu in a list is about.
@@ -133,7 +185,7 @@ impl Player {
                 .kind(PopupKind::Menu)
                 .open_memory(asked.then_some(SetOpenCommand::Bool(true)))
                 .frame(theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN))
-                .width(theme::MENU_WIDTH)
+                .width(theme::MENU_WIDTH * theme::menu_scale(ctx))
                 .show(|ui| {
                     menu_list(ui, most, |ui| match what {
                         Subject::Clip(file) => self.clip_items(ui, file),
@@ -158,24 +210,24 @@ impl Player {
     fn several_items(&self, ui: &mut Ui, clips: &[Entry]) -> Option<Choice> {
         let mut choice = None;
         let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| {
-            if menu_item(ui, name, key, on, true).clicked() {
+            if menu_row(ui, what.icon(on), name, key, on, true).clicked() {
                 choice = Some(what);
             }
         };
         theme::menu_head(ui, &picked::clips(clips.len()), &recoder::human_size(clips.iter().map(|e| e.size).sum()));
-        item(ui, "Fit for Discord", "", false, Choice::FitAll);
+        item(ui, "Fit For Discord", "", false, Choice::FitAll);
         item(ui, "Merge", "", false, Choice::MergeAll);
         item(ui, "Favourite", "B", clips.iter().all(|e| self.library.is_starred(&e.path)), Choice::Favourite);
         menu_rule(ui);
         item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
-        item(ui, "Recycle", "Delete", false, Choice::Recycle);
+        item(ui, RECYCLE, "Delete", false, Choice::Recycle);
         choice
     }
 
     fn folder_items(&self, ui: &mut Ui, dir: &Path) -> Option<Choice> {
         let mut choice = None;
         let mut item = |ui: &mut Ui, name: &str, key: &str, what: Choice| {
-            if menu_item(ui, name, key, false, true).clicked() {
+            if menu_row(ui, what.icon(false), name, key, false, true).clicked() {
                 choice = Some(what);
             }
         };
@@ -183,7 +235,7 @@ impl Player {
         item(ui, "Open", "Enter", Choice::Enter);
         menu_rule(ui);
         item(ui, "Rename", "F2", Choice::Rename);
-        item(ui, "Show in folder", "", Choice::Do(Do::Show(dir.to_path_buf())));
+        item(ui, "Show In Folder", "", Choice::Do(Do::Show(dir.to_path_buf())));
         item(ui, if hidden { "Unhide" } else { "Hide" }, "", Choice::Hide(!hidden));
         choice
     }
@@ -214,7 +266,7 @@ impl Player {
     fn clip_items(&self, ui: &mut Ui, file: &Path) -> Option<Choice> {
         let mut choice = None;
         let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| {
-            if menu_item(ui, name, key, on, true).clicked() {
+            if menu_row(ui, what.icon(on), name, key, on, true).clicked() {
                 choice = Some(what);
             }
         };
@@ -227,8 +279,8 @@ impl Player {
         item(ui, "Favourite", "B", self.library.is_starred(file), Choice::Favourite);
         item(ui, "Copy", "", false, Choice::Copy);
         item(ui, "Rename", "F2", false, Choice::Rename);
-        item(ui, "Show in folder", "", false, Choice::Do(Do::Show(file.to_path_buf())));
-        item(ui, "Recycle", "", false, Choice::Recycle);
+        item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(file.to_path_buf())));
+        item(ui, RECYCLE, "", false, Choice::Recycle);
         choice
     }
 
@@ -266,15 +318,16 @@ impl Player {
             && !self.clips.is_under(f.pointer)
             && !self.about.fresh
             && f.pointer.is_some_and(|at| ctx.layer_id_at(at).is_none_or(|layer| layer.order == Order::Background));
-        if let Some(at) = f.pointer.filter(|_| right && title) {
+        // where the desktop has none for windows, ours will do
+        let theirs = f.pointer.filter(|_| right && title).is_some_and(|at| {
             Popup::close_all(ctx);
-            self.native.system_menu(at);
-        }
-        let asked = right && !title;
+            self.native.system_menu(at)
+        });
+        let asked = right && !theirs;
         // the keyboard's own menu key, which closes it as well
         let key = self.panel.is_none() && self.about.what.is_none() && key(ctx);
         if asked || (key && !f.menu) {
-            let top = pos2(f.window.center().x - theme::MENU_WIDTH / 2.0, f.window.top() + 24.0);
+            let top = pos2(f.window.center().x - theme::MENU_WIDTH * theme::menu_scale(ctx) / 2.0, f.window.top() + 24.0);
             self.menu_at = (f.pointer.unwrap_or(top), key);
             ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
         } else if key {
@@ -290,7 +343,7 @@ impl Player {
             .at_position(self.menu_at.0.min(room.max - size).max(room.min))
             .open_memory((asked || (key && !f.menu)).then_some(SetOpenCommand::Bool(true)))
             .frame(theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN))
-            .width(theme::MENU_WIDTH);
+            .width(theme::MENU_WIDTH * theme::menu_scale(ctx));
         // the frame around the rows, and what is left free around that
         let most = f.window.height() - 2.0 * (EDGE + 5.0);
         let shown = popup.show(|ui| menu_list(ui, most, |ui| self.menu_items(ui, most)));
@@ -300,12 +353,58 @@ impl Player {
         }
     }
 
+    /// How large the menu gets, beside Settings while that is being changed. Only to be looked at.
+    pub(super) fn menu_sample(&mut self, ctx: &Context, f: &Facts) {
+        let (id, ghost) = (Id::unique("menu-sample"), Id::unique("menu-sample-ghost"));
+        if f.down && f.now < self.sampled {
+            self.sampled = f.now + SAMPLED;
+        }
+        let up = f.now < self.sampled && matches!(self.panel, Some(Panel::Settings));
+        let whole = theme::MENU_WIDTH * theme::menu_scale(ctx) + 2.0 * f32::from(theme::MENU_MARGIN) + 2.0;
+        let left = |sheet: Rect| (sheet.left() - 12.0 - whole).max(f.window.left() + EDGE);
+        // over the names at most: the slider has to stay in sight
+        let Some(left) = self.sheet.filter(|_| up).map(|sheet| (left(sheet), sheet)).filter(|(left, sheet)| left + whole < sheet.left() + 160.0) else {
+            return motion::ghost(ctx, ghost, None, 0.14);
+        };
+        ctx.request_repaint_after(Duration::from_secs_f64(self.sampled - f.now + 0.001));
+        let most = f.window.height() - 2.0 * (EDGE + 5.0);
+        let area = Area::new(id).order(Order::Tooltip).interactable(false).constrain(false);
+        let shown = area.pivot(Align2::LEFT_CENTER).fixed_pos(pos2(left.0, f.window.center().y)).show(ctx, |ui| {
+            theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN).show(ui, |ui| {
+                menu_list(ui, most, |ui| {
+                    let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| drop(menu_row(ui, what.icon(on), name, key, on, true));
+                    item(ui, "Trim", "T", false, Choice::Trim);
+                    on_the_clip(ui, &mut item);
+                    menu_rule(ui);
+                    item(ui, "Favourite", "B", false, Choice::Favourite);
+                    item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
+                    item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+                    item(ui, "Rename", "F2", false, Choice::Rename);
+                    item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(PathBuf::new())));
+                    item(ui, RECYCLE, "Delete", false, Choice::Recycle);
+                    menu_rule(ui);
+                    menu_more(ui, icon::audio, "Audio", "All");
+                    menu_more(ui, icon::speed, "Speed", "1×");
+                    item(ui, "Loop", "", false, Choice::Loop);
+                    item(ui, "Always On Top", "", false, Choice::OnTop);
+                    menu_rule(ui);
+                    item(ui, "Open", "O", false, Choice::Open);
+                    item(ui, "Newest Clip", "N", false, Choice::Newest);
+                    item(ui, "Uploads", "", false, Choice::Uploads);
+                    item(ui, "Shortcuts", "F1", false, Choice::Shortcuts);
+                    item(ui, "Settings", "", false, Choice::Settings);
+                });
+            });
+        });
+        motion::ghost(ctx, ghost, Some(shown.response.layer_id), 0.14);
+    }
+
     fn menu_items(&mut self, ui: &mut Ui, most: f32) -> Option<Choice> {
         let now = self.transport.now();
         let trimming = self.trim.is_some();
         let mut choice = None;
         let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| {
-            if menu_item(ui, name, key, on, true).clicked() {
+            if menu_row(ui, what.icon(on), name, key, on, true).clicked() {
                 choice = Some(what);
             }
         };
@@ -322,17 +421,18 @@ impl Player {
         }
         if now.loaded && trimming {
             item(ui, "Cut", "Enter", false, Choice::Cut);
-            item(ui, "Cut and copy", "Ctrl+C", false, Choice::CutAndCopy);
+            item(ui, "Cut And Copy", "Ctrl+C", false, Choice::CutAndCopy);
             item(ui, "Export", "E", false, Choice::Export);
             ui.add_space(4.0);
             let top = ui.cursor().min;
-            theme::menu_note(ui, "Selection only", &self.trim.map_or(String::new(), |t| length(t.length())));
+            theme::menu_note(ui, "Selection Only", &self.trim.map_or(String::new(), |t| length(t.length())));
             on_the_clip(ui, &mut item);
+            item(ui, "Loop Selection", "", self.settings.loop_playback, Choice::LoopSelection);
             // in the colour of the marks: these are about what lies between them
-            let group = Rect::from_min_max(top, pos2(top.x + theme::MENU_WIDTH, ui.min_rect().bottom()));
+            let group = Rect::from_min_max(top, pos2(top.x + ui.min_rect().width(), ui.min_rect().bottom()));
             ui.painter().rect_stroke(group, 7.0, Stroke::new(1.5, theme::MARKER), StrokeKind::Outside);
             ui.add_space(4.0);
-            item(ui, "Copy frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+            item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
             if !added.is_empty() {
                 item(ui, "Merge", &added, false, Choice::Merge);
             }
@@ -346,20 +446,20 @@ impl Player {
             menu_rule(ui);
             item(ui, "Favourite", "B", file.as_ref().is_some_and(|file| self.library.is_starred(file)), Choice::Favourite);
             item(ui, "Copy", "Ctrl+C", false, Choice::Copy);
-            item(ui, "Copy frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+            item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
         }
         if let Some(file) = file.filter(|_| !trimming && (now.loaded || self.error.is_some())) {
             item(ui, "Rename", "F2", false, Choice::Rename);
-            item(ui, "Show in folder", "", false, Choice::Do(Do::Show(file)));
-            item(ui, "Recycle", "Delete", false, Choice::Recycle);
+            item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(file)));
+            item(ui, RECYCLE, "Delete", false, Choice::Recycle);
             if let Some(last) = &self.last_cut {
-                let more = menu_more(ui, "Last cut", "");
+                let more = menu_more(ui, icon::last_cut, "Last Cut", "");
                 SubMenu::new().config(config()).show(ui, &more, |ui| {
                     menu_list(ui, most, |ui| {
                         item(ui, "Play", "", false, Choice::Do(Do::Play(last.file.clone())));
                         item(ui, "Copy", "", false, Choice::Do(Do::Copy(last.file.clone(), last.heard.clone())));
-                        item(ui, "Fit for Discord", "", false, Choice::Do(Do::Fit(last.file.clone(), last.heard.clone())));
-                        item(ui, "Show in folder", "", false, Choice::Do(Do::Show(last.file.clone())));
+                        item(ui, "Fit For Discord", "", false, Choice::Do(Do::Fit(last.file.clone(), last.heard.clone())));
+                        item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(last.file.clone())));
                         item(ui, "Finish", "", false, Choice::Do(Do::Finish { source: last.source.clone(), cut: last.file.clone() }));
                     })
                 });
@@ -367,9 +467,9 @@ impl Player {
             menu_rule(ui);
         }
 
-        if self.clip.is_none() && self.settings.browsing && self.error.is_none() {
-            item(ui, "New folder", "", false, Choice::NewFolder);
-            item(ui, "Show hidden folders", "", self.settings.show_hidden, Choice::ShowHidden);
+        if self.clip.is_none() && self.settings.browsing && self.error.is_none() && !self.start.starred {
+            item(ui, "New Folder", "", false, Choice::NewFolder);
+            item(ui, "Show Hidden Folders", "", self.settings.show_hidden, Choice::ShowHidden);
             menu_rule(ui);
         }
 
@@ -378,10 +478,10 @@ impl Player {
             let audio = self.audio_choices();
             let set = file_levels(self);
             if audio.len() == 1 {
-                item(ui, "Track volume", "", set, Choice::TrackVolume);
+                item(ui, "Track Volume", "", set, Choice::TrackVolume);
             }
             if audio.len() > 1 {
-                let more = menu_more(ui, "Audio", audio.iter().find(|c| c.tracks == heard).map_or("", |c| c.name.as_str()));
+                let more = menu_more(ui, icon::audio, "Audio", audio.iter().find(|c| c.tracks == heard).map_or("", |c| c.name.as_str()));
                 SubMenu::new().config(config()).show(ui, &more, |ui| {
                     menu_list(ui, most, |ui| {
                         for choice in audio {
@@ -389,7 +489,7 @@ impl Player {
                             item(ui, &name, "", choice.tracks == heard, Choice::Hear(choice));
                         }
                         menu_rule(ui);
-                        item(ui, "Track volume", "", set, Choice::TrackVolume);
+                        item(ui, "Track Volume", "", set, Choice::TrackVolume);
                     })
                 });
             }
@@ -398,17 +498,19 @@ impl Player {
             if !subtitles.is_empty() {
                 let names = sound::names(subtitles.iter().copied());
                 let chosen = subtitles.iter().position(|t| t.selected);
-                let more = menu_more(ui, "Subtitles", chosen.map_or("Off", |i| names[i].as_str()));
+                let more = menu_more(ui, icon::subtitles, "Subtitles", chosen.map_or("Off", |i| names[i].as_str()));
                 SubMenu::new().config(config()).show(ui, &more, |ui| {
                     menu_list(ui, most, |ui| {
                         item(ui, "Off", "", chosen.is_none(), Choice::Subtitles(None));
                         for (track, name) in subtitles.iter().zip(&names) {
                             item(ui, name, "", track.selected, Choice::Subtitles(Some(track.id)));
                         }
+                        menu_rule(ui);
+                        item(ui, "Visual Options", "", false, Choice::SubtitleLook);
                     })
                 });
             }
-            let more = menu_more(ui, "Speed", &speed_text(now.speed));
+            let more = menu_more(ui, icon::speed, "Speed", &speed_text(now.speed));
             SubMenu::new().config(config()).show(ui, &more, |ui| {
                 menu_list(ui, most, |ui| {
                     for speed in SPEEDS {
@@ -416,16 +518,20 @@ impl Player {
                     }
                 })
             });
-            item(ui, if trimming { "Loop selection" } else { "Loop" }, "", self.settings.loop_playback, Choice::Loop);
+            if !trimming {
+                item(ui, "Loop", "", self.settings.loop_playback, Choice::Loop);
+            }
         }
-        item(ui, "Always on top", "", self.on_top, Choice::OnTop);
+        if self.native.can_stay_on_top() {
+            item(ui, "Always On Top", "", self.on_top, Choice::OnTop);
+        }
         menu_rule(ui);
         item(ui, "Open", if trimming { "Ctrl+O" } else { "O" }, false, Choice::Open);
         if self.clip.is_none() {
-            item(ui, "Select directory", "", false, Choice::Directory);
+            item(ui, "Select Directory", "", false, Choice::Directory);
         }
         if self.clip.is_some() || self.start.has_clips() {
-            item(ui, "Newest clip", if trimming { "" } else { "N" }, false, Choice::Newest);
+            item(ui, "Newest Clip", if trimming { "" } else { "N" }, false, Choice::Newest);
         }
         item(ui, "Uploads", "", false, Choice::Uploads);
         item(ui, "Shortcuts", "F1", false, Choice::Shortcuts);
@@ -454,15 +560,13 @@ impl Player {
             Choice::Do(what) => self.act(ctx, what),
             Choice::Recycle => self.recycle(ctx),
             Choice::Hear(choice) => self.hear_and_say(choice, f.now),
-            Choice::Subtitles(id) => {
-                let id = id.map_or("no".into(), |id| id.to_string());
-                self.transport.mpv.set("sid", &id);
-            }
+            Choice::Subtitles(id) => self.see(id),
+            Choice::SubtitleLook => self.show_look(),
             Choice::Speed(speed) => {
                 self.transport.mpv.set_speed(speed);
                 self.say(speed_text(speed), f.now);
             }
-            Choice::Loop => self.toggle_loop(),
+            Choice::Loop | Choice::LoopSelection => self.toggle_loop(),
             Choice::OnTop => {
                 self.on_top = !self.on_top;
                 let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -495,11 +599,11 @@ fn file_levels(player: &Player) -> bool {
 
 /// What can be made of the clip, or of the part of it that is marked.
 fn on_the_clip(ui: &mut Ui, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) {
-    item(ui, "Fit for Discord", "", false, Choice::Fit);
+    item(ui, "Fit For Discord", "", false, Choice::Fit);
     item(ui, "Blur", "", false, Choice::Blur);
-    item(ui, "CTT upscale", "", false, Choice::Upscale);
-    item(ui, "Vertical crop", "", false, Choice::Vertical);
+    item(ui, "CTT Upscale", "", false, Choice::Upscale);
+    item(ui, "Vertical Crop", "", false, Choice::Vertical);
     item(ui, "Share", "", false, Choice::Share);
     item(ui, "Re-encode", "", false, Choice::Recode);
-    item(ui, "Add to merge", "", false, Choice::AddToMerge);
+    item(ui, "Add To Merge", "", false, Choice::AddToMerge);
 }

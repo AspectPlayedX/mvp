@@ -82,19 +82,102 @@ impl Drop for OnCancel {
 
 /// Start a process that ends when we do, however we end: a crash or a kill must not leave ffmpeg writing on.
 pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    leash::tie(command);
     let child = command.spawn()?;
     #[cfg(windows)]
     leash::tie(&child);
     Ok(child)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use leash::is_running;
 
 /// Not asked anywhere else: what a process has left lying around goes when it is old.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn is_running(_process: u32) -> bool {
     true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use leash::give_way;
+
+#[cfg(target_os = "linux")]
+mod leash {
+    use std::ffi::{c_int, c_long, c_uint};
+    use std::io;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    extern "C" {
+        fn prctl(option: c_int, value: c_long, ...) -> c_int;
+        fn getppid() -> c_int;
+        fn kill(process: c_int, signal: c_int) -> c_int;
+        fn setpriority(which: c_uint, who: c_uint, priority: c_int) -> c_int;
+    }
+
+    /// Linux ends the process with the thread that started it. Whoever starts one waits for it on the same thread.
+    pub fn tie(command: &mut Command) {
+        const SET_DEATH_SIGNAL: c_int = 1;
+        const KILL: c_long = 9;
+        let ours = std::process::id();
+        // SAFETY: between fork and exec only plain system calls are allowed, and these are
+        unsafe {
+            command.pre_exec(move || {
+                prctl(SET_DEATH_SIGNAL, KILL);
+                // we may have ended before it was set
+                if getppid() as u32 == ours { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) }
+            });
+        }
+    }
+
+    /// An encode gets what others leave of the processor, but never nothing: a tenth of a core that everybody wants.
+    pub fn give_way(command: &mut Command) {
+        const PROCESS: c_uint = 0;
+        const NICE: c_int = 10;
+        // SAFETY: as above
+        unsafe {
+            command.pre_exec(|| {
+                setpriority(PROCESS, 0, NICE);
+                Ok(())
+            });
+        }
+    }
+
+    /// Whether the process with this number is still there. It may also be another one that got the number after it.
+    pub(crate) fn is_running(process: u32) -> bool {
+        const NOT_OURS: i32 = 1;
+        let Ok(process) = c_int::try_from(process) else { return false };
+        // SAFETY: signal 0 only asks
+        process > 0 && (unsafe { kill(process, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(NOT_OURS))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn a_process_ends_with_whoever_started_it_and_gives_way_meanwhile() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut sleep = crate::ffmpeg::worker("sleep".as_ref());
+                let child = super::super::spawn(sleep.arg("60").stdout(Stdio::null())).unwrap();
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+                // the 19th, counted from the start; the name in brackets may hold spaces
+                let nice = stat.rsplit_once(") ").unwrap().1.split(' ').nth(16).unwrap().to_owned();
+                tx.send((child, nice)).unwrap();
+            });
+            let (mut child, nice) = rx.recv().unwrap();
+            assert_eq!(nice, "10");
+            let began = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(began.elapsed() < Duration::from_secs(20), "it lives on");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!super::is_running(child.id()) && super::is_running(std::process::id()) && super::is_running(1));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -294,6 +377,10 @@ pub(crate) const QUIET: [&str; 5] = ["-hide_banner", "-nostdin", "-loglevel", "e
 /// And what makes it report how far it is.
 pub(crate) const REPORT: [&str; 3] = ["-progress", "pipe:1", "-nostats"];
 
+/// Every picture keeps its own time. Without it ffmpeg before 7 evens them out for an mp4 but not for the first of two
+/// passes, and x264 breaks on a picture that the first pass never saw.
+pub(crate) const TIMED: [&str; 2] = ["-fps_mode", "vfr"];
+
 /// Run ffmpeg to the end. `total` is the length of what it writes in seconds; `on_fraction` hears how much is done.
 /// The error is a few words for the screen, or "Cancelled".
 pub(crate) fn run_job(ffmpeg: &mut Command, total: f64, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<(), String> {
@@ -314,8 +401,8 @@ pub(crate) fn run_job(ffmpeg: &mut Command, total: f64, cancel: &Canceller, on_f
     over(cancel, &complaints.join().unwrap_or_default())
 }
 
-/// What `run_picturing` wants instead of `REPORT`: the other pipe is for the pictures.
-pub(crate) const REPORT_ASIDE: [&str; 3] = ["-progress", "pipe:2", "-nostats"];
+/// What `run_picturing` wants instead of `REPORT`: the other pipe is for the pictures, which are handed on with each report.
+pub(crate) const REPORT_ASIDE: [&str; 5] = ["-progress", "pipe:2", "-nostats", "-stats_period", "0.1"];
 
 /// The same for a job that also writes raw pictures of so many `bytes` each to pipe:1, to be looked at while it runs.
 /// Pictures that come faster than they can be shown are left out.

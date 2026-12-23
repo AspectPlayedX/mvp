@@ -1,4 +1,5 @@
-//! The clips that lie next to the one being played, in the order Explorer shows them.
+//! The clips that lie next to the one being played, from the oldest to the newest; or by their names, where those tell an
+//! order.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
@@ -44,9 +45,26 @@ pub fn is_matroska(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv") || e.eq_ignore_ascii_case("webm"))
 }
 
-/// The first video of a folder, as Explorer would list them.
+/// The first video of a folder, in the order in which they are gone through.
 pub fn first_in(dir: &Path) -> Option<PathBuf> {
-    videos_in(dir).into_iter().map(|e| e.path).min_by(|a, b| by_name(a, b))
+    let videos = videos_in(dir);
+    let named = are_numbered(&videos);
+    videos.into_iter().min_by(|a, b| next_to(named, a, b)).map(|e| e.path)
+}
+
+/// Whether all of them begin the same, as the episodes of a series do. Going by the dates of those would mix them up, and
+/// going by names that are nothing but letters and numbers would lead anywhere.
+fn are_numbered(videos: &[Entry]) -> bool {
+    let name = |e: &Entry| e.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let mut names = videos.iter().map(name);
+    let Some(first) = names.next() else { return false };
+    let shared = names.fold(first.chars().count(), |most, name| first.chars().zip(name.chars()).take_while(|(a, b)| a == b).count().min(most));
+    videos.len() > 1 && shared >= 4
+}
+
+fn next_to(named: bool, a: &Entry, b: &Entry) -> Ordering {
+    let names = || by_name(&a.path, &b.path);
+    if named { names() } else { a.made.cmp(&b.made).then_with(names) }
 }
 
 fn videos_in(dir: &Path) -> Vec<Entry> {
@@ -60,6 +78,7 @@ fn videos_in(dir: &Path) -> Vec<Entry> {
 }
 
 /// "Clip 9" comes before "Clip 10".
+#[cfg(windows)]
 pub fn by_name(a: &Path, b: &Path) -> Ordering {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "shlwapi", kind = "raw-dylib")]
@@ -72,6 +91,48 @@ pub fn by_name(a: &Path, b: &Path) -> Ordering {
     unsafe { StrCmpLogicalW(a.as_ptr(), b.as_ptr()) }.cmp(&0)
 }
 
+/// "Clip 9" comes before "Clip 10". Where only capitals or zeros in front differ, those decide.
+#[cfg(not(windows))]
+pub fn by_name(a: &Path, b: &Path) -> Ordering {
+    let text = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let (a, b) = (text(a), text(b));
+    in_order(&a.to_lowercase(), &b.to_lowercase()).then_with(|| a.cmp(&b))
+}
+
+/// Numbers by their value, all else letter by letter, and signs before both.
+#[cfg_attr(windows, allow(dead_code))]
+fn in_order(a: &str, b: &str) -> Ordering {
+    let number = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (mut a, mut b) = (a, b);
+    loop {
+        let (x, y) = match (a.chars().next(), b.chars().next()) {
+            (Some(x), Some(y)) => (x, y),
+            (x, y) => return x.is_some().cmp(&y.is_some()),
+        };
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let ((m, rest_a), (n, rest_b)) = (a.split_at(number(a)), b.split_at(number(b)));
+            // of any length: without the zeros in front the longer one is larger
+            let (m, n) = (m.trim_start_matches('0'), n.trim_start_matches('0'));
+            match m.len().cmp(&n.len()).then_with(|| m.cmp(n)) {
+                Ordering::Equal => (a, b) = (rest_a, rest_b),
+                order => return order,
+            }
+        } else {
+            let place = |c: char| (c.is_alphanumeric(), c);
+            match place(x).cmp(&place(y)) {
+                Ordering::Equal => (a, b) = (&a[x.len_utf8()..], &b[y.len_utf8()..]),
+                order => return order,
+            }
+        }
+    }
+}
+
+/// Paths that are the same for the system are the same here: Windows doesn't tell capitals from small letters, Linux does.
+pub fn spelled(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.to_lowercase() } else { text.into_owned() }
+}
+
 /// Reads folders on a thread: one on a sleeping disk or a network drive can take seconds.
 #[derive(Default)]
 pub struct Folder {
@@ -80,22 +141,44 @@ pub struct Folder {
     reading: Option<Receiver<Vec<Entry>>>,
     /// on their way to the Recycle Bin: whoever reads the folder now still finds them, but nobody wants them
     leaving: Vec<PathBuf>,
+    /// Clips that were in it and aren't any more: whoever goes on from one of them goes on from its place.
+    gone: Vec<Entry>,
+    /// they are listed by name, whatever they are called
+    by_name: bool,
+    /// their names tell the order
+    numbered: bool,
 }
 
 impl Folder {
+    /// Whether to go through it by name even if the names don't tell an order.
+    pub fn go_by_name(&mut self, on: bool) {
+        if std::mem::replace(&mut self.by_name, on) != on {
+            self.sort();
+        }
+    }
+
+    pub fn is_by_name(&self) -> bool {
+        self.by_name || self.numbered
+    }
+
+    fn sort(&mut self) {
+        self.numbered = are_numbered(&self.entries);
+        let named = self.is_by_name();
+        self.entries.sort_by(|a, b| next_to(named, a, b));
+    }
+
     /// Read the folder that holds `path` again; what is known about it stays until then.
     pub fn read(&mut self, ctx: &Context, path: &Path) {
         let Some(dir) = path.parent().map(Path::to_path_buf) else { return };
         if dir != self.dir {
             self.entries.clear();
+            self.gone.clear();
             self.dir.clone_from(&dir);
         }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         let read = move || {
-            let mut entries = videos_in(&dir);
-            entries.sort_by(|a, b| by_name(&a.path, &b.path));
-            let _ = tx.send(entries);
+            let _ = tx.send(videos_in(&dir));
             ctx.request_repaint();
         };
         let _ = thread::Builder::new().name("folder".into()).spawn(read);
@@ -105,8 +188,11 @@ impl Folder {
     pub fn poll(&mut self) {
         if let Some(mut entries) = self.reading.as_ref().and_then(|r| r.try_recv().ok()) {
             entries.retain(|e| !self.is_leaving(&e.path));
-            self.entries = entries;
+            let old = std::mem::replace(&mut self.entries, entries);
+            self.gone.extend(old);
+            self.gone.retain(|e| !self.entries.iter().any(|new| new.path == e.path));
             self.reading = None;
+            self.sort();
         }
     }
 
@@ -124,7 +210,10 @@ impl Folder {
         let to = match self.entries.iter().position(|e| e.path == path) {
             Some(i) => i.checked_add_signed(by)?,
             None => {
-                let next = self.entries.iter().position(|e| by_name(&e.path, path).is_gt()).unwrap_or(self.entries.len());
+                let unknown = || Entry { path: path.to_path_buf(), made: SystemTime::now(), size: 0 };
+                let was = self.gone.iter().rfind(|e| e.path == path).cloned().unwrap_or_else(unknown);
+                let named = self.is_by_name();
+                let next = self.entries.iter().position(|e| next_to(named, e, &was).is_gt()).unwrap_or(self.entries.len());
                 next.checked_add_signed(if by > 0 { by - 1 } else { by })?
             }
         };
@@ -133,7 +222,7 @@ impl Folder {
 
     /// It is being recycled, and not offered any more.
     pub fn leaves(&mut self, path: &Path) {
-        self.entries.retain(|e| e.path != path);
+        self.gone.extend(self.entries.extract_if(.., |e| e.path == path));
         self.leaving.push(path.to_path_buf());
     }
 
@@ -160,15 +249,16 @@ pub struct Listing {
 
 /// A folder's name, or "D:" for a whole drive.
 pub fn dir_name(dir: &Path) -> String {
-    dir.file_name().map_or_else(|| dir.to_string_lossy().trim_end_matches('\\').to_owned(), |name| name.to_string_lossy().into_owned())
+    let whole = || if cfg!(windows) { dir.to_string_lossy().trim_end_matches('\\').to_owned() } else { dir.to_string_lossy().into_owned() };
+    dir.file_name().map_or_else(whole, |name| name.to_string_lossy().into_owned())
 }
 
 pub fn list(dir: &Path) -> Result<Listing, &'static str> {
     if let Err(e) = std::fs::read_dir(dir) {
         return Err(match e.kind() {
-            std::io::ErrorKind::NotFound => "Directory not found",
-            std::io::ErrorKind::PermissionDenied => "No access",
-            _ => "Can't read this directory",
+            std::io::ErrorKind::NotFound => "Directory Not Found",
+            std::io::ErrorKind::PermissionDenied => "No Access",
+            _ => "Can't Read This Directory",
         });
     }
     let (mut folders, mut clips) = (folders_in(dir), videos_in(dir));
@@ -177,14 +267,25 @@ pub fn list(dir: &Path) -> Result<Listing, &'static str> {
     Ok(Listing { folders, clips })
 }
 
-/// The folders in a folder, without those that Windows hides from Explorer as well.
-fn folders_in(dir: &Path) -> Vec<PathBuf> {
+#[cfg(windows)]
+fn is_hidden(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    meta.file_attributes() & HIDDEN_OR_SYSTEM != 0
+}
+
+/// Only its name says so.
+#[cfg(not(windows))]
+fn is_hidden(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// The folders in a folder, without those that the system's own file manager hides as well.
+fn folders_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
     let folder = |e: std::fs::DirEntry| {
         let meta = e.metadata().ok()?;
-        let shown = meta.file_attributes() & HIDDEN_OR_SYSTEM == 0 && !e.file_name().to_string_lossy().starts_with('.');
+        let shown = !is_hidden(&meta) && !e.file_name().to_string_lossy().starts_with('.');
         // a link to a folder is one as well
         let is_folder = meta.is_dir() || (meta.is_symlink() && e.path().is_dir());
         (shown && is_folder).then(|| e.path())
@@ -296,6 +397,7 @@ pub fn newest_under(dirs: &[PathBuf], count: usize, hidden: &Hidden) -> Vec<Entr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::native_path;
     use std::fs::File;
     use std::time::{Duration, Instant};
 
@@ -319,7 +421,31 @@ mod tests {
     }
 
     #[test]
-    fn walks_the_folder_in_explorers_order() {
+    fn the_clip_before_is_the_one_made_before() {
+        let dir = place("before", &[("0f3a.mp4", 40), ("c91b.mp4", 30), ("4d7e.mp4", 20), ("a002.mp4", 10)]);
+        let at = |name: &str| dir.join(name);
+        let mut folder = Folder::default();
+        read(&mut folder, &at("4d7e.mp4"));
+        assert_eq!(folder.place(&at("4d7e.mp4")), Some((3, 4)));
+        assert_eq!(folder.beside(&at("4d7e.mp4"), -1), Some(at("c91b.mp4").as_path()));
+        // the same once it is on its way out, and once it has gone
+        folder.leaves(&at("4d7e.mp4"));
+        assert_eq!([-1, 1].map(|by| folder.beside(&at("4d7e.mp4"), by)), [Some(at("c91b.mp4").as_path()), Some(at("a002.mp4").as_path())]);
+        std::fs::remove_file(at("4d7e.mp4")).unwrap();
+        folder.has_left(&at("4d7e.mp4"));
+        read(&mut folder, &at("c91b.mp4"));
+        assert_eq!([-1, 1].map(|by| folder.beside(&at("4d7e.mp4"), by)), [Some(at("c91b.mp4").as_path()), Some(at("a002.mp4").as_path())]);
+        // one that nobody has seen here is taken for the newest
+        assert_eq!(folder.beside(&at("new.mp4"), -1), Some(at("a002.mp4").as_path()));
+        // listed by name, it is the name before
+        folder.go_by_name(true);
+        assert_eq!(folder.beside(&at("c91b.mp4"), -1), Some(at("a002.mp4").as_path()));
+        assert_eq!(first_in(&dir), Some(at("0f3a.mp4")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn walks_a_series_by_its_names() {
         let dir = place("walk", &[("Clip 10.mp4", 5), ("Clip 9.MP4", 1), ("clip 1.mkv", 9), (".Clip 2.cut-temp.mp4", 0), ("notes.txt", 0), ("more/Clip 3.mp4", 0)]);
         let mut folder = Folder::default();
         read(&mut folder, &dir.join("Clip 9.MP4"));
@@ -354,7 +480,7 @@ mod tests {
         assert_eq!(names(listing.folders.iter().collect()), ["Game 9", "Game 10"]);
         assert_eq!(names(listing.clips.iter().map(|e| &e.path).collect()), ["new.MKV", "old.mp4"]);
         assert_eq!(["Game 9", "Game 10", "nowhere"].map(|name| count(&dir.join(name), &Hidden::default())), [[2, 1], [1, 0], [0, 0]]);
-        assert_eq!(list(&dir.join("nowhere")), Err("Directory not found"));
+        assert_eq!(list(&dir.join("nowhere")), Err("Directory Not Found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -381,7 +507,7 @@ mod tests {
     fn what_is_in_a_hidden_folder_is_nowhere() {
         let dir = place("hidden", &[("Apex/a.mp4", 1), ("Apex/Old/b.mp4", 2), ("Tarkov/c.mp4", 3), ("d.mp4", 4)]);
         let mut library = crate::library::Library::default();
-        library.hide(&dir.join("APEX"), true);
+        library.hide(&dir.join(if cfg!(windows) { "APEX" } else { "Apex" }), true);
         let under = |dir: &Path, hidden: &Hidden| {
             let mut names = told(&all_under(dir, hidden));
             names.sort();
@@ -406,8 +532,8 @@ mod tests {
     #[test]
     fn clips_are_sorted_by_whatever_is_chosen() {
         let made = |minutes| SystemTime::now() - Duration::from_secs(60 * minutes);
-        let mut clips = [("Clip 10", 1, 50), ("clip 9", 3, 70), ("Ace", 2, 60)].map(|(name, minutes, size): (&str, i32, u64)| Entry { path: format!("C:\\{name}.mp4").into(), made: made(minutes as u64), size });
-        let lengths = HashMap::from([(PathBuf::from("C:\\Ace.mp4"), 9.0), (PathBuf::from("C:\\clip 9.mp4"), 30.0)]);
+        let mut clips = [("Clip 10", 1, 50), ("clip 9", 3, 70), ("Ace", 2, 60)].map(|(name, minutes, size): (&str, i32, u64)| Entry { path: native_path("C:\\").join(format!("{name}.mp4")), made: made(minutes as u64), size });
+        let lengths = HashMap::from([(native_path("C:\\Ace.mp4"), 9.0), (native_path("C:\\clip 9.mp4"), 30.0)]);
         let mut by = |by, back| {
             sort(&mut clips, by, back, &lengths);
             told(&clips)
@@ -422,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_search_goes_by_every_word() {
-        let clip = Path::new("C:\\Clips\\Replay 2026-12-20 Apex ACE.mp4");
+        let clip = &native_path("C:\\Clips\\Replay 2026-12-20 Apex ACE.mp4");
         assert!(["", "ace", "apex 12-20", "  replay  "].iter().all(|typed| matches(clip, typed)));
         assert!(!["clips", "ace valorant", "mp5"].iter().any(|typed| matches(clip, typed)));
     }

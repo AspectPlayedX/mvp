@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::convert::audio_arguments;
 use crate::ffmpeg::{worker, Tools};
-use crate::job::{run_job, Canceller, QUIET, REPORT};
+use crate::job::{run_job, Canceller, QUIET, REPORT, TIMED};
 use crate::names::{extended, sweep, unique_path, Kind, Work};
 use crate::probe::{accept, probe, MediaInfo, Video};
 use crate::{pick_encoder, CodecKey};
@@ -108,7 +108,8 @@ fn filters(options: &UpscaleOptions, video: &Video, (width, height): (u32, u32),
         Scaler::Xbr => times("xbr"),
         Scaler::Fsrcnnx => {
             let shader = options.shader.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
-            format!("format=yuv420p,hwupload,libplacebo=w={width}:h={height}:custom_shader_path={shader},hwdownload,format=yuv420p")
+            // it moves the picture to the card and back by itself; between hwupload and hwdownload ffmpeg 6 mixes frames up
+            format!("format=yuv420p,libplacebo=w={width}:h={height}:custom_shader_path={shader}:format=yuv420p,format=yuv420p")
         }
     }
 }
@@ -122,7 +123,7 @@ pub fn upscale(tools: &Tools, options: &UpscaleOptions, cancel: &Canceller, on_f
     let size = upscaled_size(video.width, video.height, options.lines).ok_or_else(|| format!("Already {}p", video.width.min(video.height)))?;
     let shader = options.shader.as_deref().filter(|path| path.is_file());
     if options.scaler == Scaler::Fsrcnnx && shader.is_none() {
-        return Err("FSRCNNX shader not found".into());
+        return Err("FSRCNNX Shader Not Found".into());
     }
     let folder = options.destination.as_deref().or(options.source.parent()).unwrap_or(Path::new(""));
     let stem = options.source.file_stem().unwrap_or_default().to_string_lossy();
@@ -142,8 +143,8 @@ pub fn upscale(tools: &Tools, options: &UpscaleOptions, cancel: &Canceller, on_f
                 run.current_dir(whole(folder));
             }
         }
-        run.arg("-i").arg(whole(&info.path)).args(["-map", "0:V:0", "-vf", &filters(options, video, size, encoder), "-c:v", encoder]);
-        run.args(encoding(encoder));
+        run.args(info.whole()).arg("-i").arg(whole(&info.path)).args(["-map", "0:V:0", "-vf", &filters(options, video, size, encoder), "-c:v", encoder]);
+        run.args(TIMED).args(encoding(encoder));
         if matches!(options.scaler, Scaler::Hqx | Scaler::Xbr) {
             run.args(["-colorspace", "bt709"]);
         }
@@ -203,6 +204,6 @@ mod tests {
         assert!(of(Scaler::Hqx, CodecKey::H264, &plain, "libx264").starts_with("hqx=2,scale=3840:2160"));
         assert!(of(Scaler::Xbr, CodecKey::H264, &video(1440, ""), "libx264").starts_with("xbr=2,"));
         assert!(of(Scaler::Xbr, CodecKey::H264, &video(480, ""), "libx264").starts_with("xbr=4,"));
-        assert!(of(Scaler::Fsrcnnx, CodecKey::H264, &plain, "libx264").contains("custom_shader_path=FSRCNNX.glsl,"));
+        assert!(of(Scaler::Fsrcnnx, CodecKey::H264, &plain, "libx264").contains("custom_shader_path=FSRCNNX.glsl:"));
     }
 }

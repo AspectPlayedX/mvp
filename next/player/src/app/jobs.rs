@@ -7,15 +7,16 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::RectShape;
-use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, ColorImage, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui};
-use recoder::Canceller;
+use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, Ui};
+use recoder::{BlurConfig, Canceller, CutOptions};
 
 use super::picked::clips;
 use super::sound::Heard;
-use super::{files, window, Facts, Player};
+use super::{files, Facts, Player};
 use crate::clock::{clock, length, Detail};
 use crate::input::GROUND;
-use crate::native::Progress;
+use crate::native::{self, Progress};
+use crate::panels::Render;
 use crate::theme::{self, Fill, Pane, T1, T2};
 use crate::transport::Now;
 use crate::trim::Trim;
@@ -34,8 +35,12 @@ const FRESH: Duration = Duration::from_secs(5);
 /// What offers something waits for whoever is in another window, but not for ever: its time runs so many times slower.
 const PATIENT: u32 = 8;
 
-const CUT_FAILED: &str = "Cut failed";
-const FIT_FAILED: &str = "Fit failed";
+/// The picture in the strip is a small one, and changes this seldom.
+const GLANCE: Duration = Duration::from_millis(250);
+
+const SHOW_IN_FOLDER: &str = "Show In Folder";
+const CUT_FAILED: &str = "Cut Failed";
+const FIT_FAILED: &str = "Fit Failed";
 
 /// What the player does once a job is over.
 #[derive(Clone)]
@@ -61,9 +66,33 @@ pub struct Errand {
     input: Option<PathBuf>,
     steps: Vec<Step>,
     then: Then,
+    /// for whoever has asked and wants to know how it is getting on
+    ticket: u64,
 }
 
 impl Errand {
+    /// Blurs this file, or that part of it: with what settings.
+    fn blurs(&self, file: &Path, part: Option<&CutOptions>) -> Option<&BlurConfig> {
+        let of = match (self.steps.first(), part) {
+            (Some(Step::Cut(cut)), Some(part)) => (&cut.source, cut.start, cut.end) == (&part.source, part.start, part.end),
+            (_, None) => self.input.as_deref() == Some(file),
+            _ => false,
+        };
+        let config = |step| if let &Step::Blur { ref config, .. } = step { Some(&**config) } else { None };
+        self.steps.iter().find_map(config).filter(|_| of)
+    }
+
+    /// Which clip it blurs, and which part of it if not all, for the dialog that shows it.
+    fn blurred(&self) -> Option<(PathBuf, Option<CutOptions>)> {
+        if !matches!(self.then, Then::Blur) {
+            return None;
+        }
+        match self.steps.first() {
+            Some(Step::Cut(cut)) => Some((cut.source.clone(), Some(cut.clone()))),
+            _ => Some((self.input.clone()?, None)),
+        }
+    }
+
     /// Whether a cut is what was asked for, and not just the first step of something else.
     fn is_cut(&self) -> bool {
         matches!(self.then, Then::Cut { .. } | Then::Replace(_)) && matches!(self.steps.first(), Some(Step::Cut(_)))
@@ -86,8 +115,12 @@ struct Job {
     since: Instant,
     began: Instant,
     share: Option<f64>,
-    /// what it is making, as far as that shows by now
-    look: Option<TextureHandle>,
+    /// what it is making, as far as that shows by now, and since when that is there
+    look: Option<(TextureHandle, Instant)>,
+    /// somebody is watching it being made, in the dialog that has asked for it
+    watched: bool,
+    /// Cancel was pressed, and whether that was meant is yet to be said
+    doubted: bool,
     error: Option<String>,
     made: Option<Made>,
     uploaded: Option<Shared>,
@@ -109,11 +142,10 @@ impl Job {
                 Msg::Progress(share) => self.share = Some(share),
                 Msg::Picture(picture) => {
                     let Some(ctx) = ctx else { continue };
-                    let image = ColorImage::from_rgba_unmultiplied([picture.width as usize, picture.height as usize], &picture.rgba);
-                    match &mut self.look {
-                        Some(look) => look.set(image, TextureOptions::LINEAR),
-                        None => self.look = Some(ctx.load_texture("job-look", image, TextureOptions::LINEAR)),
+                    if !self.watched && self.look.as_ref().is_some_and(|(_, since)| since.elapsed() < GLANCE) {
+                        continue;
                     }
+                    self.look = Some((panels::texture(ctx, &picture), Instant::now()));
                 }
                 Msg::Made(made) => self.made = Some(made),
                 Msg::Failed(why) => self.error = Some(why),
@@ -130,7 +162,7 @@ impl Job {
         let mut text = format!("{:.0}%", share * 100.0);
         let ran = self.since.elapsed().as_secs_f64();
         if ran > 2.0 && (0.03..0.999).contains(&share) {
-            text += &format!(" · {} left", clock(ran / share - ran, Detail::Seconds));
+            text += &format!(" · {} Left", clock(ran / share - ran, Detail::Seconds));
         }
         text
     }
@@ -184,12 +216,23 @@ struct Done {
     since: Instant,
 }
 
+impl Done {
+    /// Whether its button plays what came out of it.
+    fn plays(&self) -> bool {
+        matches!(self.button, Some((_, Do::Play(_))))
+    }
+}
+
 #[derive(Default)]
 pub struct Jobs {
     /// Cuts take no turns: they are quick, and something else may take minutes.
     cut: Option<Job>,
     long: Option<Job>,
     waiting: VecDeque<Errand>,
+    /// the last one given out
+    ticket: u64,
+    /// the ticket of the one that has just ended, and how that went; None: it was called off
+    ended: Option<(u64, Option<Result<String, String>>)>,
     /// of several that were asked for together, those that are done, and how many were asked for
     batch: (Vec<Made>, usize),
     done: Option<Done>,
@@ -209,6 +252,35 @@ impl Jobs {
         Some((does, job.share.unwrap_or(0.0) as f32))
     }
 
+    /// How what `run` gave this ticket for is getting on, for the dialog that has asked for it.
+    pub fn render_of(&self, ticket: u64) -> Option<Render<'_>> {
+        if let Some(job) = self.long.as_ref().filter(|job| job.errand.ticket == ticket) {
+            let (share, stopping) = (job.share.map(|share| share as f32), job.cancel.is_cancelled());
+            return Some(Render::Running { says: job.progress(), share, stopping, picture: job.look.as_ref().map(|(look, _)| look) });
+        }
+        if self.waiting.iter().any(|errand| errand.ticket == ticket) {
+            return Some(Render::Waiting);
+        }
+        let (_, went) = self.ended.as_ref().filter(|(ended, _)| *ended == ticket)?;
+        Some(match went.as_ref()? {
+            Ok(facts) => Render::Done(facts),
+            Err(why) => Render::Failed(why),
+        })
+    }
+
+    /// The render of this file, or of that part of it, that is under way or waits for its turn.
+    pub fn blurring(&self, file: &Path, part: Option<&CutOptions>) -> Option<(u64, BlurConfig)> {
+        let all = self.long.iter().map(|job| &job.errand).chain(&self.waiting);
+        all.filter_map(|errand| Some((errand.ticket, errand.blurs(file, part)?.clone()))).next()
+    }
+
+    pub fn stop(&mut self, ticket: u64) {
+        self.waiting.retain(|errand| errand.ticket != ticket);
+        if let Some(job) = self.long.as_ref().filter(|job| job.errand.ticket == ticket) {
+            job.cancel.cancel();
+        }
+    }
+
     pub fn is_cutting(&self) -> bool {
         self.cut.is_some()
     }
@@ -225,7 +297,7 @@ impl Jobs {
 
     /// " · 2 waiting"
     fn behind(&self) -> String {
-        if self.waiting.is_empty() { String::new() } else { format!(" · {} waiting", self.waiting.len()) }
+        if self.waiting.is_empty() { String::new() } else { format!(" · {} Waiting", self.waiting.len()) }
     }
 
     /// The last one came to a good end, as far as anything has been said about it.
@@ -290,7 +362,7 @@ fn facts(made: &Made) -> String {
     let mut text = recoder::human_size(made.size);
     let lines = made.width.min(made.height);
     if lines > 0 {
-        text += &format!(" · {lines}p · {:.0} fps", made.fps);
+        text += &format!(" · {lines}p · {:.0} FPS", made.fps);
     }
     text
 }
@@ -300,9 +372,9 @@ fn change(size: u64, was: u64) -> String {
     let text = recoder::human_size(size);
     match ((size as f64 / was.max(1) as f64 - 1.0) * 100.0).round() as i64 {
         _ if was == 0 => text,
-        0 => text + " · same size",
-        n @ 1.. => format!("{text} · {n}% larger"),
-        n => format!("{text} · {}% smaller", -n),
+        0 => text + " · Same Size",
+        n @ 1.. => format!("{text} · {n}% Larger"),
+        n => format!("{text} · {}% Smaller", -n),
     }
 }
 
@@ -376,8 +448,12 @@ impl Player {
         self.jobs.waiting.iter().any(ours) || self.jobs.long.as_ref().is_some_and(|job| ours(&job.errand))
     }
 
-    pub(super) fn run(&mut self, ctx: &Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then) {
-        self.take_on(ctx, Errand { input, steps, then });
+    /// The ticket is for `Jobs::render_of`.
+    pub(super) fn run(&mut self, ctx: &Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then) -> u64 {
+        self.jobs.ticket += 1;
+        let ticket = self.jobs.ticket;
+        self.take_on(ctx, Errand { input, steps, then, ticket });
+        ticket
     }
 
     fn take_on(&mut self, ctx: &Context, errand: Errand) {
@@ -401,7 +477,7 @@ impl Player {
         let input = work::Input { file: errand.input.clone(), levels };
         let rx = work::spawn(ctx, tools, &self.encoders, input, errand.steps.clone(), &cancel);
         let (title, now) = (String::new(), Instant::now());
-        Some(Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, error: None, made: None, uploaded: None, let_go: None, over: false })
+        Some(Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, watched: false, doubted: false, error: None, made: None, uploaded: None, let_go: None, over: false })
     }
 
     // What the keys, the buttons and the dialogs ask for
@@ -455,6 +531,8 @@ impl Player {
 
     /// Look after the jobs. Also runs while the window is minimised.
     pub(super) fn work(&mut self, ctx: &Context) {
+        let ticket = self.panel.as_ref().and_then(super::dialogs::Panel::ticket);
+        self.jobs.long.iter_mut().for_each(|job| job.watched = ticket == Some(job.errand.ticket));
         for cut in [true, false] {
             let slot = if cut { &mut self.jobs.cut } else { &mut self.jobs.long };
             let Some(job) = slot else { continue };
@@ -532,10 +610,16 @@ impl Player {
 
     fn finish(&mut self, ctx: &Context, job: Job) {
         let Job { errand, cancel, title, error, made, uploaded, .. } = job;
+        let went = match (&made, &error) {
+            (_, Some(_)) if cancel.is_cancelled() => None,
+            (Some(made), None) => Some(Ok(facts(made))),
+            (_, why) => Some(Err(sentence(why.as_deref().unwrap_or("Unexpected Error")))),
+        };
+        self.jobs.ended = Some((errand.ticket, went));
         // a link that has come back counts, even when Cancel was pressed in the same moment
         if let Some(shared) = uploaded {
             ctx.copy_text(shared.url.clone());
-            self.done("Link copied", shared.url.clone(), Some(("Open", Do::OpenLink(shared.url.clone()))), None);
+            self.done("Link Copied", shared.url.clone(), Some(("Open", Do::OpenLink(shared.url.clone()))), None);
             return self.keep_upload(shared);
         }
         if let Then::Replace(original) = &errand.then {
@@ -547,17 +631,18 @@ impl Player {
         }
         let batch = matches!(errand.then, Then::FitAll);
         if error.is_some() && cancel.is_cancelled() {
-            self.tell("Cancelled");
+            // in the word of the button that was pressed
+            self.tell(if matches!(errand.then, Then::Blur) { "Stopped" } else { "Cancelled" });
             return if batch { self.batch_over() };
         }
         let made = match (made, error) {
             (Some(made), None) => made,
             (_, why) if batch => {
                 let name = errand.input.as_deref().map(crate::folder::name).unwrap_or_default();
-                self.regret(&format!("{FIT_FAILED} · {name}"), &sentence(&why.unwrap_or_else(|| "unexpected error".into())));
+                self.regret(&format!("{FIT_FAILED} · {name}"), &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())));
                 return self.batch_over();
             }
-            (_, why) => return self.failed(&title, &sentence(&why.unwrap_or_else(|| "unexpected error".into())), errand),
+            (_, why) => return self.failed(&title, &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())), errand),
         };
         self.look_again(ctx);
         let was = errand.input.and_then(|input| std::fs::metadata(input).ok()).map_or(0, |m| m.len());
@@ -583,13 +668,13 @@ impl Player {
             }
             Then::Fit => {
                 let copy = Do::Copy(made.file.clone(), Heard::default());
-                self.done(if made.unchanged { "Already fits" } else { "Fitted" }, facts(&made), Some(("Copy", copy)), Some(made.file));
+                self.done(if made.unchanged { "Already Fits" } else { "Fitted" }, facts(&made), Some(("Copy", copy)), Some(made.file));
             }
             Then::FitAll => {
                 self.jobs.batch.0.push(made);
                 self.batch_over();
             }
-            Then::Recode => self.done("Re-encoded", change(made.size, was), Some(("Show in folder", Do::Show(made.file.clone()))), Some(made.file)),
+            Then::Recode => self.done("Re-encoded", change(made.size, was), Some((SHOW_IN_FOLDER, Do::Show(made.file.clone()))), Some(made.file)),
             then @ (Then::Blur | Then::Upscale | Then::Merge | Then::Vertical) => {
                 let title = match then {
                     Then::Blur => "Blurred",
@@ -599,7 +684,7 @@ impl Player {
                 };
                 self.done(title, facts(&made), Some(("Play", Do::Play(made.file.clone()))), Some(made.file));
             }
-            Then::Replace(_) => self.done("Original replaced", recoder::human_size(made.size), None, None),
+            Then::Replace(_) => self.done("Original Replaced", recoder::human_size(made.size), None, None),
             // it would have ended with a link
             Then::Share => {}
         }
@@ -614,7 +699,7 @@ impl Player {
         if made.is_empty() {
             return;
         }
-        let title = if made.len() == of { format!("{} fitted", clips(of)) } else { format!("{} of {of} clips fitted", made.len()) };
+        let title = if made.len() == of { format!("{} Fitted", clips(of)) } else { format!("{} Of {of} Clips Fitted", made.len()) };
         let size = recoder::human_size(made.iter().map(|made| made.size).sum());
         self.done(&title, size, Some(("Copy", Do::CopyAll(made.into_iter().map(|made| made.file).collect()))), None);
     }
@@ -630,15 +715,15 @@ impl Player {
     /// `step` is what it was at.
     fn failed(&mut self, step: &str, why: &str, errand: Errand) {
         let title = match (&errand.then, step) {
-            (Then::Share, _) => "Upload failed",
+            (Then::Share, _) => "Upload Failed",
             (_, "Cutting") => CUT_FAILED,
             (_, "Fitting") => FIT_FAILED,
-            (_, "Re-encoding") => "Re-encode failed",
-            (_, "Blurring") => "Blur failed",
-            (_, "Upscaling") => "Upscale failed",
-            (_, "Merging") => "Merge failed",
-            (_, "Cropping") => "Crop failed",
-            _ => "Replace failed",
+            (_, "Re-encoding") => "Re-encode Failed",
+            (_, "Blurring") => "Blur Failed",
+            (_, "Upscaling") => "Upscale Failed",
+            (_, "Merging") => "Merge Failed",
+            (_, "Cropping") => "Crop Failed",
+            _ => "Replace Failed",
         };
         // a cut is still marked, and one key away; whatever was to be replaced is to be looked at first
         let again = !errand.is_cut() && !matches!(errand.then, Then::Replace(_));
@@ -658,7 +743,7 @@ impl Player {
         if cut.is_none() && long.is_none() && self.asked.is_empty() {
             return;
         }
-        window::hide();
+        native::hide();
         // one of them may be about to replace the clip
         self.transport.close();
         self.clip = None;
@@ -713,7 +798,7 @@ impl Player {
 
     fn strip_of_jobs(&mut self, ctx: &Context, f: &Facts, title: f32, top: &mut f32) {
         let fresh = |since: Instant| FRESH.checked_sub(since.elapsed());
-        let running = self.jobs.on_strip(self.trim.is_some()).map(|job| fresh(job.began));
+        let running = self.jobs.on_strip(self.trim.is_some()).map(|job| if job.doubted { Some(FRESH) } else { fresh(job.began) });
         // what is over counts from the moment somebody can see it
         let left = running.or(self.jobs.done.as_ref().map(|done| if done.seen { fresh(done.since) } else { Some(FRESH) }));
         let Some(left) = left else {
@@ -730,7 +815,8 @@ impl Player {
         if alpha <= 0.0 {
             return;
         }
-        let wide = if running.is_some() { 320.0 } else { self.done_width(ctx) };
+        let blurs = self.jobs.on_strip(self.trim.is_some()).is_some_and(|job| matches!(job.errand.then, Then::Blur));
+        let wide = if blurs { 384.0 } else if running.is_some() { 320.0 } else { self.done_width(ctx) };
         let size = vec2(wide.min(f.window.width() - 32.0), if running.is_some() { 64.0 } else { 48.0 });
         let rect = Rect::from_min_size(pos2((f.window.center().x - size.x / 2.0).round(), *top), size);
         *top = rect.bottom() + 8.0;
@@ -747,20 +833,43 @@ impl Player {
 
     fn draw_running(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(job) = self.jobs.on_strip(self.trim.is_some()) else { return };
-        let stopping = job.cancel.is_cancelled();
-        let button = Rect::from_center_size(pos2(rect.right() - 14.0 - 32.0, rect.top() + 27.0), vec2(64.0, 28.0));
-        if theme::button_at(ui, button, Id::unique("job-cancel"), "Cancel", Fill::Quiet, !stopping).clicked() {
-            job.cancel.cancel();
+        let (stopping, blurred) = (job.cancel.is_cancelled(), job.errand.blurred());
+        let (mut right, mut left) = (rect.right() - 14.0, rect.left() + 14.0);
+        let mut place = |wide: f32| {
+            let at = Rect::from_min_max(pos2(right - wide, rect.top() + 13.0), pos2(right, rect.top() + 41.0));
+            right = at.left() - 8.0;
+            at
+        };
+        let (mut show, mut doubted) = (false, None);
+        if job.doubted && !stopping {
+            let (stop, keep) = (place(64.0), place(theme::button_width(ui, "Keep Going", 64.0)));
+            if theme::button_at(ui, keep, Id::unique("job-keep"), "Keep Going", Fill::Light, true).clicked() {
+                doubted = Some(false);
+            }
+            if theme::button_at(ui, stop, Id::unique("job-stop"), "Stop", Fill::Quiet, true).clicked() {
+                job.cancel.cancel();
+            }
+        } else {
+            let (cancel, shown) = (place(64.0), blurred.is_some().then(|| place(64.0)));
+            if let Some(at) = shown {
+                show = theme::button_at(ui, at, Id::unique("job-show"), "Show", Fill::Light, !stopping).clicked();
+            }
+            if theme::button_at(ui, cancel, Id::unique("job-cancel"), "Cancel", Fill::Quiet, !stopping).clicked() {
+                // minutes of work, and right beside another button
+                match blurred {
+                    Some(_) => doubted = Some(true),
+                    None => job.cancel.cancel(),
+                }
+            }
         }
-        let mut left = rect.left() + 14.0;
-        if let Some(look) = &job.look {
+        if let Some((look, _)) = &job.look {
             // what comes out of it, while it does
             let place = Rect::from_min_size(rect.min + vec2(10.0, 9.0), vec2(64.0, 36.0));
             ui.painter().add(RectShape::filled(place, 4.0, Color32::WHITE).with_texture(look.id(), theme::crop(look.resolution_vec2(), place.size())));
             left = place.right() + 10.0;
         }
-        let line = |y: f32| Rect::from_min_max(pos2(left, rect.top() + y), pos2(button.left() - 10.0, rect.top() + y + 18.0));
-        let title = if stopping { "Cancelling" } else { job.title.as_str() };
+        let line = |y: f32| Rect::from_min_max(pos2(left, rect.top() + y), pos2(right - 2.0, rect.top() + y + 18.0));
+        let title = if stopping { "Cancelling" } else if job.doubted { "Stop Blur?" } else { job.title.as_str() };
         theme::fading_text(ui.painter(), line(9.0), title, theme::strong(13.0), T1);
         let facts = job.progress() + &self.jobs.behind();
         theme::figures(ui.painter(), pos2(line(28.0).left(), line(28.0).center().y), &facts, &theme::text(12.0), T2);
@@ -774,6 +883,14 @@ impl Player {
             ui.painter().rect_filled(track.with_max_x(track.left() + track.width() * share), 1.5, T1);
         }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
+        let ctx = ui.ctx().clone();
+        if let (Some(doubted), Some(job)) = (doubted, &mut self.jobs.long) {
+            job.doubted = doubted;
+            ctx.request_repaint();
+        }
+        if let Some((file, part)) = blurred.filter(|_| show) {
+            self.show_blur(&ctx, file, part);
+        }
     }
 
     /// What came out of it, unless that is what is playing.
@@ -788,7 +905,7 @@ impl Player {
         let wide = |text: &str, font| p.layout_no_wrap(text.to_owned(), font, T1).size().x;
         let words = wide(&done.title, theme::strong(13.0)).max(wide(&done.facts, theme::text(12.0)));
         let button = done.button.as_ref().map_or(0.0, |(name, _)| (wide(name, theme::strong(13.0)) + 28.0).max(56.0).ceil() + 4.0);
-        let icons = if self.playable(done).is_some() { 64.0 } else { 32.0 };
+        let icons = if done.plays() || self.playable(done).is_some() { 64.0 } else { 32.0 };
         (14.0 + if done.file.is_some() { 28.0 } else { 0.0 } + words.min(240.0) + 6.0 + button + icons + 8.0).ceil().max(320.0)
     }
 
@@ -803,11 +920,17 @@ impl Player {
         };
         let close = place(28.0, 4.0);
         let next = done.button.as_ref().map(|(name, what)| (place(theme::button_width(ui, name, 56.0), 4.0), *name, what));
-        let play = self.playable(done).map(|file| (place(28.0, 4.0), file));
+        // beside Play, the way to where the file is
+        let shows = done.plays();
+        let play = done.file.as_deref().filter(|_| shows).or(self.playable(done)).map(|file| (place(28.0, 4.0), file));
         right -= 6.0;
         let (mut over, mut chosen) = (false, None);
         if let Some((at, file)) = play {
-            if theme::tip(theme::icon_button(ui, at, Id::unique("job-play"), "Play", icons::play), "Play", "").clicked() {
+            if shows {
+                if theme::tip(theme::icon_button(ui, at, Id::unique("job-folder"), SHOW_IN_FOLDER, icons::folder), SHOW_IN_FOLDER, "").clicked() {
+                    chosen = Some(Do::Show(file.to_owned()));
+                }
+            } else if theme::tip(theme::icon_button(ui, at, Id::unique("job-play"), "Play", icons::play), "Play", "").clicked() {
                 chosen = Some(Do::Play(file.to_owned()));
             }
         }
@@ -818,7 +941,7 @@ impl Player {
         }
         over |= theme::icon_button(ui, close, Id::unique("job-close"), "Close", icons::close).clicked();
         let mut left = rect.left() + 14.0;
-        if let Some(file) = &done.file {
+        if let Some(file) = done.file.as_ref().filter(|_| native::DRAGS_OUT) {
             if drag_file(ui, "job-file-out", pos2(left + 9.0, rect.center().y)) {
                 self.native.drag_out(std::slice::from_ref(file));
             }
@@ -832,7 +955,7 @@ impl Player {
             theme::tip(ui.interact(words, Id::unique("job-facts"), Sense::hover()), &done.facts, "");
         }
         if let Some(what) = chosen {
-            over |= !matches!(what, Do::Copy(..));
+            over |= !matches!(what, Do::Copy(..) | Do::Show(_));
             let ctx = ui.ctx().clone();
             self.act(&ctx, what);
         }
@@ -853,7 +976,7 @@ impl Player {
         let p = ctx.layer_painter(LayerId::background());
         let words = p.layout_no_wrap(toast.text.clone(), font.clone(), T1).size().x;
         let actions: Vec<f32> = toast.actions.iter().map(|(name, what)| p.layout_no_wrap((*name).to_owned(), word_font(what), T1).size().x + 16.0).collect();
-        let file = toast.actions.iter().find_map(|(_, what)| if let Do::Copy(path, _) = what { Some(path.clone()) } else { None });
+        let file = toast.actions.iter().find_map(|(_, what)| if let Do::Copy(path, _) = what { Some(path.clone()) } else { None }).filter(|_| native::DRAGS_OUT);
         let before = if file.is_some() { 26.0 } else { 0.0 };
         let after: f32 = if actions.is_empty() { 14.0 } else { actions.iter().sum::<f32>() + 22.0 };
         let width = (14.0 + before + words + after).min(f.window.width() - 32.0).ceil();
@@ -989,5 +1112,5 @@ fn drag_file(ui: &mut Ui, name: &str, center: Pos2) -> bool {
     let response = ui.interact(rect, Id::unique(name), GROUND).on_hover_cursor(CursorIcon::Grab);
     let color = if response.hovered() { T1 } else { T2 };
     icons::file(ui.painter(), center, color);
-    theme::tip(response, "Drag file", "").drag_started()
+    theme::tip(response, "Drag File", "").drag_started()
 }

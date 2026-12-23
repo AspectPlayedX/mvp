@@ -8,15 +8,16 @@ use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, R
 use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Part, Tools, MOST_PARTS};
 
 use super::jobs::{Do, Then};
-use super::sound::Heard;
+use super::sound::{self, Heard};
 use super::start::MOMENT;
 use super::{Clip, Facts, Player};
+use crate::cinema::Show;
 use crate::folder::Entry;
 use crate::input::fresh;
 use crate::later::Later;
 use crate::panels::{
-    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, MergeAction, MergeForm, Piece, RecodeAction, RecodeForm,
-    RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
+    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, LookForm, MergeAction, MergeForm, Piece, RecodeAction,
+    RecodeForm, RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
     EMBED_BYTES,
 };
 use crate::presets::Presets;
@@ -43,6 +44,8 @@ pub enum Panel {
     Merge(MergeForm),
     /// of the open clip
     Volume(VolumeForm, PathBuf),
+    /// how subtitles look, on the open clip
+    Look(LookForm),
     Uploads,
     Settings,
     Shortcuts,
@@ -53,6 +56,11 @@ pub enum Panel {
 }
 
 impl Panel {
+    /// Of the job that is watched in it.
+    pub(super) fn ticket(&self) -> Option<u64> {
+        if let Panel::Blur(form, _) = self { form.ticket() } else { None }
+    }
+
     pub(super) fn name(&self) -> &'static str {
         match self {
             Panel::Export(..) => "export",
@@ -66,6 +74,7 @@ impl Panel {
             Panel::Vertical(..) => "vertical",
             Panel::Merge(_) => "merge",
             Panel::Volume(..) => "volume",
+            Panel::Look(_) => "look",
             Panel::Uploads => "uploads",
             Panel::Settings => "settings",
             Panel::Shortcuts => "shortcuts",
@@ -87,10 +96,24 @@ impl Panel {
         }
     }
 
+    /// What is to be watched in it: from where on, and which of the audio tracks are heard, if that isn't up to the window.
+    fn watched(&self) -> Option<(Show, f64, Option<&[usize]>)> {
+        match self {
+            Panel::Vertical(form, file) => {
+                let part = form.part.as_ref().map(|cut| (cut.start, cut.end));
+                // from the second mark there would be nothing to see
+                let from = part.filter(|(_, end)| form.moment > end - 0.5).map_or(form.moment, |(start, _)| start);
+                Some((Show { file: file.clone(), part, sample: false }, from, Some(&form.tracks)))
+            }
+            Panel::Look(form) => Some((Show { file: form.source.clone(), part: None, sample: true }, form.moment, None)),
+            _ => None,
+        }
+    }
+
     fn width(&self) -> Width {
         match self {
             Panel::Uploads | Panel::Shortcuts | Panel::Merge(_) => Width::Wide,
-            Panel::Blur(..) => Width::Broad,
+            Panel::Blur(..) | Panel::Look(_) => Width::Broad,
             Panel::Vertical(..) => Width::Picture,
             _ => Width::Usual,
         }
@@ -270,7 +293,11 @@ impl Player {
     pub(super) fn show_blur(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
         // of one that isn't open, the moment its picture in the list is from
         let position = if self.is_open(&path) { self.transport.now().position } else { MOMENT };
-        let form = BlurForm::new(path.clone(), position, BlurEngine::find(), Presets::of_user(), &mut self.settings).of(part);
+        let under_way = self.jobs.blurring(&path, part.as_ref());
+        let mut form = BlurForm::new(path.clone(), position, BlurEngine::find(), Presets::of_user(), &mut self.settings).of(part);
+        if let Some((ticket, config)) = under_way {
+            form.follow(ticket, config);
+        }
         self.show_about(ctx, Panel::Blur(Box::new(form), path.clone()), &path);
     }
 
@@ -304,6 +331,64 @@ impl Player {
         self.panel = Some(Panel::Volume(form, path));
     }
 
+    pub(super) fn show_look(&mut self) {
+        if let Some(path) = self.current().map(Path::to_path_buf) {
+            self.panel = Some(Panel::Look(LookForm::new(path, self.transport.now().position)));
+        }
+    }
+
+    /// The small player in a dialog, if that has one. Before the dialogs are drawn.
+    pub(super) fn screen(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        let now = self.transport.now();
+        let watched = self.panel.as_ref().and_then(Panel::watched);
+        let Some((show, at, tracks)) = watched else {
+            self.cinema.show(None, 0.0, false, &self.settings.subtitles);
+            if self.halted.take().is_some_and(|file| self.is_open(&file)) {
+                self.transport.play();
+            }
+            return;
+        };
+        let tracks = tracks.map_or_else(|| self.heard_places(), <[usize]>::to_vec);
+        // one that is up goes on in the dialog, and by itself again once that is closed: both at once would be heard together
+        let playing = now.loaded && !now.paused && !now.ended;
+        let fresh = self.cinema.is_new(&show);
+        if playing && fresh {
+            self.halted = self.current().map(Path::to_path_buf);
+            self.transport.pause();
+        }
+        let (places, hearing) = (&self.places, &self.hearing);
+        self.cinema.wake(ctx, frame, || hearing.choose_places(places.clone()));
+        let other = {
+            let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *places, tracks.clone()) != tracks
+        };
+        let levels = self.hearing.levels(&show.file);
+        if other && !fresh {
+            self.cinema.hear(|all| sound::at_places(all, &tracks, &levels));
+        }
+        if fresh {
+            self.cinema.set_volume(now.volume, now.muted);
+        }
+        let goes_on = self.halted.as_deref() == Some(&show.file) && !show.sample;
+        self.cinema.show(Some(&show), at, goes_on, &self.settings.subtitles);
+        self.cinema.listen();
+    }
+
+    /// Once they are drawn.
+    pub(super) fn after_screen(&mut self, ctx: &Context) {
+        self.cinema.run(ctx);
+        // there is one volume
+        if let Some(player) = self.cinema.player() {
+            let (there, here) = (player.now(), self.transport.now());
+            if there.volume != here.volume {
+                self.transport.set_volume(there.volume);
+            }
+            if there.muted != here.muted {
+                self.transport.mpv.set_muted(there.muted);
+            }
+        }
+    }
+
     // Merging
 
     /// What is open, or the part of it that is marked, to be merged with whatever else is added.
@@ -316,10 +401,10 @@ impl Player {
 
     pub(super) fn add_piece(&mut self, piece: Piece) {
         if self.pieces.len() >= MOST_PARTS {
-            return self.tell(format!("{MOST_PARTS} clips at most"));
+            return self.tell(format!("{MOST_PARTS} Clips At Most"));
         }
         self.pieces.push(piece);
-        self.offer(format!("Added to merge · {}", self.pieces.len()), vec![("Merge", Do::Merge)]);
+        self.offer(format!("Added To Merge · {}", self.pieces.len()), vec![("Merge", Do::Merge)]);
     }
 
     /// What has been added one by one.
@@ -460,6 +545,11 @@ impl Player {
                 self.pieces = form.pieces();
             }
         }
+        if let Panel::Volume(form, file) = &panel {
+            if closed && form.is_on_its_way() {
+                self.set_levels(file, form.levels());
+            }
+        }
         // an answer may have opened the next one already
         if !closed && self.panel.is_none() {
             self.panel = Some(panel);
@@ -538,7 +628,8 @@ impl Player {
                 }
             },
             Panel::Blur(form, file) => {
-                match panels::blur(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, self.tools.get()) {
+                let render = form.ticket().and_then(|ticket| self.jobs.render_of(ticket));
+                match panels::blur(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, self.tools.get(), render) {
                     None => return false,
                     Some(BlurAction::Get) => {
                         self.act(ctx, Do::OpenLink(GET_BLUR.into()));
@@ -552,10 +643,16 @@ impl Player {
                         self.recycle_preset(ctx, preset);
                         return false;
                     }
-                    Some(BlurAction::Cancel) => {}
+                    Some(BlurAction::Close) => {}
                     Some(BlurAction::Blur) => {
                         let step = Step::Blur { config: Box::new(form.config.clone()), rife_card: self.settings.blur_card };
-                        self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Blur);
+                        let ticket = self.run_on(ctx, file.clone(), form.part.clone(), vec![step], Then::Blur);
+                        form.follow(ticket, form.config.clone());
+                        return false;
+                    }
+                    Some(BlurAction::Stop) => {
+                        form.ticket().into_iter().for_each(|ticket| self.jobs.stop(ticket));
+                        return false;
                     }
                 }
             }
@@ -574,7 +671,7 @@ impl Player {
                     self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Upscale);
                 }
             },
-            Panel::Vertical(form, file) => match panels::vertical(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, self.tools.get()) {
+            Panel::Vertical(form, file) => match panels::vertical(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, &mut self.cinema) {
                 None => return false,
                 Some(VerticalAction::Cancel) => {}
                 Some(VerticalAction::Crop) => {
@@ -615,6 +712,10 @@ impl Player {
                 match panels::volume(ui, form) {
                     None => return false,
                     Some(VolumeAction::Hear) => {
+                        self.tune(file, form.levels());
+                        return false;
+                    }
+                    Some(VolumeAction::Set) => {
                         self.set_levels(file, form.levels());
                         return false;
                     }
@@ -624,6 +725,19 @@ impl Player {
                     }
                     Some(VolumeAction::Close) => {}
                 }
+            }
+            Panel::Look(form) => {
+                if !self.is_open(&form.source) {
+                    return true;
+                }
+                let mut look = self.settings.subtitles.clone();
+                let done = panels::look(ui, form, &mut look, &mut self.cinema, ui.ctx().content_rect().size());
+                if look != self.settings.subtitles {
+                    self.cinema.set_look(&look);
+                    self.transport.mpv.set_look(&look);
+                    self.settings.subtitles = look;
+                }
+                return done;
             }
             Panel::Uploads => {
                 match panels::shared(ui, &self.shared, &self.settings.catbox_userhash, upload::now()) {
@@ -639,7 +753,12 @@ impl Player {
             Panel::Settings => {
                 let missing = self.tools.get().is_some_and(|t| t.ffmpeg.is_none() || t.ffprobe.is_none());
                 let together = self.settings.hear_all;
+                let menu = (self.settings.menu_size, self.settings.menu_follows);
                 let chosen = panels::settings(ui, &mut self.settings, missing);
+                if (self.settings.menu_size, self.settings.menu_follows) != menu {
+                    self.sampled = ui.input(|i| i.time) + super::menu::SAMPLED;
+                    ctx.request_repaint();
+                }
                 if self.settings.hear_all != together {
                     self.hear_all(!together);
                 }
@@ -648,8 +767,11 @@ impl Player {
                     Some(SettingsAction::Shortcuts) => *panel = Panel::Shortcuts,
                     Some(SettingsAction::Folder) => self.pick_clip_folder(ctx),
                     // a player under test keeps to its own window
-                    Some(SettingsAction::WindowsSettings) if cfg!(feature = "robot") => self.tell("Opened"),
-                    Some(SettingsAction::WindowsSettings) => shell::open_default_apps(),
+                    Some(SettingsAction::Default) if cfg!(all(windows, feature = "robot")) => self.tell("Opened"),
+                    #[cfg(windows)]
+                    Some(SettingsAction::Default) => shell::open_default_apps(),
+                    #[cfg(not(windows))]
+                    Some(SettingsAction::Default) => self.ask(ctx, "Setting", || super::files::Answer::Default(shell::become_default())),
                     None => {}
                 }
                 return false;
@@ -701,7 +823,7 @@ impl Player {
     }
 
     /// Do it to the clip, or to the part of it that is marked: that is cut out first.
-    fn run_on(&mut self, ctx: &Context, file: PathBuf, part: Option<CutOptions>, steps: Vec<Step>, then: Then) {
+    fn run_on(&mut self, ctx: &Context, file: PathBuf, part: Option<CutOptions>, steps: Vec<Step>, then: Then) -> u64 {
         match part {
             Some(cut) => self.run(ctx, None, [Step::Cut(cut)].into_iter().chain(steps).collect(), then),
             None => self.run(ctx, Some(file), steps, then),

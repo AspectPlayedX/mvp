@@ -1,5 +1,5 @@
-//! When the controls are up. The pointer brings all of them; a key only the part it changes. They leave quickly, also
-//! from a paused picture, which can only be looked at without them.
+//! When the controls are up. The pointer brings all of them, playing and jumping by key the control row, and a change of
+//! the volume by key only that. They leave quickly, also from a paused picture, which can only be looked at without them.
 
 use eframe::egui::Pos2;
 
@@ -99,7 +99,7 @@ impl Wake {
 
     pub fn up(&self, now: f64, why: Reasons) -> Up {
         let all = why.busy || now < self.all;
-        Up { title: all, row: all || why.trimming || now < self.row, volume: all || now < self.volume }
+        Up { title: all, row: all || why.trimming || now < self.row, volume: all || now < self.row || now < self.volume }
     }
 
     /// Seconds until something leaves by itself.
@@ -142,7 +142,7 @@ mod tests {
         w.show_volume(1.0);
         assert_eq!(w.up(1.5, PLAYING_ON), Up { volume: true, ..Default::default() });
         w.show_row(2.0);
-        assert_eq!(w.up(2.5, PLAYING_ON), Up { row: true, ..Default::default() });
+        assert_eq!(w.up(2.5, PLAYING_ON), Up { row: true, volume: true, ..Default::default() }, "which the volume is a part of");
         assert_eq!(w.up(3.0, PLAYING_ON), Up::default());
     }
 

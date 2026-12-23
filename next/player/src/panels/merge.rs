@@ -104,10 +104,10 @@ impl MergeForm {
                 }
                 theme::tip(theme::icon_button(ui, rect, id.with(name), name, icon), name, "").clicked()
             };
-            if button(ui, 0, "Move up", i > 0, icons::chevron_up) {
+            if button(ui, 0, "Move Up", i > 0, icons::chevron_up) {
                 goes = Some((i, i - 1));
             }
-            if button(ui, 1, "Move down", i + 1 < count, icons::chevron) {
+            if button(ui, 1, "Move Down", i + 1 < count, icons::chevron) {
                 goes = Some((i, i + 1));
             }
             if button(ui, 2, "Remove", true, icons::close) {
@@ -147,12 +147,12 @@ pub fn merge<'a>(ui: &mut Ui, form: &mut MergeForm, known: impl Fn(&Path) -> Kno
     };
     let problem = |piece: &Piece| picture_problem(known(&piece.source)).map(|(says, _)| says);
     let count = match form.pieces.len() {
-        1 => "1 clip".to_owned(),
-        n => format!("{n} clips"),
+        1 => "1 Clip".to_owned(),
+        n => format!("{n} Clips"),
     };
     let pressed = page(ui, "Merge", Some((&count, "", T2)), |ui| {
         form.list(ui, length, |piece| problem(piece).is_some());
-        row(ui, "File name", COLUMN, |ui| form.edited |= name_field(ui, &mut form.name, ".mp4", &mut form.fresh));
+        row(ui, "File Name", COLUMN, |ui| form.edited |= name_field(ui, &mut form.name, ".mp4", &mut form.fresh));
         encoder_row(ui, &mut settings.hardware, CodecKey::H264, encoders, None);
 
         let pieces = &form.pieces;
@@ -160,8 +160,8 @@ pub fn merge<'a>(ui: &mut Ui, form: &mut MergeForm, known: impl Fn(&Path) -> Kno
         let infos: Option<Vec<&MediaInfo>> = pieces.iter().map(|(_, piece)| known(&piece.source)?.as_ref().ok().map(|facts| &facts.info)).collect();
         let long: Option<f64> = pieces.iter().map(|(_, piece)| length(piece)).sum();
         let error = match (pieces.len(), wrong, name_problem(&form.name)) {
-            (0 | 1, ..) => Some(Outcome::new("Add another clip", "")),
-            (n, ..) if n > MOST_PARTS => Some(Outcome::error(format!("{MOST_PARTS} clips at most"), "")),
+            (0 | 1, ..) => Some(Outcome::new("Add Another Clip", "")),
+            (n, ..) if n > MOST_PARTS => Some(Outcome::error(format!("{MOST_PARTS} Clips At Most"), "")),
             (_, Some((says, file)), _) => Some(Outcome::error(says, file)),
             (.., Some((says, detail))) => Some(Outcome::error(says, detail)),
             _ => None,
@@ -170,8 +170,8 @@ pub fn merge<'a>(ui: &mut Ui, form: &mut MergeForm, known: impl Fn(&Path) -> Kno
         let outcome = error.unwrap_or_else(|| match infos.and_then(|infos| recoder::merged(&infos)) {
             None => Outcome::UNKNOWN,
             Some((width, height, fps, barred)) => {
-                let outcome = Outcome::new(format!("{} · {width} × {height}", long.map_or("Length unknown".into(), length_text)), format!("{} fps", fps.round()));
-                if barred { outcome.warn("Black bars where shapes differ") } else { outcome }
+                let outcome = Outcome::new(format!("{} · {width} × {height}", long.map_or("Length Unknown".into(), length_text)), format!("{} FPS", fps.round()));
+                if barred { outcome.warn("Black Bars Where Shapes Differ") } else { outcome }
             }
         });
         Foot { enabled: possible, ..Foot::new("Merge", outcome) }

@@ -44,13 +44,13 @@ fn known_as(lines: u32) -> &'static str {
 
 fn looks(scaler: Scaler) -> &'static str {
     match scaler {
-        Scaler::Point => "Exact pixels",
+        Scaler::Point => "Exact Pixels",
         Scaler::Lanczos => "Sharp",
-        Scaler::Spline36 => "Sharp, less ringing",
+        Scaler::Spline36 => "Sharp, Less Ringing",
         Scaler::Bicubic => "Smooth",
         Scaler::Bilinear => "Softest",
-        Scaler::Hqx | Scaler::Xbr => "Pixel art",
-        Scaler::Fsrcnnx => "Neural network",
+        Scaler::Hqx | Scaler::Xbr => "Pixel Art",
+        Scaler::Fsrcnnx => "Neural Network",
     }
 }
 
@@ -61,9 +61,9 @@ pub fn upscale(ui: &mut Ui, form: &mut UpscaleForm, known: Known, settings: &mut
     if form.download.poll() {
         form.has_shader = shader::is_here();
     }
-    let after = video.map(|v| format!(" · {}p · {} fps", v.width.min(v.height), v.fps.round())).unwrap_or_default();
+    let after = video.map(|v| format!(" · {}p · {} FPS", v.width.min(v.height), v.fps.round())).unwrap_or_default();
     let (name, after, color) = about(&form.source, form.part.as_ref(), after);
-    let pressed = page(ui, "CTT upscale", Some((&name, &after, color)), |ui| {
+    let pressed = page(ui, "CTT Upscale", Some((&name, &after, color)), |ui| {
         let lines = settings.upscale_lines;
         row(ui, "Resolution", COLUMN, |ui| {
             pick(ui, "Resolution", &format!("{lines}p"), known_as(lines), |ui| {
@@ -94,7 +94,7 @@ pub fn upscale(ui: &mut Ui, form: &mut UpscaleForm, known: Known, settings: &mut
                 Later::Coming(_) => fact(ui, Some(("Downloading", ""))),
                 tried => {
                     let failed = tried.get().and_then(|result| result.as_ref().err()).cloned();
-                    if theme::tip(theme::secondary(ui, "Download from GitHub"), "igv/FSRCNN-TensorFlow", "").clicked() {
+                    if theme::tip(theme::secondary(ui, "Download From GitHub"), "igv/FSRCNN-TensorFlow", "").clicked() {
                         form.download = Later::default();
                         form.download.ask(ui.ctx(), shader::download);
                     }
@@ -112,15 +112,15 @@ pub fn upscale(ui: &mut Ui, form: &mut UpscaleForm, known: Known, settings: &mut
         let outcome = match (problem, size) {
             (Some((says, detail)), _) => Outcome::error(says, detail),
             (_, None) => Outcome::UNKNOWN,
-            (_, Some((None, v))) => Outcome::error(format!("Already {}p", v.width.min(v.height)), "Pick a higher resolution"),
+            (_, Some((None, v))) => Outcome::error(format!("Already {}p", v.width.min(v.height)), "Pick A Higher Resolution"),
             (_, Some((Some((width, height)), v))) => {
-                let outcome = Outcome::new(format!("{width} × {height} · {} fps", v.fps.round()), "Higher bitrate on YouTube");
+                let outcome = Outcome::new(format!("{width} × {height} · {} FPS", v.fps.round()), "Higher Bitrate On YouTube");
                 match () {
-                    _ if missing => outcome.warn("FSRCNNX needs its shader"),
-                    _ if v.fps > 60.5 => outcome.warn("YouTube caps at 60 fps"),
+                    _ if missing => outcome.warn("FSRCNNX Needs Its Shader"),
+                    _ if v.fps > 60.5 => outcome.warn("YouTube Caps At 60 FPS"),
                     // NVENC and the like go no further in H.264
                     _ if width.max(height) > 4096 && settings.upscale_gpu && settings.upscale_codec == CodecKey::H264 => {
-                        outcome.warn("H.264 this size encodes on the CPU")
+                        outcome.warn("H.264 This Size Encodes On The CPU")
                     }
                     _ => outcome,
                 }

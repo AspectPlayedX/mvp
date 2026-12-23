@@ -4,6 +4,7 @@
 //! anything in the meantime, both would sit still until the 200 ms are over. So it only sends commands, never waits for
 //! one, and reads the state that a thread of its own keeps up to date from what mpv reports.
 
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::subtitles::Look;
 use crate::ffi::{self, cstr, with_args, Handle, OpenGlFbo, OpenGlInitParams, RenderContext, RenderParam};
 
 /// How many times over a looped clip is queued.
@@ -23,44 +25,122 @@ const LAPS: usize = 1000;
 /// Marks the reply to a seek, to hear about one mpv refused.
 const SEEK_REPLY: u64 = 1;
 
-// OpenGL function lookup for mpv's renderer. eframe uses WGL on Windows, where core 1.1 functions only come from
-// opengl32.dll and everything newer only from wglGetProcAddress.
-#[link(name = "opengl32", kind = "raw-dylib")]
-extern "system" {
-    fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
-}
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn LoadLibraryExA(name: *const c_char, reserved: *mut c_void, flags: u32) -> *mut c_void;
-    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-}
+#[cfg(windows)]
+mod system {
+    use super::*;
 
-extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
-    unsafe {
-        let p = wglGetProcAddress(name);
-        // wglGetProcAddress signals failure with 0, 1, 2, 3 or -1
-        if !matches!(p as isize, -1..=3) {
-            return p;
+    // OpenGL function lookup for mpv's renderer. eframe uses WGL on Windows, where core 1.1 functions only come from
+    // opengl32.dll and everything newer only from wglGetProcAddress.
+    #[link(name = "opengl32", kind = "raw-dylib")]
+    extern "system" {
+        fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
+    }
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn LoadLibraryExA(name: *const c_char, reserved: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    pub extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+        unsafe {
+            let p = wglGetProcAddress(name);
+            // wglGetProcAddress signals failure with 0, 1, 2, 3 or -1
+            if !matches!(p as isize, -1..=3) {
+                return p;
+            }
+            GetProcAddress(GetModuleHandleA(c"opengl32.dll".as_ptr()), name)
         }
-        GetProcAddress(GetModuleHandleA(c"opengl32.dll".as_ptr()), name)
+    }
+
+    /// The renderer finds the graphics card by itself.
+    pub fn screen() -> Option<RenderParam> {
+        None
+    }
+
+    pub fn cuda_init() -> *mut c_void {
+        const SYSTEM32: u32 = 0x800;
+        unsafe {
+            let library = LoadLibraryExA(c"nvcuda.dll".as_ptr(), ptr::null_mut(), SYSTEM32);
+            if library.is_null() { library } else { GetProcAddress(library, c"cuInit".as_ptr()) }
+        }
     }
 }
+
+#[cfg(not(windows))]
+mod system {
+    use super::*;
+    use eframe::glow::HasContext;
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+    type Lookup = dyn Fn(&CStr) -> *const c_void + Send + Sync;
+
+    struct Screen {
+        /// what eframe looks OpenGL's functions up with
+        lookup: Option<Arc<Lookup>>,
+        /// the line to the X server or the Wayland desktop, and which of them it is
+        line: usize,
+        kind: c_int,
+        /// there is no graphics card, as in a virtual machine: the processor draws
+        slow: bool,
+    }
+
+    static SCREEN: OnceLock<Screen> = OnceLock::new();
+
+    /// Once, before the renderer is made.
+    pub fn set_screen(cc: &eframe::CreationContext<'_>) {
+        let (kind, line) = match cc.display_handle().map(|h| h.as_raw()) {
+            Ok(RawDisplayHandle::Xlib(x)) => (ffi::RENDER_PARAM_X11_DISPLAY, x.display.map_or(0, |d| d.as_ptr() as usize)),
+            Ok(RawDisplayHandle::Wayland(w)) => (ffi::RENDER_PARAM_WL_DISPLAY, w.display.as_ptr() as usize),
+            _ => (0, 0),
+        };
+        // SAFETY: eframe has made its context the current one
+        let slow = cc.gl.as_ref().is_some_and(|gl| {
+            let name = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+            ["llvmpipe", "softpipe", "swrast", "SWR"].iter().any(|slow| name.contains(slow))
+        });
+        let _ = SCREEN.set(Screen { lookup: cc.get_proc_address.clone(), line, kind, slow });
+    }
+
+    /// Mesa's processor renderer draws nothing at all at random when mpv scales in its better ways, and is ten times quicker
+    /// without them.
+    pub fn is_slow() -> bool {
+        SCREEN.get().is_some_and(|screen| screen.slow)
+    }
+
+    pub extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
+        let lookup = SCREEN.get().and_then(|screen| screen.lookup.as_ref());
+        // SAFETY: mpv asks by names that end with a zero
+        lookup.map_or(ptr::null_mut(), |lookup| lookup(unsafe { CStr::from_ptr(name) }).cast_mut())
+    }
+
+    /// Without this Intel's and AMD's decoders can't pass their pictures on inside the graphics card. Where a Wayland desktop
+    /// shares no memory they can't either, and the library that tries to (libva) breaks down over it.
+    pub fn screen() -> Option<RenderParam> {
+        let usable = |screen: &&Screen| screen.line != 0 && (screen.kind != ffi::RENDER_PARAM_WL_DISPLAY || crate::outputs::share_memory());
+        let screen = SCREEN.get().filter(usable)?;
+        Some(RenderParam { kind: screen.kind, data: screen.line as *mut c_void })
+    }
+
+    pub fn cuda_init() -> *mut c_void {
+        unsafe {
+            let library = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_LAZY);
+            if library.is_null() { library } else { libc::dlsym(library, c"cuInit".as_ptr()) }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub use system::set_screen;
 
 /// NVIDIA's decoder takes some 30 ms to wake up, once per process. mpv would do that on the window's thread, just before the
 /// first picture. Without such a card nothing happens.
 fn wake_decoder() {
-    const SYSTEM32: u32 = 0x800;
-    unsafe {
-        let library = LoadLibraryExA(c"nvcuda.dll".as_ptr(), ptr::null_mut(), SYSTEM32);
-        if library.is_null() {
-            return;
-        }
-        let init = GetProcAddress(library, c"cuInit".as_ptr());
-        if !init.is_null() {
-            let init: extern "system" fn(u32) -> c_int = std::mem::transmute(init);
-            init(0);
-        }
+    let init = system::cuda_init();
+    if !init.is_null() {
+        // SAFETY: that is what it looks like in NVIDIA's manual
+        let init: extern "system" fn(u32) -> c_int = unsafe { std::mem::transmute(init) };
+        init(0);
     }
 }
 
@@ -99,6 +179,20 @@ pub struct Track {
     pub title: String,
     pub language: String,
     pub selected: bool,
+    pub flags: Flags,
+    /// the file it comes from, if that isn't the clip's own
+    pub file: String,
+}
+
+/// What a file says about one of its tracks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Flags {
+    /// to be played when nothing else is chosen
+    pub default: bool,
+    /// in the language it was made in
+    pub original: bool,
+    /// in the language that the picture is said to be in
+    pub of_picture: bool,
 }
 
 /// Playback as mpv last reported it, in the clip's own time however often it has looped.
@@ -182,6 +276,8 @@ struct Reported {
     idle: bool,
     /// the audio tracks chosen for the file that is being opened, empty when the choice was left to mpv
     heard: Vec<i64>,
+    /// what mpv was last told about the sound (see `mix`)
+    mixed: [(&'static str, String); 3],
     /// there is a window to show pictures in
     window: bool,
 }
@@ -206,6 +302,7 @@ impl Default for Reported {
             looped: false,
             idle: true,
             heard: Vec::new(),
+            mixed: mix(&[]),
             window: false,
         }
     }
@@ -258,6 +355,15 @@ fn can_be_queued(path: &Path) -> bool {
     thread::Builder::new().name("look beside".into()).spawn(look).is_ok() && answer.recv_timeout(Duration::from_millis(250)).unwrap_or(false)
 }
 
+/// A player under test makes no sound, and can be told more, as in MVP_MPV="vd-lavc-threads=2;cache=no".
+pub fn for_tests() -> Vec<(String, String)> {
+    if !cfg!(feature = "robot") {
+        return Vec::new();
+    }
+    let more = std::env::var("MVP_MPV").unwrap_or_default();
+    [("ao", "null")].into_iter().chain(more.split(';').filter_map(|option| option.split_once('='))).map(|(name, value)| (name.into(), value.into())).collect()
+}
+
 /// mpv's OpenGL renderer, shared with egui's paint callback. Freed once, on exit, while the GL context is current.
 pub struct Renderer(AtomicPtr<RenderContext>);
 
@@ -270,6 +376,22 @@ impl Renderer {
     pub fn has_new_frame(&self) -> bool {
         let ctx = self.0.load(Ordering::Acquire);
         !ctx.is_null() && unsafe { ffi::mpv_render_context_update(ctx) } & ffi::RENDER_UPDATE_FRAME != 0
+    }
+
+    /// Whether the picture after the last one that was drawn is there. When the same one is offered once more, that is
+    /// taken out of the way: mpv waits up to 200 ms for somebody to have it.
+    fn has_next_picture(&self) -> bool {
+        let ctx = self.0.load(Ordering::Acquire);
+        let mut info = ffi::FrameInfo::default();
+        let param = RenderParam::new(ffi::RENDER_PARAM_NEXT_FRAME_INFO, &raw mut info);
+        if ctx.is_null() || unsafe { ffi::mpv_render_context_get_info(ctx, param) } < 0 || info.flags & ffi::FRAME_PRESENT == 0 {
+            return false;
+        }
+        let again = info.flags & (ffi::FRAME_REDRAW | ffi::FRAME_REPEAT) != 0;
+        if again {
+            self.skip();
+        }
+        !again
     }
 
     /// Draw the current video frame over a whole framebuffer. `flip` puts the first row at the bottom, as windows want.
@@ -327,8 +449,23 @@ unsafe impl Send for Shared {}
 /// An audio track that is heard, by mpv's number, and how loud: 1 is as it was recorded.
 pub type Voice = (i64, f32);
 
-/// Says which audio tracks of a file are to be heard; none to leave it to mpv, which goes by language.
-pub type Choose = Box<dyn Fn(&Path, &[Track]) -> Vec<Voice> + Send>;
+/// What is to be heard and seen of a file as it is opened.
+#[derive(Debug, Default, PartialEq)]
+pub struct Tracks {
+    /// none to leave it to mpv, which goes by language
+    pub heard: Vec<Voice>,
+    /// mpv's number, or its words for what it is to do about subtitles
+    pub subtitles: String,
+}
+
+impl From<Vec<Voice>> for Tracks {
+    fn from(heard: Vec<Voice>) -> Tracks {
+        Tracks { heard, subtitles: "auto".into() }
+    }
+}
+
+/// Says which tracks of a file those are.
+pub type Choose = Box<dyn Fn(&Path, &[Track]) -> Tracks + Send>;
 
 /// mpv set up and running, but not yet able to show anything: that takes the window's GL context.
 /// Starting it is slow enough (its DLL is large) to be worth doing while the window is still being made.
@@ -340,18 +477,20 @@ pub struct Started {
     ctx: Arc<OnceLock<egui::Context>>,
     leaving: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
+    /// it has other names for some of how subtitles look
+    older: bool,
 }
 
 impl Started {
-    /// `first` is opened right away, looped or not, up to the point where its pictures need a window.
-    pub fn new(options: &[(&str, &str)], choose: Choose, first: Option<(PathBuf, bool)>) -> Result<Started, String> {
+    /// `first` is opened right away, from where it is to begin, looped or not, up to the point where its pictures need a window.
+    pub fn new(options: &[(&str, &str)], choose: Choose, first: Option<(PathBuf, f64, bool)>) -> Result<Started, String> {
         let handle = unsafe { ffi::mpv_create() };
         if handle.is_null() {
-            return Err("could not create mpv".into());
+            return Err("Could Not Create Mpv".into());
         }
         let (tx, events) = mpsc::channel();
         let mut started =
-            Started { handle: Shared(handle), board: Arc::default(), events, ctx: Arc::default(), leaving: Arc::default(), listener: None };
+            Started { handle: Shared(handle), board: Arc::default(), events, ctx: Arc::default(), leaving: Arc::default(), listener: None, older: false };
         for (name, value) in [
             ("vo", "libmpv"),
             ("hwdec", "auto-safe"),
@@ -371,11 +510,12 @@ impl Started {
         }
         ffi::check(unsafe { ffi::mpv_initialize(handle) }, "initialize")?;
         ffi::check(unsafe { ffi::mpv_hook_add(handle, 0, c"on_preloaded".as_ptr(), 0) }, "hook")?;
+        started.older = get_string(handle, "option-info/sub-border-style/name").is_none();
         let (shared, board, leaving, ctx) = (Shared(handle), Arc::clone(&started.board), Arc::clone(&started.leaving), Arc::clone(&started.ctx));
         let listener = thread::Builder::new().name("mpv events".into()).spawn(move || listen(shared, &board, &leaving, &tx, &ctx, &choose));
         started.listener = Some(listener.map_err(|e| e.to_string())?);
-        if let Some((path, looped)) = first {
-            load(handle, &started.board, &path, 0.0, looped);
+        if let Some((path, start, looped)) = first {
+            load(handle, &started.board, &path, start, looped);
         }
         let _ = thread::Builder::new().name("wake decoder".into()).spawn(wake_decoder);
         Ok(started)
@@ -400,13 +540,14 @@ impl Drop for Started {
 
 pub struct Mpv {
     renderer: Arc<Renderer>,
+    changes: Cell<u32>,
     core: Started,
 }
 
 impl Mpv {
     pub fn new(core: Started, ctx: &egui::Context) -> Mpv {
         core.ctx.get_or_init(|| ctx.clone());
-        Mpv { renderer: Arc::new(Renderer(AtomicPtr::new(ptr::null_mut()))), core }
+        Mpv { renderer: Arc::new(Renderer(AtomicPtr::new(ptr::null_mut()))), changes: Cell::new(0), core }
     }
 
     /// Have the pictures drawn in this window, once. It takes a tenth of a second, most of it for the graphics card's
@@ -415,10 +556,15 @@ impl Mpv {
         if !self.renderer.0.load(Ordering::Acquire).is_null() {
             return Ok(());
         }
-        let init = OpenGlInitParams { get_proc_address, get_proc_address_ctx: ptr::null_mut() };
+        #[cfg(not(windows))]
+        if system::is_slow() {
+            self.set("gpu-dumb-mode", "yes");
+        }
+        let init = OpenGlInitParams { get_proc_address: system::get_proc_address, get_proc_address_ctx: ptr::null_mut() };
         let mut params = [
             RenderParam::new(ffi::RENDER_PARAM_API_TYPE, c"opengl".as_ptr()),
             RenderParam::new(ffi::RENDER_PARAM_OPENGL_INIT_PARAMS, &raw const init),
+            system::screen().unwrap_or(RenderParam::END),
             RenderParam::END,
         ];
         let mut render = ptr::null_mut();
@@ -433,6 +579,38 @@ impl Mpv {
         Ok(())
     }
 
+    /// Goes up with everything that may make its pictures look different.
+    pub fn changes(&self) -> u32 {
+        self.changes.get()
+    }
+
+    /// Wait until the frame after the one at `before` is there to be drawn, and tell where that is. None if it takes longer.
+    pub fn await_next(&self, before: f64, most: Duration) -> Option<f64> {
+        let until = Instant::now() + most;
+        loop {
+            let at = self.state().position;
+            if (at - before).abs() > 1e-6 && self.renderer.has_next_picture() {
+                return Some(at);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Whether a frame that hasn't been drawn yet is there, or gets there in this time.
+    pub fn await_fresh(&self, most: Duration) -> bool {
+        let until = Instant::now() + most;
+        while !self.renderer.has_next_picture() {
+            if Instant::now() >= until {
+                return false;
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+        true
+    }
+
     pub fn renderer(&self) -> Arc<Renderer> {
         Arc::clone(&self.renderer)
     }
@@ -444,6 +622,7 @@ impl Mpv {
 
     /// Have mpv do something, in the order asked, without waiting for it.
     pub fn command(&self, args: &[&str]) {
+        self.changes.set(self.changes.get().wrapping_add(1));
         command(self.handle(), 0, args);
     }
 
@@ -455,16 +634,42 @@ impl Mpv {
         self.command(&["set", name, value]);
     }
 
+    /// Have subtitles look like this from now on.
+    pub fn set_look(&self, look: &Look) {
+        look.options(self.core.older).iter().for_each(|(name, value)| self.set(name, value));
+    }
+
     /// Play `path` from `start` seconds. `Event::Seeked` follows when its picture is up.
     pub fn load(&self, path: &Path, start: f64, looped: bool) {
         load(self.handle(), &self.core.board, path, start, looped);
     }
 
-    /// Have these audio tracks heard, several of them mixed together.
+    /// Have these audio tracks heard, several of them mixed together. Other tracks take a jump to where the clip is; only
+    /// other levels take a few milliseconds of sound.
     pub fn hear(&self, voices: &[Voice]) {
-        for (name, value) in mix(voices) {
-            self.set(name, &value);
+        let new = mix(voices);
+        let old = std::mem::replace(&mut self.core.board.lock().mixed, new.clone());
+        for (name, value) in new {
+            if !old.contains(&(name, value.clone())) {
+                self.set(name, &value);
+            }
         }
+    }
+
+    /// The tracks that are heard get louder or quieter, without a gap and as often as wanted. The next jump would undo it:
+    /// `hear` has to follow once the levels stand.
+    pub fn tune(&self, voices: &[Voice]) {
+        if voices.len() > MIXED {
+            return;
+        }
+        let filtered = self.core.board.lock().mixed.iter().any(|(name, value)| *name == "af" && !value.is_empty());
+        if !filtered {
+            return self.hear(voices);
+        }
+        for (id, level) in voices {
+            self.command(&["af-command", "levels", "volume", &format!("{level:.3}"), &format!("volume@t{id}")]);
+        }
+        self.command(&["af-command", "levels", "limit", ceiling(voices), "alimiter@top"]);
     }
 
     /// Wait for the first picture, for a window that is not to come up black. No longer than `most`, and not for a file that
@@ -490,7 +695,11 @@ impl Mpv {
 
     /// One frame on, from a standstill. Silent: a frame's worth of sound is a click.
     pub fn next_frame(&self) {
-        self.command(&["frame-step", "1", "mute"]);
+        let step = |args: &[&str]| with_args(args, |args| unsafe { ffi::mpv_command_async(self.handle(), 0, args) });
+        // an older mpv can't be told any of that
+        if step(&["frame-step", "1", "mute"]) < 0 {
+            step(&["frame-step"]);
+        }
     }
 
     /// One frame back, which mpv does as a jump: `Event::Seeked` follows.
@@ -614,33 +823,53 @@ fn load(handle: *mut Handle, board: &Board, path: &Path, start: f64, looped: boo
         path.to_string_lossy().into_owned()
     };
     if start > 0.0 {
-        command(handle, 0, &["loadfile", &url, "replace", "-1", &format!("start={start:.3}")]);
+        ffi::load(&url, &format!("start={start:.3}"), |args| unsafe { ffi::mpv_command_async(handle, 0, args) });
     } else {
         command(handle, 0, &["loadfile", &url]);
     }
 }
 
+/// As many tracks can be mixed by `af` below: the widest layout there is a name for has 16 channels.
+const MIXED: usize = 8;
+
+/// What is made louder must not crackle, here or in what is exported.
+fn ceiling(voices: &[Voice]) -> &'static str {
+    if voices.iter().any(|(_, level)| *level > 1.005) { "0.89" } else { "1" }
+}
+
 /// What to set in mpv for these tracks to be heard. An empty mix comes first: one that names a track the file lacks would
 /// keep it from playing.
-fn mix(voices: &[Voice]) -> [(&'static str, String); 2] {
-    let as_it_is = |level: f32| (level - 1.0).abs() < 0.005;
-    // what is made louder must not crackle, here or in what is exported
-    let tamed = if voices.iter().any(|(_, level)| *level > 1.005) { ",alimiter=limit=0.89:level=0:latency=1" } else { "" };
+///
+/// mpv opens a mix anew with every change to it, and reads the film again from the keyframe before. So the mix has no levels
+/// in it: it brings the tracks along side by side, as the channels of one sound, and a filter behind it, which can be told of
+/// other levels while it runs, makes them into what is heard.
+fn mix(voices: &[Voice]) -> [(&'static str, String); 3] {
+    let filter = |graph: String| ("af", format!("@levels:lavfi=graph=%{}%{graph}", graph.len()));
+    let tamed = format!("alimiter@top=limit={}:level=0:latency=1", ceiling(voices));
+    let each = |one: &dyn Fn(usize, i64, f32) -> String| voices.iter().enumerate().map(|(i, (id, level))| one(i, *id, *level)).collect::<String>();
+    let count = voices.len();
     match voices {
-        [] => [("lavfi-complex", String::new()), ("aid", "auto".into())],
-        [(one, level)] if as_it_is(*level) => [("lavfi-complex", String::new()), ("aid", one.to_string())],
-        [(one, level)] => [("aid", "auto".into()), ("lavfi-complex", format!("[aid{one}]volume={level:.3}{tamed}[ao]"))],
-        several => {
-            let (mut set, mut inputs) = (String::new(), String::new());
-            for (id, level) in several {
-                if as_it_is(*level) {
-                    inputs += &format!("[aid{id}]");
-                } else {
-                    set += &format!("[aid{id}]volume={level:.3}[v{id}];");
-                    inputs += &format!("[v{id}]");
-                }
-            }
-            [("aid", "auto".into()), ("lavfi-complex", format!("{set}{inputs}amix=inputs={}:normalize=0{tamed}[ao]", several.len()))]
+        [] => [("lavfi-complex", String::new()), ("aid", "auto".into()), ("af", String::new())],
+        [(one, level)] => {
+            let as_it_is = (level - 1.0).abs() < 0.005;
+            let levels = if as_it_is { ("af", String::new()) } else { filter(format!("volume@t{one}={level:.3},{tamed}")) };
+            [("lavfi-complex", String::new()), ("aid", one.to_string()), levels]
+        }
+        _ if count > MIXED => {
+            let (set, inputs) = (each(&|_, id, level| format!("[aid{id}]volume={level:.3}[v{id}];")), each(&|_, id, _| format!("[v{id}]")));
+            [("aid", "auto".into()), ("lavfi-complex", format!("{set}{inputs}amix=inputs={count}:normalize=0,{tamed}[ao]")), ("af", String::new())]
+        }
+        _ => {
+            let wide = ["quad", "5.1", "7.1"].get(count - 2).unwrap_or(&"hexadecagonal");
+            let beside = each(&|i, id, _| format!("[aid{id}]aformat=channel_layouts=stereo,pan={wide}|c{}=c0|c{}=c1[w{i}];", 2 * i, 2 * i + 1));
+            let (split, wides) = (each(&|i, _, _| format!("[s{i}]")), each(&|i, _, _| format!("[w{i}]")));
+            let apart = each(&|i, id, level| format!("[s{i}]pan=stereo|c0=c{}|c1=c{},volume@t{id}={level:.3}[v{i}];", 2 * i, 2 * i + 1));
+            let heard = each(&|i, _, _| format!("[v{i}]"));
+            [
+                ("aid", "auto".into()),
+                ("lavfi-complex", format!("{beside}{wides}amix=inputs={count}:normalize=0[ao]")),
+                filter(format!("asplit={count}{split};{apart}{heard}amix=inputs={count}:normalize=0,{tamed}")),
+            ]
         }
     }
 }
@@ -676,12 +905,27 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
         refresh();
     };
     let mut named = Named::default();
+    let has_ended = || get_string(handle, "eof-reached").as_deref() == Some("yes");
+    // An older mpv doesn't always say so when a clip has come to its end: its sound may do that a moment after the last picture.
+    // So near the end it is asked, this many times more.
+    let mut ask = 0;
+    let near_end = |r: &Reported| !r.ended && !r.looped && r.time + 3.0 > r.total;
     loop {
-        let event = unsafe { &*ffi::mpv_wait_event(handle, -1.0) };
+        let event = unsafe { &*ffi::mpv_wait_event(handle, if ask > 0 { 0.04 } else { -1.0 }) };
         if leaving.load(Ordering::Acquire) {
             return;
         }
         match event.event_id {
+            ffi::EVENT_NONE => {
+                ask = (ask - 1).max(0);
+                if has_ended() {
+                    board.lock().ended = true;
+                    refresh();
+                }
+                if board.lock().ended {
+                    ask = 0;
+                }
+            }
             ffi::EVENT_SHUTDOWN => return,
             ffi::EVENT_HOOK if !event.data.is_null() => {
                 get_ready(handle, board, leaving, choose, &mut named);
@@ -704,13 +948,14 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
             ffi::EVENT_PLAYBACK_RESTART => {
                 // mpv's own reports of these follow this event, and the playhead would hop back to where it was before
                 let time = unsafe { ffi::get_f64(handle, "time-pos") };
-                let ended = get_string(handle, "eof-reached").as_deref() == Some("yes");
+                let ended = has_ended();
                 let pictured = unsafe { ffi::get_f64(handle, "dwidth") }.is_some();
                 {
                     let mut r = board.lock();
                     r.time = time.unwrap_or(r.time);
                     r.ended = ended;
                     r.pictured |= pictured;
+                    ask = if near_end(&r) { 8 } else { 0 };
                 }
                 send(Event::Seeked);
             }
@@ -727,7 +972,7 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
                     let path = board.lock().path.clone();
                     // to mpv this is just "loading failed"
                     let gone = std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-                    send(Event::Failed(if gone { "File moved or deleted".into() } else { why(end.error) }));
+                    send(Event::Failed(if gone { "File Moved Or Deleted".into() } else { why(end.error) }));
                 }
             }
             ffi::EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
@@ -742,6 +987,9 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
                 if note(&mut board.lock(), name, property) {
                     refresh();
                 }
+                if name == "pause" && near_end(&board.lock()) {
+                    ask = 8;
+                }
                 board.changed.notify_all();
             }
             _ => {}
@@ -749,18 +997,19 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
     }
 }
 
-/// A file has been opened and nothing of it decoded yet: the moment to choose its audio tracks. Chosen any later, mpv
+/// A file has been opened and nothing of it decoded yet: the moment to choose its tracks. Chosen any later, mpv
 /// starts over with them, and the clip stutters at its beginning.
 fn get_ready(handle: *mut Handle, board: &Board, leaving: &AtomicBool, choose: &Choose, named: &mut Named) {
     let tracks = named.tracks(handle, board);
     let path = board.lock().path.clone();
-    let heard = choose(&path, &tracks);
-    let choices = mix(&heard).into_iter().chain([("sid", "auto".to_owned())]);
-    for (name, value) in choices {
+    let Tracks { heard, subtitles } = choose(&path, &tracks);
+    let mixed = mix(&heard);
+    for (name, value) in mixed.iter().cloned().chain([("sid", subtitles)]) {
         unsafe { ffi::mpv_set_property_string(handle, cstr(name).as_ptr(), cstr(&value).as_ptr()) };
     }
     let size = size(handle);
     let mut r = board.lock();
+    r.mixed = mixed;
     (r.tracks, r.heard) = (tracks.into(), heard.into_iter().map(|(id, _)| id).collect());
     r.size = size.unwrap_or(r.size);
     board.changed.notify_all();
@@ -768,7 +1017,8 @@ fn get_ready(handle: *mut Handle, board: &Board, leaving: &AtomicBool, choose: &
     let _ = board.changed.wait_timeout_while(r, Duration::from_secs(30), |r| !r.window && !leaving.load(Ordering::Acquire));
 }
 
-/// The tracks of the file last asked for. A clip queued as laps has lost their names, which say who is heard on them.
+/// The tracks of the file last asked for. A clip queued as laps has lost their names, which say who is heard on them, and
+/// their flags.
 #[derive(Default)]
 struct Named(PathBuf, Vec<Track>);
 
@@ -781,13 +1031,13 @@ impl Named {
         };
         if !looped {
             *self = Named(path, tracks.clone());
-        } else if tracks.iter().filter(|t| t.kind == Kind::Audio).count() > 1 {
+        } else if tracks.len() > 1 {
             if self.0 != path {
                 *self = Named(path.clone(), tracks_of(&path).unwrap_or_default());
             }
             for track in &mut tracks {
                 if let Some(named) = self.1.iter().find(|t| (t.kind, t.id) == (track.kind, track.id)) {
-                    (track.title, track.language) = (named.title.clone(), named.language.clone());
+                    (track.title, track.language, track.flags) = (named.title.clone(), named.language.clone(), named.flags);
                 }
             }
         }
@@ -836,9 +1086,9 @@ fn size(handle: *mut Handle) -> Option<[f64; 2]> {
 /// Why a file doesn't play, for whoever has opened it: mpv's own words are for people who know mpv.
 fn why(error: c_int) -> String {
     match error {
-        ffi::ERROR_LOADING_FAILED => "Can't read file".into(),
-        ffi::ERROR_NOTHING_TO_PLAY => "No video or audio".into(),
-        ffi::ERROR_UNKNOWN_FORMAT => "Format not supported".into(),
+        ffi::ERROR_LOADING_FAILED => "Can't Read File".into(),
+        ffi::ERROR_NOTHING_TO_PLAY => "No Video Or Audio".into(),
+        ffi::ERROR_UNKNOWN_FORMAT => "Format Not Supported".into(),
         _ => ffi::error_text(error),
     }
 }
@@ -901,6 +1151,8 @@ fn answered(r: &mut Reported, name: &str, done: bool) {
 fn tracks(handle: *mut Handle) -> Vec<Track> {
     let count = unsafe { ffi::get_f64(handle, "track-list/count") }.unwrap_or(0.0) as usize;
     let text = |i: usize, what: &str| get_string(handle, &format!("track-list/{i}/{what}")).unwrap_or_default();
+    let language = |i: usize| Some(text(i, "lang")).filter(|l| l != "und").unwrap_or_default();
+    let of_picture = (0..count.min(64)).find(|i| text(*i, "type") == "video").map(language).unwrap_or_default();
     (0..count.min(64))
         .filter_map(|i| {
             let kind = match text(i, "type").as_str() {
@@ -910,8 +1162,10 @@ fn tracks(handle: *mut Handle) -> Vec<Track> {
             };
             // recorders write MP4 files, where a track's name is another field than the title mpv looks for
             let title = Some(text(i, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| text(i, "metadata/by-key/name"));
-            let language = Some(text(i, "lang")).filter(|l| l != "und").unwrap_or_default();
-            Some(Track { kind, id: text(i, "id").parse().ok()?, title, language, selected: text(i, "selected") == "yes" })
+            let language = language(i);
+            let of_picture = !language.is_empty() && language == of_picture;
+            let flags = Flags { default: text(i, "default") == "yes", original: text(i, "original") == "yes", of_picture };
+            Some(Track { kind, id: text(i, "id").parse().ok()?, title, language, selected: text(i, "selected") == "yes", flags, file: text(i, "external-filename") })
         })
         .collect()
 }
@@ -961,7 +1215,7 @@ mod tests {
         // nothing is heard from mpv for as long as the tracks are being chosen
         let choose: Choose = Box::new(|_, _| {
             thread::sleep(Duration::from_millis(700));
-            Vec::new()
+            Vec::new().into()
         });
         let mpv = Mpv::new(Started::new(&[("ao", "null"), ("vid", "no")], choose, None).unwrap(), &egui::Context::default());
         mpv.core.board.lock().window = true;
@@ -979,13 +1233,17 @@ mod tests {
     #[test]
     fn mpv_takes_every_mix() {
         let one = |voices: &[Voice]| mix(voices).map(|(_, value)| value);
-        assert_eq!(one(&[]), ["", "auto"]);
-        assert_eq!(one(&[(2, 1.0)]), ["", "2"]);
-        assert_eq!(one(&[(2, 0.4)]), ["auto", "[aid2]volume=0.400[ao]"]);
-        assert_eq!(one(&[(1, 1.0), (2, 0.0)]), ["auto", "[aid2]volume=0.000[v2];[aid1][v2]amix=inputs=2:normalize=0[ao]"]);
+        assert_eq!(one(&[]), ["", "auto", ""]);
+        assert_eq!(one(&[(2, 1.0)]), ["", "2", ""]);
+        assert_eq!(one(&[(2, 0.4)]), ["", "2", "@levels:lavfi=graph=%54%volume@t2=0.400,alimiter@top=limit=1:level=0:latency=1"]);
+        assert!(one(&[(2, 1.4)])[2].contains("limit=0.89"));
+        // other levels, the same mix: that is what spares the picture
+        let [before, after] = [one(&[(1, 1.0), (2, 0.0)]), one(&[(1, 0.3), (2, 1.0)])];
+        assert_eq!(before[..2], after[..2]);
+        assert!(before[2] != after[2] && before[2].contains("volume@t2=0.000"), "{before:?}");
         let Some(clip) = std::env::var_os("MVP_TEST_CLIP").map(PathBuf::from) else { return };
         // it opens with one of them, and goes on with the others
-        let choose: Choose = Box::new(|_, _| vec![(1, 1.5)]);
+        let choose: Choose = Box::new(|_, _| vec![(1, 1.5)].into());
         let mpv = Mpv::new(Started::new(&[("ao", "null"), ("vid", "no")], choose, None).unwrap(), &egui::Context::default());
         mpv.core.board.lock().window = true;
         mpv.load(&clip, 0.0, false);
@@ -1002,8 +1260,17 @@ mod tests {
         for voices in [vec![(1, 0.4)], vec![(1, 1.0)], vec![(1, 2.0), (2, 0.5)], vec![(1, 1.0), (2, 1.0)], vec![(2, 0.0)]] {
             mpv.hear(&voices);
             thread::sleep(Duration::from_millis(150));
-            assert_eq!(get_string(mpv.handle(), "lavfi-complex").unwrap_or_default(), mix(&voices).into_iter().find(|(name, _)| *name == "lavfi-complex").unwrap().1);
+            let set = mix(&voices).into_iter().find(|(name, _)| *name == "lavfi-complex").unwrap().1;
+            assert_eq!(get_string(mpv.handle(), "lavfi-complex").unwrap_or_default(), set);
             plays_on(&format!("{voices:?}"));
+            // louder and quieter while it plays, and then for good
+            let other: Vec<Voice> = voices.iter().map(|(id, level)| (*id, level * 0.5 + 0.1)).collect();
+            mpv.tune(&other);
+            plays_on(&format!("{voices:?} on the way to {other:?}"));
+            mpv.hear(&other);
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(get_string(mpv.handle(), "lavfi-complex").unwrap_or_default(), set, "the mix stays as it is");
+            plays_on(&format!("{other:?}"));
         }
     }
 
@@ -1013,7 +1280,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("mvp-next-added-{}.srt", std::process::id()));
         std::fs::write(&file, "1\n00:00:00,000 --> 00:00:09,000\nHello\n").unwrap();
         let options = [("ao", "null"), ("vid", "no"), ("pause", "yes")];
-        let mpv = Mpv::new(Started::new(&options, Box::new(|_, _| Vec::new()), None).unwrap(), &egui::Context::default());
+        let mpv = Mpv::new(Started::new(&options, Box::new(|_, _| Vec::new().into()), None).unwrap(), &egui::Context::default());
         mpv.core.board.lock().window = true;
         mpv.load(&clip, 0.0, false);
         let until = |what: &str, there: &dyn Fn() -> bool| {

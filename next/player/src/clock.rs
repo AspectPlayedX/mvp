@@ -2,11 +2,6 @@
 
 use std::time::SystemTime;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Detail {
     Seconds,
@@ -30,7 +25,12 @@ pub fn clock(seconds: f64, detail: Detail) -> String {
 }
 
 /// 21:23, or 9:23 PM where Windows is set to that.
+#[cfg(windows)]
 pub fn time_of_day(at: SystemTime) -> String {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     // Windows counts tenths of a microsecond from the year 1601
     let since = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 / 100) + 116_444_736_000_000_000;
     let file = FILETIME { dwLowDateTime: since as u32, dwHighDateTime: (since >> 32) as u32 };
@@ -42,6 +42,44 @@ pub fn time_of_day(at: SystemTime) -> String {
     };
     // it counts the zero at the end as well
     String::from_utf16_lossy(&text[..(written.max(1) - 1) as usize])
+}
+
+/// By the clock on the wall.
+#[cfg(not(windows))]
+pub fn local(at: SystemTime) -> libc::tm {
+    let seconds = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+    // SAFETY: numbers and a pointer nobody looks at, which may all be zero
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&seconds, &mut local) };
+    local
+}
+
+/// 21:23, or 9:23 PM where the language is one that counts to twelve.
+#[cfg(not(windows))]
+pub fn time_of_day(at: SystemTime) -> String {
+    use std::sync::OnceLock;
+    static TO_TWELVE: OnceLock<bool> = OnceLock::new();
+    let to_twelve = *TO_TWELVE.get_or_init(|| unsafe {
+        // of its own, because mpv only works with the plain one for the whole process
+        let language = libc::newlocale(libc::LC_TIME_MASK, c"".as_ptr(), std::ptr::null_mut());
+        if language.is_null() {
+            return false;
+        }
+        let form = std::ffi::CStr::from_ptr(libc::nl_langinfo_l(libc::T_FMT, language)).to_string_lossy().into_owned();
+        libc::freelocale(language);
+        ["%r", "%I", "%l", "%p"].iter().any(|part| form.contains(part))
+    });
+    let local = local(at);
+    in_words(local.tm_hour, local.tm_min, to_twelve)
+}
+
+#[cfg(not(windows))]
+fn in_words(hour: i32, minute: i32, to_twelve: bool) -> String {
+    if to_twelve {
+        format!("{}:{minute:02} {}", (hour + 11) % 12 + 1, if hour < 12 { "AM" } else { "PM" })
+    } else {
+        format!("{hour:02}:{minute:02}")
+    }
 }
 
 /// 6.0 s, or 1:05 from a minute on
@@ -76,6 +114,13 @@ mod tests {
         assert!(one.contains(|c: char| c.is_ascii_digit()) && one.chars().count() >= 4, "{one}");
         assert_ne!(one, next);
         assert_eq!(at(86_400), one, "a day later");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn noon_and_midnight_are_twelve() {
+        assert_eq!([(0, 5), (9, 23), (12, 0), (21, 23)].map(|(h, m)| in_words(h, m, true)), ["12:05 AM", "9:23 AM", "12:00 PM", "9:23 PM"]);
+        assert_eq!([(0, 5), (21, 23)].map(|(h, m)| in_words(h, m, false)), ["00:05", "21:23"]);
     }
 
     #[test]

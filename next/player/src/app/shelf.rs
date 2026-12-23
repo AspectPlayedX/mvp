@@ -247,7 +247,7 @@ fn folder_tile(ui: &mut Ui, rect: Rect, dir: &Dir, first: bool, lit: bool, over:
     let (name, inside) = (dir_name(&dir.path), dir.inside.map(told).unwrap_or_default());
     let response = ui.interact(rect, eframe::egui::Id::unique(("folder", &dir.path)), Sense::click());
     let reached = reach(ui, &response, rect, first);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, {}{inside}", if dir.hidden { "hidden, " } else { "" })));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, {}{inside}", if dir.hidden { "Hidden, " } else { "" })));
     let p = ui.painter();
     p.rect_filled(rect, 6.0, theme::RAISED);
     p.rect_filled(rect, 6.0, theme::veiled(ui, &response, if lit { 8.0 } else { 0.0 }, 8.0, 12.0));
@@ -289,8 +289,8 @@ pub fn some(n: usize, one: &str) -> String {
 fn told(inside: [usize; 2]) -> String {
     match inside {
         [0, 0] => "Empty".into(),
-        [0, folders] => some(folders, "folder"),
-        [clips, _] => some(clips, "clip"),
+        [0, folders] => some(folders, "Folder"),
+        [clips, _] => some(clips, "Clip"),
     }
 }
 
@@ -339,6 +339,6 @@ mod tests {
 
     #[test]
     fn a_folder_says_what_is_in_it() {
-        assert_eq!([told([0, 0]), told([1, 4]), told([12, 0]), told([0, 1])], ["Empty", "1 clip", "12 clips", "1 folder"]);
+        assert_eq!([told([0, 0]), told([1, 4]), told([12, 0]), told([0, 1])], ["Empty", "1 Clip", "12 Clips", "1 Folder"]);
     }
 }

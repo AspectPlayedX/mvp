@@ -37,22 +37,26 @@ pub struct Reel {
     high: bool,
     /// more than eight bits per colour
     deep: bool,
+    /// as in `MediaInfo`
+    lead: f64,
 }
 
 /// How the graphics card is asked, best first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
     Cuda,
-    Direct3d,
+    /// every other card's: Direct3D, or VA-API on Linux
+    System,
 }
 
 impl Way {
-    pub const ALL: [Way; 2] = [Way::Cuda, Way::Direct3d];
+    pub const ALL: [Way; 2] = [Way::Cuda, Way::System];
 
     fn device(self) -> [&'static str; 4] {
         match self {
             Way::Cuda => ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-            Way::Direct3d => ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"],
+            Way::System if cfg!(windows) => ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"],
+            Way::System => ["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"],
         }
     }
 }
@@ -88,7 +92,7 @@ impl Reel {
         let w = FIT[0].min(FIT[1] * shape);
         let even = |n: f64| ((n / 2.0).round() as u32 * 2).max(16);
         let size = [even(w), even(w / shape)];
-        Some(Reel { path: info.path.clone(), each, count, size, rotation: video.rotation, parts, colour: video.colour.clone(), high: video.height.max(video.width) > 1024, deep: video.ten_bit() })
+        Some(Reel { path: info.path.clone(), each, count, size, rotation: video.rotation, parts, colour: video.colour.clone(), high: video.height.max(video.width) > 1024, deep: video.ten_bit(), lead: info.lead })
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -151,7 +155,7 @@ impl Reel {
         let filter = format!("fps=1000/{}:start_time={begin:.6},hwdownload,format={stored},scale={w}:{h}:flags=fast_bilinear,format=nv12{turn}", self.each);
         let mut arguments: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-noautorotate", "-noaccurate_seek"].map(String::from).to_vec();
         arguments.extend(way.device().map(String::from));
-        arguments.extend(["-ss".into(), format!("{seek:.6}"), "-i".into(), self.path.to_string_lossy().into_owned()]);
+        arguments.extend(["-ss".into(), format!("{:.6}", seek + self.lead), "-i".into(), self.path.to_string_lossy().into_owned()]);
         arguments.extend(["-map", "0:v:0", "-vf", &filter, "-frames:v", &pictures.len().to_string(), "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"].map(String::from));
         arguments
     }
@@ -176,7 +180,7 @@ impl Reel {
             return Err(CANCELLED.into());
         }
         // the last ones may be missing: a clip can claim to be longer than its picture
-        if code == Some(0) { Ok(()) } else { Err("No pictures".into()) }
+        if code == Some(0) { Ok(()) } else { Err("No Pictures".into()) }
     }
 
     /// A picture as red, green and blue, in rows from the top.

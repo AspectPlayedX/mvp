@@ -1,8 +1,10 @@
-//! What the player remembers between runs: `key=value` lines in %APPDATA%\Mvp Next\settings.txt, to be read and mended
-//! by hand. The first run starts from the original player's settings and uploads, whose files are only ever read.
+//! What the player remembers between runs: `key=value` lines in settings.txt in %APPDATA%\Mvp Next, or on Linux in
+//! ~/.config/mvp-next, to be read and mended by hand. The first run starts from the original player's settings and uploads, whose
+//! files are only ever read.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -11,6 +13,7 @@ use std::time::Duration;
 use recoder::{CodecKey, Container, Scaler};
 
 use crate::folder::Sort;
+use crate::subtitles::Look;
 use crate::upload::{self, Expiry, Host, Shared};
 
 /// The sizes Fit for Discord aims under, in MB.
@@ -18,6 +21,9 @@ pub const FIT_MB: [u64; 3] = [20, 50, 100];
 
 /// What there is to upscale to: 1440p, 4K, 5K and 8K.
 pub const UPSCALE_LINES: [u32; 4] = [1440, 2160, 2880, 4320];
+
+/// How large the right-click menus can be, in percent.
+pub const MENU_SIZES: RangeInclusive<f64> = 50.0..=200.0;
 
 /// Not `Debug`: the userhash has no business in a log.
 #[derive(Clone, PartialEq)]
@@ -77,6 +83,9 @@ pub struct Settings {
 
     /// see-through menus and dialogs, or solid ones
     pub glass: bool,
+    /// one of `MENU_SIZES`, and whether it grows and shrinks with the window as well
+    pub menu_size: f64,
+    pub menu_follows: bool,
     /// light from the picture on the black bars
     pub ambient: bool,
     pub movable_dialogs: bool,
@@ -93,6 +102,7 @@ pub struct Settings {
     pub show_hidden: bool,
     /// the seek bar rises where the clip is loud
     pub spectrograph: bool,
+    pub subtitles: Look,
 
     /// lines this version makes nothing of, handed back as they came
     pub unknown: Vec<String>,
@@ -129,6 +139,8 @@ impl Default for Settings {
             window: String::new(),
             last_folder: String::new(),
             glass: true,
+            menu_size: 100.0,
+            menu_follows: true,
             ambient: true,
             movable_dialogs: false,
             recent: true,
@@ -138,6 +150,7 @@ impl Default for Settings {
             sort_back: false,
             show_hidden: false,
             spectrograph: true,
+            subtitles: Look::default(),
             unknown: Vec::new(),
         }
     }
@@ -209,6 +222,11 @@ impl Settings {
                 "window" => s.window = value.into(),
                 "last_folder" => s.last_folder = value.into(),
                 "glass" => s.glass = flag(s.glass),
+                "menu_size" => {
+                    let size = value.trim_end_matches('%').trim_end().parse().ok().filter(|v: &f64| v.is_finite());
+                    s.menu_size = size.map_or(s.menu_size, |v| v.round().clamp(*MENU_SIZES.start(), *MENU_SIZES.end()));
+                }
+                "menu_follows" => s.menu_follows = flag(s.menu_follows),
                 "ambient" => s.ambient = flag(s.ambient),
                 "movable_dialogs" => s.movable_dialogs = flag(s.movable_dialogs),
                 "recent" => s.recent = flag(s.recent),
@@ -218,6 +236,7 @@ impl Settings {
                 "sort_back" => s.sort_back = flag(s.sort_back),
                 "show_hidden" => s.show_hidden = flag(s.show_hidden),
                 "spectrograph" => s.spectrograph = flag(s.spectrograph),
+                _ if key.starts_with("sub_") && s.subtitles.read(key, value) => {}
                 _ => s.unknown.push(line.into()),
             }
         }
@@ -269,6 +288,8 @@ impl Settings {
             format!("window={}", self.window.replace(['\r', '\n'], " ")),
             format!("last_folder={}", self.last_folder),
             format!("glass={}", self.glass),
+            format!("menu_size={}", self.menu_size),
+            format!("menu_follows={}", self.menu_follows),
             format!("ambient={}", self.ambient),
             format!("movable_dialogs={}", self.movable_dialogs),
             format!("recent={}", self.recent),
@@ -279,6 +300,7 @@ impl Settings {
             format!("show_hidden={}", self.show_hidden),
             format!("spectrograph={}", self.spectrograph),
         ];
+        lines.extend(self.subtitles.lines());
         lines.extend(self.unknown.iter().cloned());
         lines.join("\n") + "\n"
     }
@@ -309,10 +331,21 @@ pub fn save_uploads(list: &[Shared]) -> bool {
 
 /// Where the player keeps what is its own.
 pub fn folder() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|data| Path::new(&data).join(OWN))
+    data().map(|data| data.join(OWN))
 }
 
-const OWN: &str = "Mvp Next";
+/// Where all programs keep such things.
+#[cfg(windows)]
+fn data() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn data() -> Option<PathBuf> {
+    crate::shell::own_folder("XDG_CONFIG_HOME", ".config")
+}
+
+const OWN: &str = if cfg!(windows) { "Mvp Next" } else { "mvp-next" };
 const SETTINGS: &str = "settings.txt";
 const UPLOADS: &str = "shared.txt";
 
@@ -328,14 +361,14 @@ struct Files {
 }
 
 impl Files {
-    /// `data` is what %APPDATA% stands for.
+    /// `data`: where all programs keep such things
     fn new(data: &Path) -> Files {
         Files { own: data.join(OWN), original: data.join("Mpv"), unread: false, seen: Vec::new() }
     }
 
     fn of_user() -> Option<MutexGuard<'static, Files>> {
         static FILES: OnceLock<Option<Mutex<Files>>> = OnceLock::new();
-        let files = FILES.get_or_init(|| std::env::var_os("APPDATA").map(|data| Mutex::new(Files::new(Path::new(&data)))));
+        let files = FILES.get_or_init(|| data().map(|data| Mutex::new(Files::new(&data))));
         files.as_ref().map(|f| f.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
@@ -457,10 +490,9 @@ fn pause() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// An %APPDATA% to play with, gone again at the end.
+    /// A place for settings to play with, gone again at the end.
     struct Trial(PathBuf);
 
     impl Trial {
@@ -468,7 +500,7 @@ mod tests {
             static COUNT: AtomicU32 = AtomicU32::new(0);
             let n = COUNT.fetch_add(1, Ordering::Relaxed);
             let folder = std::env::temp_dir().join(format!("mvp-next-settings-{}-{n}", std::process::id()));
-            for player in ["Mpv", "Mvp Next"] {
+            for player in ["Mpv", OWN] {
                 fs::create_dir_all(folder.join(player)).unwrap();
             }
             Trial(folder)
@@ -483,7 +515,7 @@ mod tests {
         }
 
         fn own(&self, file: &str) -> PathBuf {
-            self.0.join("Mvp Next").join(file)
+            self.0.join(OWN).join(file)
         }
     }
 
@@ -494,8 +526,30 @@ mod tests {
     }
 
     /// Opens a file so that others may do this much with it: 0 nothing at all, 1 read it.
+    #[cfg(windows)]
     fn hold(path: &Path, others: u32) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
         fs::OpenOptions::new().read(true).share_mode(others).open(path).unwrap()
+    }
+
+    /// The same, where nobody can hold a file: the rights to it, or to its folder, are taken away and given back at the end.
+    #[cfg(not(windows))]
+    struct Held(PathBuf, fs::Permissions);
+
+    #[cfg(not(windows))]
+    fn hold(path: &Path, others: u32) -> Held {
+        use std::os::unix::fs::PermissionsExt;
+        let (at, rights) = if others == 0 { (path, 0) } else { (path.parent().unwrap(), 0o500) };
+        let were = fs::metadata(at).unwrap().permissions();
+        fs::set_permissions(at, fs::Permissions::from_mode(rights)).unwrap();
+        Held(at.to_owned(), were)
+    }
+
+    #[cfg(not(windows))]
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, self.1.clone());
+        }
     }
 
     fn upload(name: &str) -> Shared {
@@ -509,7 +563,7 @@ mod tests {
             quality: 42,
             hardware: false,
             container: Container::Mkv,
-            export_folder: Some("C:\\Users\\Jörg\\Videos = clips".into()),
+            export_folder: Some("C:\\Users\\Jörg\\Videos = Clips".into()),
             exact_cut: false,
             trash_original: true,
             convert_after_export: true,
@@ -526,6 +580,8 @@ mod tests {
             window: "2640 120 960 540 max".into(),
             last_folder: "D:\\Clips".into(),
             glass: false,
+            menu_size: 65.0,
+            menu_follows: false,
             ambient: false,
             movable_dialogs: true,
             recent: false,
@@ -539,9 +595,10 @@ mod tests {
             upscale_lines: 4320,
             upscale_codec: CodecKey::H265,
             upscale_gpu: false,
-            blur_preset: "Jörg = 60 fps".into(),
+            blur_preset: "Jörg = 60 FPS".into(),
             blur_tied: false,
             blur_card: Some(1),
+            subtitles: Look { font: "Comic Sans MS".into(), size: 150.0, ..Look::default() },
             unknown: vec!["later=1".into()],
         };
         assert!(Settings::parse(&s.to_text()) == s);
@@ -551,8 +608,8 @@ mod tests {
     #[test]
     fn nonsense_is_left_at_its_default() {
         let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\n\
-            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
-            upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\nblur_tied=?\nblur_card=one\n";
+            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nmenu_size=big\nmenu_follows=1\nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
+            upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\nblur_tied=?\nblur_card=one\nsub_size=big\nsub_color=#12\n";
         assert!(Settings::parse(odd) == Settings::default());
         let s = Settings::parse("glass = False\nloop=TRUE\n");
         assert!(!s.glass && s.loop_playback);
@@ -563,6 +620,13 @@ mod tests {
         assert_eq!(Settings::parse("volume=0").volume, 5.0);
         assert_eq!(Settings::parse("volume=30").volume, 30.0);
         assert_eq!(Settings::parse("volume=130").volume, 100.0);
+    }
+
+    #[test]
+    fn a_menu_stays_large_enough_to_be_found_again() {
+        for (written, read) in [("menu_size=75", 75.0), ("menu_size=75 %", 75.0), ("menu_size=5", 50.0), ("menu_size=900", 200.0), ("menu_size=NaN", 100.0)] {
+            assert_eq!(Settings::parse(written).menu_size, read, "{written}");
+        }
     }
 
     #[test]

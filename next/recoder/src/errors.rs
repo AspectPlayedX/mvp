@@ -23,35 +23,35 @@ const NOISE: [&str; 14] = [
 
 /// What ffmpeg says, and what the screen says. The first that is found anywhere wins.
 const KNOWN: [(&str, &str); 26] = [
-    ("No space left on device", "Disk full"),
-    ("Error opening input: Permission denied", "Can't read file"),
-    ("Permission denied", "No write access"),
-    ("Access is denied", "No write access"),
-    ("Error opening input: No such file", "File not found"),
-    ("No such file or directory", "Folder not found"),
+    ("No space left on device", "Disk Full"),
+    ("Error opening input: Permission denied", "Can't Read File"),
+    ("Permission denied", "No Write Access"),
+    ("Access is denied", "No Write Access"),
+    ("Error opening input: No such file", "File Not Found"),
+    ("No such file or directory", "Folder Not Found"),
     ("moov atom not found", DAMAGED),
     ("Error opening input: Invalid data", DAMAGED),
     ("Invalid data found when processing input", DAMAGED),
-    ("Output file does not contain any stream", "Nothing to save in this file"),
-    ("matches no streams", "No such track in this file"),
-    ("supported for WebM", "This format can't hold these tracks"),
-    ("not currently supported in container", "This format can't hold these tracks"),
-    ("Unable to choose an output format", "Unknown file type"),
-    ("Unknown encoder", "This ffmpeg lacks the encoder"),
-    ("No such filter", "This ffmpeg lacks a filter"),
-    ("No capable devices found", "Graphics card encoder unavailable"),
-    ("OpenEncodeSessionEx failed", "Graphics card encoder busy"),
-    ("Cannot load nv", "Graphics card encoder unavailable"),
-    ("DLL amfrt64.dll failed to open", "Graphics card encoder unavailable"),
-    ("Error creating a MFX session", "Graphics card encoder unavailable"),
-    ("Cannot allocate memory", "Out of memory"),
-    ("out of memory", "Out of memory"),
-    ("The system cannot find the file specified", "ffmpeg not found"),
-    ("The system cannot find the path specified", "Folder not found"),
+    ("Output file does not contain any stream", "Nothing To Save In This File"),
+    ("matches no streams", "No Such Track In This File"),
+    ("supported for WebM", "This Format Can't Hold These Tracks"),
+    ("not currently supported in container", "This Format Can't Hold These Tracks"),
+    ("Unable to choose an output format", "Unknown File Type"),
+    ("Unknown encoder", "This FFmpeg Lacks The Encoder"),
+    ("No such filter", "This FFmpeg Lacks A Filter"),
+    ("No capable devices found", "Graphics Card Encoder Unavailable"),
+    ("OpenEncodeSessionEx failed", "Graphics Card Encoder Busy"),
+    ("Cannot load nv", "Graphics Card Encoder Unavailable"),
+    ("DLL amfrt64.dll failed to open", "Graphics Card Encoder Unavailable"),
+    ("Error creating a MFX session", "Graphics Card Encoder Unavailable"),
+    ("Cannot allocate memory", "Out Of Memory"),
+    ("out of memory", "Out Of Memory"),
+    ("The system cannot find the file specified", "FFmpeg Not Found"),
+    ("The system cannot find the path specified", "Folder Not Found"),
     ("Error reading trailer", DAMAGED),
 ];
 
-pub(crate) const DAMAGED: &str = "File is damaged or incomplete";
+pub(crate) const DAMAGED: &str = "File Is Damaged Or Incomplete";
 
 /// Longer than this doesn't fit where errors are shown.
 const LONGEST: usize = 90;
@@ -69,7 +69,7 @@ pub(crate) fn explain(text: &str) -> String {
     };
     let line = line.trim_end_matches('.');
     if line.is_empty() {
-        return "ffmpeg stopped unexpectedly".into();
+        return "FFmpeg Stopped Unexpectedly".into();
     }
     shorten(line, LONGEST)
 }
@@ -106,24 +106,28 @@ pub(crate) fn shorten(text: &str, longest: usize) -> String {
 
 const SHARING_VIOLATION: i32 = 32;
 
-/// The same for what Windows says about a file that is to be read. ffmpeg's words for that also stand for folders.
+fn in_use(error: &Error) -> bool {
+    if cfg!(windows) { error.raw_os_error() == Some(SHARING_VIOLATION) } else { matches!(error.kind(), ErrorKind::ResourceBusy | ErrorKind::ExecutableFileBusy) }
+}
+
+/// The same for what the system says about a file that is to be read. ffmpeg's words for that also stand for folders.
 pub(crate) fn explain_reading(error: &Error) -> String {
     match error.kind() {
-        _ if error.raw_os_error() == Some(SHARING_VIOLATION) => "File in use".into(),
-        ErrorKind::PermissionDenied => "No access".into(),
-        ErrorKind::NotFound => "File not found".into(),
-        _ => "Can't read file".into(),
+        _ if in_use(error) => "File In Use".into(),
+        ErrorKind::PermissionDenied => "No Access".into(),
+        ErrorKind::NotFound => "File Not Found".into(),
+        _ => "Can't Read File".into(),
     }
 }
 
 /// And when something is saved.
 pub(crate) fn explain_io(error: &Error) -> String {
     match error.kind() {
-        _ if error.raw_os_error() == Some(SHARING_VIOLATION) => "File in use".into(),
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => "No write access".into(),
-        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "Disk full".into(),
-        ErrorKind::NotFound => "Folder not found".into(),
-        _ => "Can't save file".into(),
+        _ if in_use(error) => "File In Use".into(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => "No Write Access".into(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "Disk Full".into(),
+        ErrorKind::NotFound => "Folder Not Found".into(),
+        _ => "Can't Save File".into(),
     }
 }
 
@@ -141,14 +145,14 @@ mod tests {
     #[test]
     fn says_the_cause_in_a_few_words() {
         let said = [
-            (NO_DEVICE, "Graphics card encoder unavailable"),
+            (NO_DEVICE, "Graphics Card Encoder Unavailable"),
             ("[in#0 @ 01] moov atom not found\n[in#0 @ 02] Error opening input: Invalid data found when processing input", DAMAGED),
-            ("[in#0 @ 01] Error opening input: No such file or directory\nError opening input file C:/a b/x.mp4.", "File not found"),
-            ("[out#0/mp4 @ 01] Error opening output C:/x/y.mp4: Permission denied\nError opening output file C:/x/y.mp4.", "No write access"),
-            ("[out#0/mp4 @ 01] Error opening output nofolder/x.mp4: No such file or directory", "Folder not found"),
-            ("[mp4 @ 01] Error writing trailer: No space left on device", "Disk full"),
-            ("[webm @ 01] Only VP8 or VP9 or AV1 video and Vorbis or Opus audio and WebVTT subtitles are supported for WebM.", "This format can't hold these tracks"),
-            ("", "ffmpeg stopped unexpectedly"),
+            ("[in#0 @ 01] Error opening input: No such file or directory\nError opening input file C:/a b/x.mp4.", "File Not Found"),
+            ("[out#0/mp4 @ 01] Error opening output C:/x/y.mp4: Permission denied\nError opening output file C:/x/y.mp4.", "No Write Access"),
+            ("[out#0/mp4 @ 01] Error opening output nofolder/x.mp4: No such file or directory", "Folder Not Found"),
+            ("[mp4 @ 01] Error writing trailer: No space left on device", "Disk Full"),
+            ("[webm @ 01] Only VP8 or VP9 or AV1 video and Vorbis or Opus audio and WebVTT subtitles are supported for WebM.", "This Format Can't Hold These Tracks"),
+            ("", "FFmpeg Stopped Unexpectedly"),
         ];
         for (text, words) in said {
             assert_eq!(explain(text), words, "{text}");
@@ -168,9 +172,9 @@ mod tests {
     #[test]
     fn tells_reading_from_saving() {
         // not found, access denied, in use, a disk that fails
-        let windows = [2, 5, 32, 1117].map(Error::from_raw_os_error);
-        assert_eq!(windows.each_ref().map(explain_reading), ["File not found", "No access", "File in use", "Can't read file"]);
-        assert_eq!(windows.each_ref().map(explain_io), ["Folder not found", "No write access", "File in use", "Can't save file"]);
+        let said = if cfg!(windows) { [2, 5, 32, 1117] } else { [2, 13, 16, 5] }.map(Error::from_raw_os_error);
+        assert_eq!(said.each_ref().map(explain_reading), ["File Not Found", "No Access", "File In Use", "Can't Read File"]);
+        assert_eq!(said.each_ref().map(explain_io), ["Folder Not Found", "No Write Access", "File In Use", "Can't Save File"]);
     }
 
     #[test]
@@ -180,6 +184,6 @@ mod tests {
         let banner = "Svt[info]: -------------------------------------------\nSvt[info]: SVT [version]:\tSVT-AV1 Encoder Lib v4.3.0\nSvt[warn]: TPL is disabled for aq_mode 0\n";
         let failed = "Svt[error]: Log2Tile rows/cols must be [0 - 6] \n[libsvtav1 @ 01] Error setting encoder parameters: bad parameter (0x80001005)";
         assert_eq!(explain(&format!("{banner}{failed}")), "Log2Tile rows/cols must be [0 - 6]");
-        assert_eq!(explain(banner), "ffmpeg stopped unexpectedly");
+        assert_eq!(explain(banner), "FFmpeg Stopped Unexpectedly");
     }
 }

@@ -4,7 +4,9 @@
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use eframe::egui::epaint::text::{FontData, FontDefinitions, FontInsert, FontPriority, FontTweak, InsertFontFamily, VariationCoords};
+use eframe::egui::epaint::text::{FontData, FontDefinitions, FontInsert, FontPriority, InsertFontFamily};
+#[cfg(windows)]
+use eframe::egui::epaint::text::{FontTweak, VariationCoords};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Frame, Id, Margin, Painter, Popup, Pos2, Rect, Response,
     Role, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, WidgetInfo,
@@ -58,19 +60,29 @@ pub fn heading() -> FontId {
 }
 
 /// Segoe UI Variable, with real weights; on Windows 10 its older sister with the same proportions.
-fn install_fonts(ctx: &Context) {
+#[cfg(windows)]
+fn faces() -> Option<[FontData; 3]> {
     let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()) + "\\Fonts\\";
     let read = |name: &str| std::fs::read(format!("{dir}{name}")).ok().map(FontData::from_owned);
     // egui centres a line by its ascent and descent, which leaves capitals low by this much
     let tweak = |coords| FontTweak { y_offset_factor: -0.064, coords, ..Default::default() };
     let at = |weight: f32, size: f32| VariationCoords::new([(b"wght", weight), (b"opsz", size)]);
-    let faces = if let Some(font) = read("SegUIVar.ttf") {
+    if let Some(font) = read("SegUIVar.ttf") {
         // clones share the bytes
-        [font.clone().tweak(tweak(at(400.0, 9.75))), font.clone().tweak(tweak(at(600.0, 9.75))), font.tweak(tweak(at(600.0, 13.5)))]
+        Some([font.clone().tweak(tweak(at(400.0, 9.75))), font.clone().tweak(tweak(at(600.0, 9.75))), font.tweak(tweak(at(600.0, 13.5)))])
     } else if let (Some(regular), Some(bold)) = (read("segoeui.ttf"), read("seguisb.ttf")) {
         let plain = || tweak(VariationCoords::default());
-        [regular.tweak(plain()), bold.clone().tweak(plain()), bold.tweak(plain())]
+        Some([regular.tweak(plain()), bold.clone().tweak(plain()), bold.tweak(plain())])
     } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+use crate::fonts::faces;
+
+fn install_fonts(ctx: &Context) {
+    let Some(faces) = faces() else {
         // a family that isn't there would panic when asked for
         let mut fonts = FontDefinitions::default();
         let usual = fonts.families[&FontFamily::Proportional].clone();
@@ -90,26 +102,38 @@ fn install_fonts(ctx: &Context) {
     ctx.add_font_provider(Arc::new(OtherScripts));
 }
 
-/// Windows' fonts for scripts Segoe UI doesn't have, read the first time a file name needs one.
+/// The system's fonts for scripts the interface's own doesn't have, read the first time a file name needs one.
 struct OtherScripts;
 
 impl egui::FontProvider for OtherScripts {
     fn font_for(&self, request: &egui::FallbackRequest<'_>) -> Option<FontInsert> {
-        let file = match request.cluster.chars().next()? as u32 {
-            0x0590..=0x06FF | 0x0750..=0x077F | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => "segoeui.ttf",
-            0x0900..=0x0DFF => "Nirmala.ttc",
-            0x0E00..=0x0EFF => "LeelawUI.ttf",
-            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => "malgun.ttf",
-            0x3040..=0x30FF => "YuGothM.ttc",
-            0x2E80..=0x303F | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF => "msyh.ttc",
-            0x2100..=0x2BFF => "seguisym.ttf",
-            0x1F000..=0x1FAFF => "seguiemj.ttf",
-            _ => return None,
-        };
-        let bytes = std::fs::read(format!("{}\\Fonts\\{file}", std::env::var("WINDIR").ok()?)).ok()?;
+        let (name, data) = with_letter(request.cluster.chars().next()?)?;
         let families = vec![InsertFontFamily { family: request.family.clone(), priority: FontPriority::Lowest }];
-        Some(FontInsert { name: file.into(), data: FontData::from_owned(bytes), families })
+        Some(FontInsert { name, data, families })
     }
+}
+
+#[cfg(not(windows))]
+fn with_letter(letter: char) -> Option<(String, FontData)> {
+    // small pictures there are in colour, which egui can't draw: it has some of its own
+    if matches!(letter as u32, 0x2100..=0x2BFF | 0x1F000..=0x1FAFF) { None } else { crate::fonts::with_letter(letter) }
+}
+
+#[cfg(windows)]
+fn with_letter(letter: char) -> Option<(String, FontData)> {
+    let file = match letter as u32 {
+        0x0590..=0x06FF | 0x0750..=0x077F | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF => "segoeui.ttf",
+        0x0900..=0x0DFF => "Nirmala.ttc",
+        0x0E00..=0x0EFF => "LeelawUI.ttf",
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => "malgun.ttf",
+        0x3040..=0x30FF => "YuGothM.ttc",
+        0x2E80..=0x303F | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF => "msyh.ttc",
+        0x2100..=0x2BFF => "seguisym.ttf",
+        0x1F000..=0x1FAFF => "seguiemj.ttf",
+        _ => return None,
+    };
+    let bytes = std::fs::read(format!("{}\\Fonts\\{file}", std::env::var("WINDIR").ok()?)).ok()?;
+    Some((file.into(), FontData::from_owned(bytes)))
 }
 
 pub fn install(ctx: &Context) {
@@ -254,12 +278,17 @@ fn each_figure(p: &Painter, string: &str, font: &FontId, color: Color32, mut eac
 
 /// Where the middle of a 12 pt line belongs, for it to stand on the same line as the 13 pt text around `y`.
 pub fn beside(p: &Painter, y: f32) -> f32 {
+    beside_large(p, y, 1.0)
+}
+
+/// The same where both are `scale` times as large.
+fn beside_large(p: &Painter, y: f32, scale: f32) -> f32 {
     let sit = |size: f32| {
         let galley = p.layout_no_wrap("0".into(), text(size), T1);
         let row = &galley.rows[0];
         (row.pos.y + row.glyphs[0].pos.y, galley.size().y / 2.0)
     };
-    let ((base, half), (small_base, small_half)) = (sit(13.0), sit(12.0));
+    let ((base, half), (small_base, small_half)) = (sit(13.0 * scale), sit(12.0 * scale));
     let on_pixel = |v: f32| (v * p.pixels_per_point()).round() / p.pixels_per_point();
     on_pixel(on_pixel(y - half) + base) - small_base + small_half
 }
@@ -654,7 +683,52 @@ pub fn row<R>(ui: &mut Ui, name: &str, column: f32, add: impl FnOnce(&mut Ui) ->
 
 // The right-click menu
 
+/// How wide a menu is at its plain size. One that is wider or narrower has rows, text and icons to match.
 pub const MENU_WIDTH: f32 = 208.0;
+
+fn menu_size_id() -> Id {
+    Id::unique("menu-size")
+}
+
+/// How large the right-click menus are to be: in percent, and whether that grows and shrinks with the window.
+pub fn set_menu_size(ctx: &Context, percent: f64, follows: bool) {
+    ctx.data_mut(|d| d.insert_temp(menu_size_id(), (percent as f32 / 100.0, follows)));
+}
+
+/// How large they are in this window, next to their plain size.
+pub fn menu_scale(ctx: &Context) -> f32 {
+    let (size, follows) = ctx.data(|d| d.get_temp(menu_size_id())).unwrap_or((1.0, true));
+    menu_scale_in(ctx.content_rect().size(), size, follows)
+}
+
+fn menu_scale_in(window: Vec2, size: f32, follows: bool) -> f32 {
+    let most = (window.x - 24.0) / MENU_WIDTH;
+    in_percent((size * if follows { scale_in(window) } else { 1.0 }).min(most).max(0.4))
+}
+
+/// They follow the window at half its pace: they are still to be read in a small one, and not to fill a large one. In a new
+/// window the longest of them just fits. In steps, for each size has letters of its own to be drawn.
+fn scale_in(window: Vec2) -> f32 {
+    ((window.x / 1280.0).min(window.y / 720.0).max(0.0).powf(0.58) * 20.0).round().clamp(16.0, 40.0) / 20.0
+}
+
+fn in_percent(scale: f32) -> f32 {
+    (scale * 100.0).round() / 100.0
+}
+
+/// How large the menu is that this is in.
+fn scale_here(ui: &Ui) -> f32 {
+    in_percent(ui.available_width() / MENU_WIDTH)
+}
+
+/// The next row of a menu, `height` tall at its plain size.
+fn menu_place(ui: &mut Ui, height: f32) -> (Id, Rect, f32) {
+    let k = scale_here(ui);
+    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH * k, (height * k).round()));
+    (id, rect, k)
+}
+/// From the left edge of a row to the middle of its icon.
+const MENU_ICON: f32 = 14.0;
 /// With the pane's own line outside of it, a row's corners are round about the same middle as the pane's.
 pub const MENU_MARGIN: i8 = 3;
 
@@ -670,12 +744,17 @@ pub fn calm_scroll(ui: &mut Ui) {
 
 /// A list of rows as tall as fits, which says at its edges where it goes on.
 pub fn menu_list<R>(ui: &mut Ui, most: f32, rows: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.set_width(MENU_WIDTH);
+    let width = MENU_WIDTH * menu_scale(ui.ctx());
+    ui.set_width(width);
     // egui gives it what there is below the pointer. It is moved up instead, which takes knowing how tall it wants to be
     ui.set_max_height(most);
     ui.spacing_mut().item_spacing.y = 0.0;
     calm_scroll(ui);
-    let shown = egui::ScrollArea::vertical().max_height(most).show(ui, rows);
+    let shown = egui::ScrollArea::vertical().max_height(most).show(ui, |ui| {
+        // a scroll bar stands over the rows, it takes nothing off them
+        ui.set_width(width);
+        rows(ui)
+    });
     let (view, hidden) = (shown.inner_rect, shown.content_size.y - shown.inner_rect.height());
     for (more, y) in [(shown.state.clamped_offset().y > 0.5, view.top()), (shown.state.clamped_offset().y < hidden - 0.5, view.bottom() - 1.0)] {
         if more {
@@ -685,61 +764,75 @@ pub fn menu_list<R>(ui: &mut Ui, most: f32, rows: impl FnOnce(&mut Ui) -> R) -> 
     shown.inner
 }
 
-/// `key` is its shortcut. `on` puts a tick in front.
+/// One of several to choose from. `key` is its shortcut. `on` puts a tick in front.
 pub fn menu_item(ui: &mut Ui, string: &str, key: &str, on: bool, enabled: bool) -> Response {
-    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH, 24.0));
+    menu_row(ui, None, string, key, on, enabled)
+}
+
+/// Something to do, with its icon in front. The tick, if there is one, stands at its other end then.
+pub fn menu_row(ui: &mut Ui, icon: Option<icons::menu::Icon>, string: &str, key: &str, on: bool, enabled: bool) -> Response {
+    let (id, rect, k) = menu_place(ui, 24.0);
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     response.widget_info(|| WidgetInfo::selected(Role::MenuItem, enabled, on, string));
     let lit = enabled && (response.hovered() || response.has_focus());
     let fill = if response.is_pointer_button_down_on() { veil(14.0) } else if lit { veil(10.0) } else { Color32::TRANSPARENT };
     ui.painter().rect_filled(rect, 6.0, fill);
     let dim = if enabled { 1.0 } else { 0.38 };
-    if on {
-        icons::menu_tick(ui.painter(), rect.left_center(), T1.gamma_multiply(dim));
-    }
     let color = if lit { T1 } else { T2.gamma_multiply(dim) };
-    let y = beside(ui.painter(), rect.center().y);
-    let taken = if key.is_empty() { 0.0 } else { ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, key, text(12.0), color).width() + 16.0 };
-    let room = Rect::from_min_max(pos2(rect.left() + 28.0, rect.top()), pos2(rect.right() - 10.0 - taken, rect.bottom()));
-    let whole = ui.painter().layout_no_wrap(string.to_owned(), text(13.0), T1).size().x <= room.width();
-    fading_text(ui.painter(), room, string, text(13.0), T1.gamma_multiply(dim));
+    if let Some(icon) = icon {
+        let at = rect.left_center() + vec2(MENU_ICON * k, 0.0);
+        icons::scaled(ui.painter(), at, k, |p| icon(p, at, color));
+    }
+    let mut right = rect.right() - 10.0 * k;
+    if on {
+        let left = pos2(if icon.is_none() { rect.left() } else { right - 20.0 * k }, rect.center().y);
+        icons::scaled(ui.painter(), left, k, |p| icons::menu_tick(p, left, T1.gamma_multiply(dim)));
+        right -= if icon.is_none() { 0.0 } else { 18.0 * k };
+    }
+    let y = beside_large(ui.painter(), rect.center().y, k);
+    let taken = if key.is_empty() { 0.0 } else { ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, key, text(12.0 * k), color).width() + 16.0 * k };
+    let room = Rect::from_min_max(pos2(rect.left() + 28.0 * k, rect.top()), pos2(right - taken, rect.bottom()));
+    let whole = ui.painter().layout_no_wrap(string.to_owned(), text(13.0 * k), T1).size().x <= room.width();
+    fading_text(ui.painter(), room, string, text(13.0 * k), T1.gamma_multiply(dim));
     if whole { response } else { tip(response, string, "") }
 }
 
 /// Over the rows that are about the marked stretch, in the colour of the marks: what they are about and how long it is.
 pub fn menu_note(ui: &mut Ui, string: &str, detail: &str) {
-    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH, 22.0));
+    let (id, rect, k) = menu_place(ui, 22.0);
     ui.interact(rect, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{string}, {detail}")));
     let y = rect.center().y + 1.0;
-    ui.painter().text(pos2(rect.left() + 28.0, y), Align2::LEFT_CENTER, string, text(12.0), MARKER);
-    ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, detail, text(12.0), MARKER);
+    ui.painter().text(pos2(rect.left() + 28.0 * k, y), Align2::LEFT_CENTER, string, text(12.0 * k), MARKER);
+    ui.painter().text(pos2(rect.right() - 10.0 * k, y), Align2::RIGHT_CENTER, detail, text(12.0 * k), MARKER);
 }
 
 /// Over the rows that are about several things: what they are, and how much of it.
 pub fn menu_head(ui: &mut Ui, string: &str, detail: &str) {
-    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH, 24.0));
+    let (id, rect, k) = menu_place(ui, 24.0);
     ui.interact(rect, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{string}, {detail}")));
     let y = rect.center().y;
-    ui.painter().text(pos2(rect.left() + 28.0, y), Align2::LEFT_CENTER, string, strong(12.0), T2);
-    ui.painter().text(pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, detail, text(12.0), T2);
+    ui.painter().text(pos2(rect.left() + 28.0 * k, y), Align2::LEFT_CENTER, string, strong(12.0 * k), T2);
+    ui.painter().text(pos2(rect.right() - 10.0 * k, y), Align2::RIGHT_CENTER, detail, text(12.0 * k), T2);
 }
 
 /// A row that opens another menu; `now` is what is chosen there.
-pub fn menu_more(ui: &mut Ui, string: &str, now: &str) -> Response {
-    let (id, rect) = ui.allocate_space(vec2(MENU_WIDTH, 24.0));
+pub fn menu_more(ui: &mut Ui, icon: icons::menu::Icon, string: &str, now: &str) -> Response {
+    let (id, rect, k) = menu_place(ui, 24.0);
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, format!("{string}: {now}")));
     let open = Popup::is_id_open(ui.ctx(), egui::containers::menu::SubMenu::id_from_widget_id(id));
     let lit = response.hovered() || response.has_focus() || open;
     ui.painter().rect_filled(rect, 6.0, if lit { veil(10.0) } else { Color32::TRANSPARENT });
-    let at = rect.left_center() + vec2(28.0, 0.0);
-    let word = ui.painter().text(at, Align2::LEFT_CENTER, string, text(13.0), T1);
+    let word = ui.painter().text(rect.left_center() + vec2(28.0 * k, 0.0), Align2::LEFT_CENTER, string, text(13.0 * k), T1);
     let color = if lit { T1 } else { T2 };
-    let room = Rect::from_min_max(pos2(word.right() + 16.0, rect.top()), pos2(rect.right() - 22.0, rect.bottom()));
-    let wide = ui.painter().layout_no_wrap(now.to_owned(), text(12.0), color).size().x;
-    let low = vec2(0.0, beside(ui.painter(), rect.center().y) - rect.center().y);
-    fading_text(ui.painter(), room.with_min_x((room.right() - wide).max(room.left())).translate(low), now, text(12.0), color);
-    icons::arrow(ui.painter(), pos2(rect.right() - 13.0, rect.center().y), color, false);
+    let at = rect.left_center() + vec2(MENU_ICON * k, 0.0);
+    icons::scaled(ui.painter(), at, k, |p| icon(p, at, color));
+    let room = Rect::from_min_max(pos2(word.right() + 16.0 * k, rect.top()), pos2(rect.right() - 22.0 * k, rect.bottom()));
+    let wide = ui.painter().layout_no_wrap(now.to_owned(), text(12.0 * k), color).size().x;
+    let low = vec2(0.0, beside_large(ui.painter(), rect.center().y, k) - rect.center().y);
+    fading_text(ui.painter(), room.with_min_x((room.right() - wide).max(room.left())).translate(low), now, text(12.0 * k), color);
+    let end = pos2(rect.right() - 13.0 * k, rect.center().y);
+    icons::scaled(ui.painter(), end, k, |p| icons::arrow(p, end, color, false));
     response
 }
 
@@ -753,7 +846,7 @@ pub fn menu_style(style: &mut egui::Style, glass: bool) {
 }
 
 pub fn menu_rule(ui: &mut Ui) {
-    let (_, rect) = ui.allocate_space(vec2(MENU_WIDTH, 9.0));
+    let (_, rect, _) = menu_place(ui, 9.0);
     hairline(ui.painter(), rect.x_range().shrink(8.0), rect.center().y, veil(10.0));
 }
 
@@ -769,4 +862,32 @@ pub fn crop(picture: Vec2, place: Vec2) -> Rect {
     let (have, want) = (picture.x / picture.y.max(1.0), place.x / place.y.max(0.1));
     let keep = if have > want { vec2(want / have, 1.0) } else { vec2(1.0, have / want) };
     Rect::from_center_size(pos2(0.5, 0.5), keep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_grows_with_the_window() {
+        let sizes = [vec2(320.0, 180.0), vec2(960.0, 540.0), vec2(1280.0, 720.0), vec2(1920.0, 1080.0), vec2(2560.0, 1440.0), vec2(9000.0, 9000.0)];
+        assert_eq!(sizes.map(scale_in), [0.8, 0.85, 1.0, 1.25, 1.5, 2.0]);
+        // a tall window has no more room beside the menu than a low one
+        assert_eq!(scale_in(vec2(640.0, 1400.0)), 0.8);
+        // on top of that, or instead of it, whatever somebody has set
+        let usual = vec2(960.0, 540.0);
+        assert_eq!([(1.0, true), (0.5, true), (0.73, false), (2.0, false)].map(|(size, follows)| menu_scale_in(usual, size, follows)), [0.85, 0.43, 0.73, 2.0]);
+        assert!(menu_scale_in(vec2(320.0, 180.0), 2.0, false) * MENU_WIDTH <= 300.0, "never wider than the window");
+        let ctx = Context::default();
+        for k in [0.43, 0.73, 0.85, 1.0, 1.25, 1.5, 2.0] {
+            let mut rows = Vec::new();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(MENU_WIDTH * k);
+                rows = vec![menu_item(ui, "Trim", "T", true, true).rect, menu_more(ui, icons::menu::audio, "Audio", "Original").rect];
+            })
+            .textures_delta
+            .clear();
+            assert!(rows.iter().all(|row| (row.width() - MENU_WIDTH * k).abs() < 0.1 && row.height() == (24.0 * k).round()), "{k}: {rows:?}");
+        }
+    }
 }

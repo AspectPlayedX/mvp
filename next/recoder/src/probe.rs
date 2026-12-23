@@ -23,11 +23,15 @@ pub struct MediaInfo {
     pub format: String,
     /// the picture; covers and thumbnails don't count
     pub video: Option<Video>,
+    /// what language the picture is said to be in: three letters, or empty
+    pub language: String,
     /// in the file's order, which is how tracks are counted everywhere here
     pub audio: Vec<Audio>,
     pub subtitles: usize,
     /// the clock at the first frame. Players and marks count from here; ffmpeg's packets don't
     pub(crate) start: f64,
+    /// and how long before it ffmpeg begins to count, see `began`
+    pub(crate) lead: f64,
     /// data tracks, covers and the like
     pub(crate) others: usize,
 }
@@ -67,6 +71,10 @@ pub struct Audio {
     pub title: String,
     /// three letters, or empty
     pub language: String,
+    /// flagged as the one to play when nothing else is chosen
+    pub default: bool,
+    /// flagged as the language it was made in
+    pub original: bool,
     pub channels: u32,
     /// bits per second, when the file says
     pub bitrate: Option<f64>,
@@ -79,7 +87,7 @@ pub struct Audio {
 
 impl Default for Audio {
     fn default() -> Audio {
-        Audio { codec: String::new(), title: String::new(), language: String::new(), channels: 0, bitrate: None, length: None, level: 1.0 }
+        Audio { codec: String::new(), title: String::new(), language: String::new(), default: false, original: false, channels: 0, bitrate: None, length: None, level: 1.0 }
     }
 }
 
@@ -170,8 +178,18 @@ impl MediaInfo {
         self
     }
 
+    /// This moment as ffmpeg's -ss wants it.
+    pub(crate) fn seek(&self, t: f64) -> String {
+        format!("{:.6}", t + self.lead)
+    }
+
+    /// What goes in front of -i for a file that is read whole, to have it begin at 0.
+    pub(crate) fn whole(&self) -> Vec<String> {
+        if self.lead > 0.0 { vec!["-itsoffset".into(), format!("{:.6}", -self.lead)] } else { Vec::new() }
+    }
+
     pub(crate) fn picture(&self) -> Result<&Video, String> {
-        self.video.as_ref().ok_or_else(|| "No picture in this file".to_string())
+        self.video.as_ref().ok_or_else(|| "No Picture In This File".to_string())
     }
 
     /// AVI has no place for when a frame is shown, only for the order they are stored in. Mostly that is the same.
@@ -180,7 +198,7 @@ impl MediaInfo {
     }
 
     pub(crate) fn known_length(&self) -> Result<f64, String> {
-        if self.duration > 0.0 { Ok(self.duration) } else { Err("Unknown length".into()) }
+        if self.duration > 0.0 { Ok(self.duration) } else { Err("Unknown Length".into()) }
     }
 
     /// Refuse the beginning of a file that broke off where all of it is wanted, before minutes go into it.
@@ -222,7 +240,7 @@ pub fn probe_until(tools: &Tools, path: &Path, cancel: &Canceller) -> Result<Med
     let entries = "format=format_name,start_time,duration:\
         stream=codec_type,codec_name,codec_tag_string,width,height,sample_aspect_ratio,pix_fmt,time_base,r_frame_rate,avg_frame_rate,duration,bit_rate,channels,has_b_frames,\
         color_range,color_space,color_transfer,color_primaries:\
-        stream_tags=title,name,language,BPS,DURATION:stream_disposition=attached_pic:stream_side_data=rotation";
+        stream_tags=title,name,language,BPS,DURATION:stream_disposition=attached_pic,default,original:stream_side_data=rotation";
     let ffprobe = tools.ffprobe()?;
     let mut ask = command(ffprobe);
     ask.args(["-v", "error", "-show_entries", entries, "-of", "default"].map(OsStr::new)).arg(path);
@@ -234,6 +252,12 @@ pub fn probe_until(tools: &Tools, path: &Path, cancel: &Canceller) -> Result<Med
     let info = MediaInfo { path: path.to_path_buf(), size: file_size(path), ..info };
     let told = info.duration > 0.0 || info.video.is_none();
     Ok(if told { info } else { MediaInfo { duration: measure(ffprobe, &info, cancel), ..info } })
+}
+
+/// When the first frame is there, given when ffprobe says the file starts. In Matroska, ffmpeg before 7 counts from what the
+/// sound's decoder needs to get going, about 20 ms that nobody hears and no player counts.
+pub(crate) fn began(format: &str, start_time: f64) -> f64 {
+    if format.contains("matroska") { start_time.max(0.0) } else { start_time }
 }
 
 /// The length of a recording whose recorder never got to write it down, which a crash does. Looks at every frame, so it
@@ -275,7 +299,9 @@ fn parse(text: &str) -> MediaInfo {
             "[/FORMAT]" => {
                 info.format = text_of(&fields, "format_name");
                 info.duration = number(&fields, "duration").unwrap_or(0.0);
-                info.start = number(&fields, "start_time").unwrap_or(0.0);
+                let start_time = number(&fields, "start_time").unwrap_or(0.0);
+                info.start = began(&info.format, start_time);
+                info.lead = info.start - start_time;
             }
             _ => fields.extend(line.split_once('=')),
         }
@@ -305,11 +331,15 @@ fn length(fields: &HashMap<&str, &str>) -> Option<f64> {
 
 fn add_stream(info: &mut MediaInfo, fields: &HashMap<&str, &str>) {
     match fields.get("codec_type").copied() {
-        Some("video") if info.video.is_none() && fields.get("DISPOSITION:attached_pic") != Some(&"1") => info.video = Some(video(fields)),
+        Some("video") if info.video.is_none() && fields.get("DISPOSITION:attached_pic") != Some(&"1") => {
+            (info.video, info.language) = (Some(video(fields)), text_of(fields, "TAG:language"));
+        }
         Some("audio") => info.audio.push(Audio {
             codec: text_of(fields, "codec_name"),
             title: ["TAG:title", "TAG:name"].map(|key| text_of(fields, key)).into_iter().find(|t| !t.is_empty()).unwrap_or_default(),
             language: text_of(fields, "TAG:language"),
+            default: fields.get("DISPOSITION:default") == Some(&"1"),
+            original: fields.get("DISPOSITION:original") == Some(&"1"),
             channels: number(fields, "channels").unwrap_or(0.0) as u32,
             bitrate: number(fields, "bit_rate").or(number(fields, "TAG:BPS")),
             length: length(fields),
@@ -426,7 +456,10 @@ duration=12.500000
     #[test]
     fn one_call_answers_everything() {
         let info = parse(REPLAY);
-        assert_eq!((info.duration, info.start), (12.5, 1.4));
+        assert_eq!((info.duration, info.start, info.whole()), (12.5, 1.4, vec![]));
+        // ffmpeg 6 on a recording with AAC in Matroska
+        let early = parse("[FORMAT]\nformat_name=matroska,webm\nstart_time=-0.023000\nduration=9.0\n[/FORMAT]\n");
+        assert_eq!((early.start, early.seek(1.0).as_str(), early.whole().join(" ").as_str()), (0.0, "1.023000", "-itsoffset -0.023000"));
         assert!(info.format.starts_with("mov,mp4"));
         let video = info.video.as_ref().unwrap();
         assert_eq!((video.codec.as_str(), video.tag.as_str(), video.width, video.height, video.rotation), ("hevc", "hvc1", 2560, 1440, 0));

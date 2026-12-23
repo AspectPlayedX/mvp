@@ -1,17 +1,17 @@
 //! What the player remembers about folders and clips without touching them: which folders are hidden, and which clips are
-//! favourites. Lines in %APPDATA%\Mvp Next\library.txt, one path each.
+//! favourites. Lines in library.txt in the player's own folder, one path each.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::Arc;
 
-use crate::settings;
+use crate::{folder, settings};
 
 const FILE: &str = "library.txt";
 
-/// Windows doesn't tell capitals from small letters in a path.
 fn key(path: &Path) -> String {
-    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    let text = folder::spelled(path);
+    text.trim_end_matches(MAIN_SEPARATOR).to_owned()
 }
 
 /// Where `path` is once `old` has become `new`: None unless it is that or lies in it.
@@ -21,7 +21,7 @@ pub fn rebased(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
     if rest.is_empty() {
         return Some(new.to_path_buf());
     }
-    rest.starts_with('\\').then(|| new.join(path.components().skip(old.components().count()).collect::<PathBuf>()))
+    rest.starts_with(MAIN_SEPARATOR).then(|| new.join(path.components().skip(old.components().count()).collect::<PathBuf>()))
 }
 
 /// Folders nobody wants to see, to be looked up by other threads as well.
@@ -137,40 +137,46 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::native_path;
+
+    /// The same place in other letters, which only Windows takes for the same.
+    fn otherwise(path: &str) -> PathBuf {
+        if cfg!(windows) { path.to_lowercase().into() } else { native_path(path) }
+    }
 
     #[test]
     fn everything_comes_back_as_it_was_saved() {
         let mut library = Library::default();
-        library.hide(Path::new("D:\\Clips\\Old = bad"), true);
-        library.star(Path::new("D:\\Clips\\Jörg.mp4"), true);
+        library.hide(&native_path("D:\\Clips\\Old = bad"), true);
+        library.star(&native_path("D:\\Clips\\Jörg.mp4"), true);
         library.unknown.push("later=1".into());
         assert_eq!(Library::parse(&library.to_text()), library);
-        library.hide(Path::new("d:\\clips\\old = bad"), false);
-        library.star(Path::new("d:\\clips\\jörg.MP4"), false);
+        library.hide(&otherwise("D:\\Clips\\Old = bad"), false);
+        library.star(&otherwise("D:\\Clips\\Jörg.mp4"), false);
         assert_eq!(library.to_text(), "later=1\n");
     }
 
     #[test]
     fn a_hidden_folder_covers_what_is_in_it() {
         let mut library = Library::default();
-        assert!(!library.hidden().covers(Path::new("D:\\Clips\\a.mp4")));
-        library.hide(Path::new("D:\\Clips\\Old"), true);
+        assert!(!library.hidden().covers(&native_path("D:\\Clips\\a.mp4")));
+        library.hide(&native_path("D:\\Clips\\Old"), true);
         let hidden = library.hidden();
-        assert!(hidden.is(Path::new("D:\\clips\\old\\")) && !hidden.is(Path::new("D:\\Clips")));
-        assert!(hidden.covers(Path::new("D:\\Clips\\Old\\2024\\a.mp4")) && !hidden.covers(Path::new("D:\\Clips\\Older\\a.mp4")));
+        assert!(hidden.is(&otherwise("D:\\Clips\\Old\\")) && !hidden.is(&native_path("D:\\Clips")));
+        assert!(hidden.covers(&native_path("D:\\Clips\\Old\\2024\\a.mp4")) && !hidden.covers(&native_path("D:\\Clips\\Older\\a.mp4")));
     }
 
     #[test]
     fn what_is_known_goes_along() {
         let mut library = Library::default();
-        library.star(Path::new("D:\\Clips\\Apex\\a.mp4"), true);
-        library.star(Path::new("D:\\Clips\\Apex 2\\b.mp4"), true);
-        library.hide(Path::new("D:\\Clips\\Apex\\Old"), true);
-        assert!(library.moved(Path::new("D:\\Clips\\apex"), Path::new("D:\\Clips\\Legends")));
-        assert!(library.is_starred(Path::new("D:\\Clips\\Legends\\a.mp4")) && !library.is_starred(Path::new("D:\\Clips\\Apex\\a.mp4")));
-        assert!(library.is_starred(Path::new("D:\\Clips\\Apex 2\\b.mp4")) && library.hidden().is(Path::new("D:\\Clips\\Legends\\Old")));
-        assert!(library.moved(Path::new("D:\\Clips\\Legends\\a.mp4"), Path::new("D:\\Best\\c.mp4")));
-        assert_eq!(library.starred(), [PathBuf::from("D:\\Best\\c.mp4"), PathBuf::from("D:\\Clips\\Apex 2\\b.mp4")]);
-        assert!(!library.moved(Path::new("D:\\x.mp4"), Path::new("D:\\y.mp4")));
+        library.star(&native_path("D:\\Clips\\Apex\\a.mp4"), true);
+        library.star(&native_path("D:\\Clips\\Apex 2\\b.mp4"), true);
+        library.hide(&native_path("D:\\Clips\\Apex\\Old"), true);
+        assert!(library.moved(&otherwise("D:\\Clips\\Apex"), &native_path("D:\\Clips\\Legends")));
+        assert!(library.is_starred(&native_path("D:\\Clips\\Legends\\a.mp4")) && !library.is_starred(&native_path("D:\\Clips\\Apex\\a.mp4")));
+        assert!(library.is_starred(&native_path("D:\\Clips\\Apex 2\\b.mp4")) && library.hidden().is(&native_path("D:\\Clips\\Legends\\Old")));
+        assert!(library.moved(&native_path("D:\\Clips\\Legends\\a.mp4"), &native_path("D:\\Best\\c.mp4")));
+        assert_eq!(library.starred(), [native_path("D:\\Best\\c.mp4"), native_path("D:\\Clips\\Apex 2\\b.mp4")]);
+        assert!(!library.moved(&native_path("D:\\x.mp4"), &native_path("D:\\y.mp4")));
     }
 }

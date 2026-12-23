@@ -127,7 +127,7 @@ impl Picked {
 
 /// "3 clips"
 pub fn clips(n: usize) -> String {
-    if n == 1 { "1 clip".into() } else { format!("{n} clips") }
+    if n == 1 { "1 Clip".into() } else { format!("{n} Clips") }
 }
 
 impl Player {
@@ -137,7 +137,7 @@ impl Player {
         files.iter().for_each(|file| self.library.star(file, on));
         self.keep_library();
         if self.clip.as_ref().is_some_and(|c| files.contains(&c.path)) && !self.clips.is_open() {
-            self.say(if on { "Added to favourites" } else { "Removed from favourites" }.into(), now);
+            self.say(if on { "Added To Favourites" } else { "Removed From Favourites" }.into(), now);
         }
     }
 
@@ -148,16 +148,16 @@ impl Player {
         // its clips are gone from everywhere else as well
         self.look_again(ctx);
         if hidden {
-            self.offer("Folder hidden", vec![("Undo", super::jobs::Do::Unhide(dir.to_path_buf()))]);
+            self.offer("Folder Hidden", vec![("Undo", super::jobs::Do::Unhide(dir.to_path_buf()))]);
         }
     }
 
     /// Write it down, and have what is listed put together anew.
     pub(super) fn keep_library(&mut self) {
-        self.start.browse.changed();
+        self.start.changed();
         self.clips.changed();
         if !self.library.save() {
-            self.tell("Not saved");
+            self.tell("Not Saved");
         }
     }
 }

@@ -1,7 +1,7 @@
-//! What there is before a clip is open: the newest clips or a directory, and two buttons. Also what stands in for a clip
+//! What there is before a clip is open: the last clips or a directory, and two buttons. Also what stands in for a clip
 //! that can't be played.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use super::browse::Browse;
+use super::dialogs::Panel;
 use super::jobs::sentence;
 use super::picked::How;
 use super::pull::is_pulled;
@@ -20,9 +21,10 @@ use super::{Facts, Player};
 use crate::clock::{clock, time_of_day, Detail};
 use crate::folder::{self, Entry};
 use crate::later::Later;
-use crate::library::Library;
+use crate::library::{Hidden, Library};
 use crate::peek::{For, Peek, Picture};
 use crate::theme::{self, T1, T2};
+use crate::watched::Watched;
 use crate::{chrome, icons, shell};
 
 /// The mark, the switch and the buttons over the clips.
@@ -31,7 +33,7 @@ const BAR: f32 = 32.0;
 const ONE_LINE: f32 = 510.0;
 const SWITCH: f32 = 200.0;
 const OPEN: f32 = 92.0;
-const SELECT: &str = "Select directory";
+const SELECT: &str = "Select Directory";
 /// The newest clips there are pictures of on the largest screen.
 const MOST: usize = 40;
 /// Pictures that are kept. A large one is some 200 KB.
@@ -48,8 +50,9 @@ pub struct Thumbnail {
 
 #[derive(Default)]
 pub struct Start {
-    found: Later<Vec<Entry>>,
-    newest: Vec<Entry>,
+    found: Later<Vec<(Entry, SystemTime)>>,
+    /// the clips that were watched or made last, and when that was
+    recent: Vec<(Entry, SystemTime)>,
     /// only the favourites, here and in a directory
     pub starred: bool,
     /// all of them, newest first
@@ -102,8 +105,11 @@ impl Start {
 
     /// The clips that are shown now, in their order.
     pub fn listed(&self, browsing: bool) -> Vec<Entry> {
-        let list = if browsing { &self.browse.shown.clips } else if self.starred { &self.shown.clips } else { &self.newest };
-        list.clone()
+        match (browsing, self.starred) {
+            (true, _) => self.browse.shown.clips.clone(),
+            (_, true) => self.shown.clips.clone(),
+            _ => self.recent.iter().map(|(entry, _)| entry.clone()).collect(),
+        }
     }
 
     pub fn wants(&self, picture: &Picture) -> bool {
@@ -122,7 +128,7 @@ impl Start {
 
     /// Whether there is a clip to be seen.
     pub fn has_clips(&self) -> bool {
-        !self.newest.is_empty() || self.browse.has_clips()
+        !self.recent.is_empty() || self.browse.has_clips()
     }
 
     /// Have pictures made of the clips in view, sharp at this size.
@@ -140,7 +146,7 @@ impl Start {
     }
 
     /// Returns whether the clips have changed.
-    fn look(&mut self, ctx: &Context, dirs: Vec<PathBuf>, library: &Library) -> bool {
+    fn look(&mut self, ctx: &Context, dirs: Vec<PathBuf>, library: &Library, watched: &Watched) -> bool {
         if self.starred {
             let files = library.starred();
             self.stars.ask(ctx, move || folder::of(&files));
@@ -151,13 +157,13 @@ impl Start {
                 return true;
             }
         }
-        let hidden = library.hidden().clone();
-        self.found.ask(ctx, move || folder::newest_under(&dirs, MOST, &hidden));
+        let (hidden, last) = (library.hidden().clone(), watched.last(MOST));
+        self.found.ask(ctx, move || recent(folder::newest_under(&dirs, MOST, &hidden), last, &hidden));
         let any = self.found.poll();
         if any {
-            let old = std::mem::replace(&mut self.newest, self.found.get().cloned().unwrap_or_default());
+            let old = std::mem::replace(&mut self.recent, self.found.get().cloned().unwrap_or_default());
             // another file with the same name
-            for entry in old.iter().filter(|e| self.newest.iter().any(|new| new.path == e.path && new != *e)) {
+            for (entry, _) in old.iter().filter(|(e, _)| self.recent.iter().any(|(new, _)| new.path == e.path && new != e)) {
                 self.pictures.remove(&entry.path);
                 self.asked.0.clear();
             }
@@ -170,6 +176,18 @@ impl Start {
         self.stars = Later::default();
         self.browse.changed();
     }
+}
+
+/// The clips that were made or watched last, whichever was later, in that order.
+fn recent(made: Vec<Entry>, watched: Vec<(PathBuf, SystemTime)>, hidden: &Hidden) -> Vec<(Entry, SystemTime)> {
+    let files: Vec<PathBuf> = watched.iter().map(|(path, _)| path.clone()).filter(|path| !hidden.covers(path)).collect();
+    let when: HashMap<String, SystemTime> = watched.into_iter().map(|(path, when)| (folder::spelled(&path), when)).collect();
+    let mut seen = HashSet::new();
+    let all = made.into_iter().chain(folder::of(&files)).filter(|e| seen.insert(folder::spelled(&e.path)));
+    let mut all: Vec<_> = all.map(|e| (when.get(&folder::spelled(&e.path)).map_or(e.made, |when| e.made.max(*when)), e)).map(|(when, e)| (e, when)).collect();
+    all.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.path.cmp(&b.path)));
+    all.truncate(MOST);
+    all
 }
 
 /// A clip on the page.
@@ -309,19 +327,19 @@ pub fn reach(ui: &Ui, response: &Response, rect: Rect, first: bool) -> bool {
     reached
 }
 
-/// "12 min ago". Clips are told apart by when they were made more than by the names recorders give them.
+/// "12 Min Ago". Clips are told apart by when they were made more than by the names recorders give them.
 pub fn age(made: SystemTime, now: SystemTime) -> String {
     let minutes = now.duration_since(made).map_or(0, |d| d.as_secs() / 60);
-    let some = |n: u64, one: &str| if n == 1 { format!("1 {one} ago") } else { format!("{n} {one}s ago") };
+    let some = |n: u64, one: &str| if n == 1 { format!("1 {one} Ago") } else { format!("{n} {one}s Ago") };
     match (minutes, minutes / 60, minutes / (24 * 60)) {
-        (0, ..) => "Just now".into(),
-        (m, 0, _) => format!("{m} min ago"),
-        (_, h, 0) => format!("{h} h ago"),
+        (0, ..) => "Just Now".into(),
+        (m, 0, _) => format!("{m} Min Ago"),
+        (_, h, 0) => format!("{h} Hr Ago"),
         (_, _, 1) => "Yesterday".into(),
-        (_, _, d) if d < 14 => some(d, "day"),
-        (_, _, d) if d < 60 => some(d / 7, "week"),
-        (_, _, d) if d < 365 => some(d / 30, "month"),
-        (_, _, d) => some(d / 365, "year"),
+        (_, _, d) if d < 14 => some(d, "Day"),
+        (_, _, d) if d < 60 => some(d / 7, "Week"),
+        (_, _, d) if d < 365 => some(d / 30, "Month"),
+        (_, _, d) => some(d / 365, "Year"),
     }
 }
 
@@ -373,9 +391,8 @@ impl Player {
         }
         if self.settings.recent && !self.settings.browsing {
             let dirs = self.clip_folders();
-            if self.start.look(&ctx, dirs, &self.library) {
-                let shown = if self.start.starred { &self.start.shown.clips } else { &self.start.newest };
-                self.picked.keep(shown.iter().map(|e| e.path.as_path()));
+            if self.start.look(&ctx, dirs, &self.library, &self.watched) {
+                self.picked.keep(self.start.listed(false).iter().map(|e| e.path.as_path()));
             }
         }
         let start = std::mem::take(&mut self.start.go);
@@ -394,13 +411,14 @@ impl Player {
         } else {
             let page = under(lines);
             let rows = shelf.rows_in(page.height() - MARGIN);
-            let newest: Vec<&Entry> = self.start.newest.iter().filter(|e| self.settings.recent && !self.folder.is_leaving(&e.path)).take(shelf.across * rows).collect();
-            if newest.is_empty() || shelf.across < 2 {
+            let recent = self.start.recent.iter().filter(|(e, _)| self.settings.recent && !self.folder.is_leaving(&e.path));
+            let (clips, when): (Vec<Entry>, Vec<SystemTime>) = recent.take(shelf.across * rows).cloned().unzip();
+            if clips.is_empty() || shelf.across < 2 {
                 return self.bare_page(ui, f, room);
             }
-            let newest: Vec<Entry> = newest.into_iter().cloned().collect();
             self.start_bar(ui, bar, lines > 1.0);
-            self.newest_page(ui, page.with_max_y(f.window.bottom()), newest, start)
+            let shown = Shown { dirs: Vec::new(), clips, lines: ages(when.into_iter(), SystemTime::now()) };
+            self.recent_page(ui, page.with_max_y(f.window.bottom()), &shown, start)
         };
         if let Some(path) = chosen {
             self.open(&ctx, &path);
@@ -414,14 +432,15 @@ impl Player {
         // the mark's middle lies at two fifths
         let top = (f.window.top() + 0.4 * f.window.height() - 28.0).max(room.top()).round();
         icons::mark(ui.painter(), pos2(middle, top + 28.0), 56.0, 1.0);
-        ui.painter().text(pos2(middle, top + 84.0), Align2::CENTER_CENTER, "Drop a video", theme::text(14.0), T1);
-        let wide = OPEN + 8.0 + theme::button_width(ui, SELECT, 0.0);
+        ui.painter().text(pos2(middle, top + 84.0), Align2::CENTER_CENTER, "Drop A Video", theme::text(14.0), T1);
+        let wide = OPEN + 8.0 + theme::button_width(ui, SELECT, 0.0) + 8.0 + BAR;
         self.start_buttons(ui, &ctx, pos2((middle + wide / 2.0).round(), top + 124.0));
     }
 
-    /// Open, and Select directory, up to the right edge that is given. Returns their left edge.
+    /// Open, Select directory and the settings, up to the right edge that is given. Returns their left edge.
     fn start_buttons(&mut self, ui: &mut Ui, ctx: &Context, right: Pos2) -> f32 {
-        let wide = theme::button_width(ui, SELECT, 0.0);
+        let settings = Rect::from_min_size(pos2(right.x - BAR, right.y - BAR / 2.0), Vec2::splat(BAR));
+        let (right, wide) = (pos2(settings.left() - 8.0, right.y), theme::button_width(ui, SELECT, 0.0));
         let left = right.x - wide - 8.0 - OPEN;
         if theme::button_with_key(ui, left, right.y, true, "Open", "O").clicked() {
             self.pick_file(ctx);
@@ -429,6 +448,9 @@ impl Player {
         let select = Rect::from_min_size(pos2(right.x - wide, right.y - 16.0), vec2(wide, 32.0));
         if theme::button_at(ui, select, Id::unique("select-directory"), SELECT, theme::Fill::Quiet, true).clicked() {
             self.pick_directory(ctx);
+        }
+        if theme::tip(theme::icon_button(ui, settings, Id::unique("open-settings"), "Settings", icons::menu::settings), "Settings", "").clicked() {
+            self.panel = Some(Panel::Settings);
         }
         left
     }
@@ -454,15 +476,12 @@ impl Player {
                 self.start.refresh();
             }
             left = if two_lines { left } else { place.right() };
-            // a directory has it among its own tools
-            if !self.settings.browsing {
-                let at = Rect::from_center_size(pos2(place.right() + 8.0 + 14.0, place.center().y), Vec2::splat(28.0));
-                self.star_filter(ui, at);
-                left = if two_lines { left } else { at.right() };
-            }
+            let at = Rect::from_center_size(pos2(place.right() + 8.0 + 14.0, place.center().y), Vec2::splat(28.0));
+            self.star_filter(ui, at);
+            left = if two_lines { left } else { at.right() };
         }
         let picked = self.picked.len();
-        let (says, color) = if picked > 0 { (format!("{picked} selected"), T1) } else { ("Drop a video".into(), T2) };
+        let (says, color) = if picked > 0 { (format!("{picked} Selected"), T1) } else { ("Drop A Video".into(), T2) };
         if free - left > 130.0 && (picked == 0 || !self.settings.browsing) {
             theme::figures(ui.painter(), pos2(free - 14.0 - theme::figures_width(ui.painter(), &says, &theme::text(13.0)), line), &says, &theme::text(13.0), color);
         }
@@ -496,7 +515,7 @@ impl Player {
         }
         if shown.clips.is_empty() {
             if self.start.stars.get().is_some() || before > 0 {
-                ui.painter().text(body.center(), Align2::CENTER_CENTER, "No favourites", theme::text(13.0), T2);
+                ui.painter().text(body.center(), Align2::CENTER_CENTER, "No Favourites", theme::text(13.0), T2);
             }
             self.start.shown = shown;
             return None;
@@ -523,9 +542,8 @@ impl Player {
     }
 
     /// The clip that was clicked.
-    fn newest_page(&mut self, ui: &mut Ui, body: Rect, newest: Vec<Entry>, go: bool) -> Option<PathBuf> {
-        let lines = ages(newest.iter().map(|e| e.made), SystemTime::now());
-        match self.shelf(ui, body, "newest", &Shown { dirs: Vec::new(), clips: newest, lines }, go) {
+    fn recent_page(&mut self, ui: &mut Ui, body: Rect, shown: &Shown, go: bool) -> Option<PathBuf> {
+        match self.shelf(ui, body, "recent", shown, go) {
             Some(Chose::Clip(path)) => Some(path),
             _ => None,
         }
@@ -536,7 +554,7 @@ impl Player {
         let middle = room.center().x;
         let reason = p.layout(sentence(why), theme::text(12.0), theme::ERROR, room.width() - 64.0);
         let top = room.center().y - (20.0 + 6.0 + reason.size().y + 20.0 + 32.0) / 2.0 - 12.0;
-        p.text(pos2(middle, top + 10.0), Align2::CENTER_CENTER, "Can't play this file", theme::strong(14.0), T1);
+        p.text(pos2(middle, top + 10.0), Align2::CENTER_CENTER, "Can't Play This File", theme::strong(14.0), T1);
         let line = top + 26.0 + reason.size().y + 36.0;
         p.galley(pos2(middle - reason.size().x / 2.0, top + 26.0), reason, theme::ERROR);
         let ctx = ui.ctx().clone();
@@ -551,7 +569,7 @@ impl Player {
             self.pick_file(&ctx);
         }
         if theme::button_with_key(ui, middle + 2.0, line, true, "Next", "Page Down").clicked() {
-            self.load(&ctx, &next, 0.0, true);
+            self.open(&ctx, &next);
         }
     }
 }
@@ -565,12 +583,31 @@ mod tests {
     fn ages_are_short() {
         let now = SystemTime::now();
         let ago = |hours: u64| age(now - Duration::from_secs(hours * 3600), now);
-        assert_eq!(age(now - Duration::from_secs(20), now), "Just now");
-        assert_eq!(age(now - Duration::from_secs(12 * 60 + 30), now), "12 min ago");
-        assert_eq!([ago(1), ago(23), ago(24), ago(47)], ["1 h ago", "23 h ago", "Yesterday", "Yesterday"]);
-        assert_eq!([ago(48), ago(24 * 15), ago(24 * 70), ago(24 * 400)], ["2 days ago", "2 weeks ago", "2 months ago", "1 year ago"]);
+        assert_eq!(age(now - Duration::from_secs(20), now), "Just Now");
+        assert_eq!(age(now - Duration::from_secs(12 * 60 + 30), now), "12 Min Ago");
+        assert_eq!([ago(1), ago(23), ago(24), ago(47)], ["1 Hr Ago", "23 Hr Ago", "Yesterday", "Yesterday"]);
+        assert_eq!([ago(48), ago(24 * 15), ago(24 * 70), ago(24 * 400)], ["2 Days Ago", "2 Weeks Ago", "2 Months Ago", "1 Year Ago"]);
         // a clock that was set back
-        assert_eq!(age(now + Duration::from_secs(60), now), "Just now");
+        assert_eq!(age(now + Duration::from_secs(60), now), "Just Now");
+    }
+
+    #[test]
+    fn what_was_watched_or_made_last_comes_first() {
+        let dir = std::env::temp_dir().join(format!("mvp-recent-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Old")).unwrap();
+        let now = SystemTime::now();
+        let ago = |minutes: u64| now - Duration::from_secs(60 * minutes);
+        for (name, minutes) in [("a.mp4", 50), ("b.mp4", 40), ("c.mp4", 1), ("Old/d.mp4", 900), ("elsewhere.mkv", 9000)] {
+            std::fs::File::create(dir.join(name)).unwrap().set_modified(ago(minutes)).unwrap();
+        }
+        let made = folder::of(&["a.mp4", "b.mp4", "c.mp4"].map(|name| dir.join(name)));
+        let watched = [("a.mp4", 5), ("gone.mp4", 6), ("elsewhere.mkv", 45), ("Old/d.mp4", 2)].map(|(name, minutes)| (dir.join(name), ago(minutes)));
+        let mut library = Library::default();
+        library.hide(&dir.join("Old"), true);
+        let found = recent(made, watched.to_vec(), library.hidden());
+        let told: Vec<String> = found.iter().map(|(e, when)| format!("{}: {}", folder::name(&e.path), age(*when, now))).collect();
+        assert_eq!(told, ["c: 1 Min Ago", "a: 5 Min Ago", "b: 40 Min Ago", "elsewhere: 45 Min Ago"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -578,7 +615,7 @@ mod tests {
         let now = SystemTime::now();
         let made = [1, 60, 100, 200].map(|minutes| now - Duration::from_secs(minutes * 60));
         let shown = ages(made.into_iter(), now);
-        assert_eq!([&shown[0], &shown[3]], ["1 min ago", "3 h ago"]);
-        assert!(shown[1].starts_with("1 h ago · ") && shown[2].starts_with("1 h ago · ") && shown[1] != shown[2], "{shown:?}");
+        assert_eq!([&shown[0], &shown[3]], ["1 Min Ago", "3 Hr Ago"]);
+        assert!(shown[1].starts_with("1 Hr Ago · ") && shown[2].starts_with("1 Hr Ago · ") && shown[1] != shown[2], "{shown:?}");
     }
 }

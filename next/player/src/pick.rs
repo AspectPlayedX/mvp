@@ -1,12 +1,10 @@
-//! Windows' dialogs for choosing a file or a folder. Each runs on a thread of its own and belongs to the player's window: the
+//! The system's own dialogs for choosing a file or a folder. Each runs on a thread of its own and belongs to the player's window: the
 //! picture goes on moving behind it, and it stays in front of a player that is always on top.
 
-use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::Context;
-use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use rfd::FileDialog;
 
 use crate::{shell, VIDEO_EXTENSIONS};
@@ -25,7 +23,7 @@ impl<T> Default for Picker<T> {
 impl<T> Picker<T> {
     /// Without a `folder` the dialog starts where the last one ended.
     pub fn video(&mut self, ctx: &Context, purpose: T, folder: Option<&Path>) {
-        let dialog = dialog(folder).add_filter("Videos", &VIDEO_EXTENSIONS[..]).add_filter("All files", &["*"]);
+        let dialog = dialog(folder).add_filter("Videos", &VIDEO_EXTENSIONS[..]).add_filter("All Files", &["*"]);
         self.ask(ctx, purpose, move || dialog.pick_file());
     }
 
@@ -55,25 +53,44 @@ fn dialog(folder: Option<&Path>) -> FileDialog {
     // spelled as Windows does, or it would start somewhere else
     let folder = folder.and_then(|f| std::path::absolute(f).ok());
     let dialog = folder.map_or(FileDialog::new(), |f| FileDialog::new().set_directory(f));
-    match NonZeroIsize::new(shell::window().0 as isize) {
-        Some(window) => dialog.set_parent(&Owner(window)),
+    owned(dialog)
+}
+
+/// By the player's window, once there is one.
+#[cfg(not(windows))]
+fn owned(dialog: FileDialog) -> FileDialog {
+    match crate::native::window() {
+        Some(window) => dialog.set_parent(window.as_ref()),
         None => dialog,
     }
 }
 
-/// The player's window, in the form rfd asks for.
-struct Owner(NonZeroIsize);
-
-impl HasWindowHandle for Owner {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        // SAFETY: the window is there for as long as the process
-        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(self.0))) })
+#[cfg(windows)]
+fn owned(dialog: FileDialog) -> FileDialog {
+    match std::num::NonZeroIsize::new(shell::window().0 as isize) {
+        Some(window) => dialog.set_parent(&owner::Owner(window)),
+        None => dialog,
     }
 }
 
-impl HasDisplayHandle for Owner {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        Ok(DisplayHandle::windows())
+#[cfg(windows)]
+mod owner {
+    use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+
+    /// The player's window, in the form rfd asks for.
+    pub struct Owner(pub std::num::NonZeroIsize);
+
+    impl HasWindowHandle for Owner {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            // SAFETY: the window is there for as long as the process
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(self.0))) })
+        }
+    }
+
+    impl HasDisplayHandle for Owner {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Ok(DisplayHandle::windows())
+        }
     }
 }
 

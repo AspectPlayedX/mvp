@@ -32,7 +32,7 @@ pub fn grab_small_frame(tools: &Tools, info: &MediaInfo, at: f64, tall: u32) -> 
     let mut filters = vec![format!("trim=start={:.6}", frame.at - key - 2.0 * GAP)];
     filters.extend(for_every_screen(video, Filters::needed_for(tools, video), width, height, "rgba"));
     let mut ask = command(tools.ffmpeg()?);
-    ask.args(QUIET).args(["-noaccurate_seek", "-ss", &format!("{:.6}", key + GAP), "-i"]).arg(&info.path);
+    ask.args(QUIET).args(["-noaccurate_seek", "-ss", &info.seek(key + GAP), "-i"]).arg(&info.path);
     ask.args(["-map", "0:V:0", "-vf", &filters.join(","), "-frames:v", "1", "-f", "rawvideo", "-"]);
     let ran = run(&mut ask, PATIENCE)?;
     if ran.stdout.len() != width as usize * height as usize * 4 {

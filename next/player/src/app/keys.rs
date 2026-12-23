@@ -218,7 +218,7 @@ impl Player {
         let open = self.clip.as_ref().map(|c| c.path.clone());
         let other = self.clips.cursor.clone().filter(|file| Some(file) != open.as_ref());
         if let Some(file) = other.clone().filter(|_| !self.ringed && fresh(ctx, Key::Enter)) {
-            self.load(ctx, &file, 0.0, true);
+            self.open(ctx, &file);
             return;
         }
         let files: Vec<PathBuf> = if self.picked.len() > 0 { self.picked.files() } else { other.into_iter().collect() };
@@ -413,7 +413,7 @@ impl Player {
         let Some(clip) = &self.clip else { return };
         if let Some(path) = self.folder.beside(&clip.path, by).map(ToOwned::to_owned) {
             let playing = self.transport.now();
-            self.load(ctx, &path, 0.0, !playing.paused || playing.ended);
+            self.pick_up(ctx, &path, !playing.paused || playing.ended);
         }
         // said even where there is nowhere to go
         if let Some((n, of)) = self.clip.as_ref().and_then(|c| self.folder.place(&c.path)) {
@@ -459,7 +459,7 @@ impl Player {
 
     fn can_be_marked(&mut self, now: &Now, at: f64) -> bool {
         if now.loaded && now.duration <= 0.0 {
-            self.say("Length unknown".into(), at);
+            self.say("Length Unknown".into(), at);
         }
         now.duration > crate::trim::SHORTEST
     }
@@ -527,17 +527,18 @@ impl Player {
         let state = self.transport.mpv.state();
         let subtitles: Vec<_> = state.tracks.iter().filter(|t| t.kind == Kind::Subtitle).collect();
         if subtitles.is_empty() {
-            return self.say("No subtitles".into(), now);
+            return self.say("No Subtitles".into(), now);
         }
         let next = subtitles.iter().position(|t| t.selected).map_or(0, |i| i + 1);
         match subtitles.get(next) {
             Some(track) => {
-                self.transport.mpv.set("sid", &track.id.to_string());
-                self.say(sound::names(subtitles.iter().copied()).swap_remove(next), now);
+                let (id, name) = (track.id, sound::names(subtitles.iter().copied()).swap_remove(next));
+                self.see(Some(id));
+                self.say(name, now);
             }
             None => {
-                self.transport.mpv.set("sid", "no");
-                self.say("Subtitles off".into(), now);
+                self.see(None);
+                self.say("Subtitles Off".into(), now);
             }
         }
     }

@@ -1,13 +1,11 @@
 //! An upright video out of a piece of the picture: the clip with a 9:16 frame on it that is pulled to where it matters.
 
-use eframe::egui::{CursorIcon, EventFilter, Modifiers, TextureHandle};
-use recoder::{Picture, VERTICAL};
+use eframe::egui::{CursorIcon, EventFilter, Modifiers};
+use recoder::VERTICAL;
 
 use super::*;
-use crate::later::Later;
+use crate::cinema::Cinema;
 
-/// How high the picture is read, in pixels.
-const TALL: u32 = 1080;
 /// It stays in the middle when it comes this near, in points.
 const NEAR: f32 = 6.0;
 /// An arrow key goes so far, of the whole way.
@@ -23,15 +21,13 @@ pub struct VerticalForm {
     pub at: f64,
     /// where the pointer has hold of it, from its middle
     held: Option<f32>,
-    moment: f64,
-    look: Later<Result<Picture, String>>,
-    shown: Option<TextureHandle>,
+    /// what the clip is shown at to begin with, in seconds
+    pub moment: f64,
 }
 
 impl VerticalForm {
-    /// `moment`: what the clip is shown at, in seconds.
     pub fn new(source: PathBuf, moment: f64) -> Self {
-        VerticalForm { source, part: None, tracks: vec![0], at: 0.5, held: None, moment, look: Later::default(), shown: None }
+        VerticalForm { source, part: None, tracks: vec![0], at: 0.5, held: None, moment }
     }
 
     pub fn of(mut self, part: Option<CutOptions>) -> Self {
@@ -51,31 +47,14 @@ impl VerticalForm {
         recoder::beside(self.part.as_ref().map_or(&self.source, |cut| &cut.target), " - Vertical")
     }
 
-    fn keep_up(&mut self, ctx: &Context, tools: &Tools, info: &MediaInfo) {
-        let (tools, info, at) = (tools.clone(), info.clone(), self.moment);
-        self.look.ask(ctx, move || recoder::grab_small_frame(&tools, &info, at, TALL));
-        if self.look.poll() {
-            if let Some(Ok(picture)) = self.look.get() {
-                self.shown = Some(super::blur::texture(ctx, picture));
-                self.look = Later::Here(Err(String::new()));
-            }
-        }
-    }
-
-    /// The clip in `place`, dark where nothing of it is kept. `share`: how much of its width and height is.
-    fn stage(&mut self, ui: &mut Ui, place: Rect, share: Option<(f64, f64)>) {
+    /// The clip in `place`, dark where nothing of it is kept. `share`: how much of its width and height is. Returns the frame.
+    fn stage(&mut self, ui: &mut Ui, cinema: &Cinema, place: Rect, share: Option<(f64, f64)>) -> Id {
         let id = ui.scope_id().with("frame");
         let response = ui.interact(place, id, if share.is_some() { Sense::click_and_drag() } else { Sense::hover() });
-        ui.painter().rect_filled(place, 6.0, theme::veil(5.0));
-        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        if let Some(picture) = &self.shown {
-            ui.painter().image(picture.id(), place, whole, Color32::WHITE);
-        } else if let Some(Err(why)) = self.look.get() {
-            ui.painter().text(place.center(), Align2::CENTER_CENTER, why, theme::text(12.0), T2);
-        }
+        controls::screen(ui, cinema, place);
         let Some((wide, high)) = share else {
             response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Preview"));
-            return;
+            return id;
         };
         let size = vec2(place.width() * wide as f32, place.height() * high as f32);
         let across = wide < 1.0;
@@ -116,6 +95,7 @@ impl VerticalForm {
         }
         ui.painter().rect_stroke(frame, 2.0, Stroke::new(2.0, T1), StrokeKind::Inside);
         theme::focus_ring(ui, &response, place, 2.0);
+        id
     }
 }
 
@@ -124,34 +104,32 @@ pub enum VerticalAction {
     Crop,
 }
 
-pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &mut Settings, encoders: Option<&EncoderInfo>, tools: Option<&Tools>) -> Option<VerticalAction> {
+pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &mut Settings, encoders: Option<&EncoderInfo>, cinema: &mut Cinema) -> Option<VerticalAction> {
     let problem = picture_problem(known);
     let facts = known.and_then(|k| k.as_ref().ok()).filter(|_| problem.is_none());
     let video = facts.and_then(|f| f.info.video.as_ref());
-    if let (Some(tools), Some(facts), Some(_)) = (tools, facts, video) {
-        form.keep_up(ui.ctx(), tools, &facts.info);
-    }
-    let after = video.map(|v| format!(" · {} × {} · {} fps", v.width, v.height, v.fps.round())).unwrap_or_default();
+    let after = video.map(|v| format!(" · {} × {} · {} FPS", v.width, v.height, v.fps.round())).unwrap_or_default();
     let (name, after, color) = about(&form.source, form.part.as_ref(), after);
     let share = video.and_then(|v| recoder::vertical_frame(v.width, v.height));
-    let pressed = page(ui, "Vertical crop", Some((&name, &after, color)), |ui| {
+    let pressed = page(ui, "Vertical Crop", Some((&name, &after, color)), |ui| {
         let shape = video.map_or(vec2(16.0, 9.0), |v| vec2(v.width.max(1) as f32, v.height.max(1) as f32));
         // all of the dialog without scrolling, if the window has room for that
         let (wide, view) = (ui.available_width(), ui.clip_rect().height() - 2.0 * RING);
         let least = view.clamp(48.0, 120.0);
-        let high = (view - GAP - ROW).clamp(least, (wide * 9.0 / 16.0).max(least));
+        let high = (view - 2.0 * (GAP + ROW)).clamp(least, (wide * 9.0 / 16.0).max(least));
         let (_, room) = ui.allocate_space(vec2(wide, high));
         let size = shape * (room.width() / shape.x).min(room.height() / shape.y);
-        form.stage(ui, Rect::from_center_size(room.center(), size), share);
+        let frame = form.stage(ui, cinema, Rect::from_center_size(room.center(), size), share);
+        controls::controls(ui, cinema, Some(frame));
         encoder_row(ui, &mut settings.hardware, CodecKey::H264, encoders, None);
 
         let outcome = match (problem, video, share) {
             (Some((says, detail)), ..) => Outcome::error(says, detail),
             (_, None, _) => Outcome::UNKNOWN,
-            (.., None) => Outcome::error("Already vertical", ""),
+            (.., None) => Outcome::error("Already Vertical", ""),
             (_, Some(v), Some((wide, high))) => {
                 let from = [(v.width, wide), (v.height, high)].map(|(side, share)| (f64::from(side) * share).round());
-                Outcome::new(format!("{} × {} · {} fps", VERTICAL.0, VERTICAL.1, v.fps.round().min(60.0)), format!("From {} × {}", from[0], from[1]))
+                Outcome::new(format!("{} × {} · {} FPS", VERTICAL.0, VERTICAL.1, v.fps.round().min(60.0)), format!("From {} × {}", from[0], from[1]))
             }
         };
         let possible = problem.is_none() && (video.is_none() || share.is_some());

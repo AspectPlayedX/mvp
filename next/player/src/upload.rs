@@ -39,10 +39,10 @@ impl Expiry {
 
     pub fn label(self) -> &'static str {
         match self {
-            Expiry::Hour => "1 hour",
-            Expiry::HalfDay => "12 hours",
-            Expiry::Day => "1 day",
-            Expiry::ThreeDays => "3 days",
+            Expiry::Hour => "1 Hour",
+            Expiry::HalfDay => "12 Hours",
+            Expiry::Day => "1 Day",
+            Expiry::ThreeDays => "3 Days",
         }
     }
 
@@ -171,7 +171,7 @@ impl Read for Outgoing {
                 }
             }
             // said here, or it would look like the connection's fault
-            Err(_) => drop(self.news.send(News::Over(Err("Can't read file".into())))),
+            Err(_) => drop(self.news.send(News::Over(Err("Can't Read File".into())))),
         }
         read
     }
@@ -195,11 +195,11 @@ pub fn upload(path: &Path, host: Host, userhash: Option<&str>, cancel: &Cancelle
 }
 
 fn upload_to(api: &str, fields: &[(&str, &str)], path: &Path, host: Host, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<String, String> {
-    let unreadable = |e: io::Error| if e.kind() == ErrorKind::NotFound { "File not found" } else { "Can't read file" };
+    let unreadable = |e: io::Error| if e.kind() == ErrorKind::NotFound { "File Not Found" } else { "Can't Read File" };
     let file = File::open(path).map_err(unreadable)?;
     let size = file.metadata().map_err(unreadable)?.len();
     if size > host.max_bytes() {
-        return Err(format!("{} takes up to {} MB", host.name(), host.max_bytes() >> 20));
+        return Err(format!("{} Takes Up To {} MB", host.name(), host.max_bytes() >> 20));
     }
     let form = form(fields, "fileToUpload", path);
     let agent = agent(None);
@@ -226,7 +226,7 @@ fn upload_to(api: &str, fields: &[(&str, &str)], path: &Path, host: Host, cancel
             Ok(News::Over(Err(_))) | Err(_) if cancel.is_cancelled() => return Err("Cancelled".into()),
             Ok(News::Over(result)) => return result,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Err("Upload broke off".into()),
+            Err(RecvTimeoutError::Disconnected) => return Err("Upload Broke Off".into()),
         }
     }
 }
@@ -253,7 +253,7 @@ pub fn get(url: &str, host: &str, patience: Duration, most: u64) -> Result<Strin
     let mut response = agent(Some(patience)).get(url).call().map_err(|e| reason(&e, host))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("{host} error {status}"));
+        return Err(format!("{host} Error {status}"));
     }
     response.body_mut().with_config().limit(most).read_to_string().map_err(|e| reason(&e, host))
 }
@@ -262,7 +262,7 @@ pub fn get(url: &str, host: &str, patience: Duration, most: u64) -> Result<Strin
 fn complaint(status: u16, text: &str, host: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim_end_matches('.');
     if line.is_empty() || line.starts_with('<') || line.chars().count() > 80 {
-        format!("{host} error {status}")
+        format!("{host} Error {status}")
     } else {
         format!("{host}: {line}")
     }
@@ -271,12 +271,12 @@ fn complaint(status: u16, text: &str, host: &str) -> String {
 /// Why there was no answer. ureq's own words are for programmers.
 fn reason(error: &Error, host: &str) -> String {
     match error {
-        Error::Timeout(Timeout::RecvResponse | Timeout::RecvBody | Timeout::Global) => format!("No answer from {host}"),
-        Error::Timeout(Timeout::PerWrite) => "Connection lost".into(),
+        Error::Timeout(Timeout::RecvResponse | Timeout::RecvBody | Timeout::Global) => format!("No Answer From {host}"),
+        Error::Timeout(Timeout::PerWrite) => "Connection Lost".into(),
         Error::Io(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof) => {
-            "Connection lost".into()
+            "Connection Lost".into()
         }
-        _ => format!("{host} can't be reached"),
+        _ => format!("{host} Can't Be Reached"),
     }
 }
 
@@ -288,11 +288,11 @@ pub fn delete(url: &str, userhash: &str) -> Result<(), String> {
 fn delete_at(api: &str, url: &str, userhash: &str) -> Result<(), String> {
     let name = url.rsplit('/').next().unwrap_or_default();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
-        return Err("Not a Catbox link".into());
+        return Err("Not A Catbox Link".into());
     }
     let hash = userhash.trim();
     if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("Userhash required".into());
+        return Err("Userhash Required".into());
     }
     let mut response = agent(Some(Duration::from_secs(30)))
         .post(api)
@@ -524,12 +524,14 @@ mod tests {
         let took = cancelled_after(api.replace("http:", "https:"), Clip::new("shake", b"x"), &there);
         assert!(took < AT_ONCE, "{took:?}");
         server.join().unwrap();
-        // and one where nobody picks up, which Windows takes two seconds to believe
+        // and one where nobody picks up, which Windows takes two seconds to believe, and others none
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let (tx, there) = channel();
-        tx.send(()).unwrap();
-        let took = cancelled_after(format!("http://{free}/"), Clip::new("nobody", b"x"), &there);
-        assert!(took < AT_ONCE, "{took:?}");
+        if cfg!(windows) {
+            let (tx, there) = channel();
+            tx.send(()).unwrap();
+            let took = cancelled_after(format!("http://{free}/"), Clip::new("nobody", b"x"), &there);
+            assert!(took < AT_ONCE, "{took:?}");
+        }
         // before it has begun
         let cancel = Canceller::default();
         cancel.cancel();
@@ -561,8 +563,8 @@ mod tests {
     fn what_goes_wrong_is_said_in_a_few_words() {
         let said = [
             ("412 Precondition Failed", "No files given.\n", "Catbox: No files given"),
-            ("502 Bad Gateway", "<html>\n<h1>502</h1></html>", "Catbox error 502"),
-            ("500 Internal Server Error", "", "Catbox error 500"),
+            ("502 Bad Gateway", "<html>\n<h1>502</h1></html>", "Catbox Error 502"),
+            ("500 Internal Server Error", "", "Catbox Error 500"),
             ("200 OK", "Down for maintenance", "Catbox: Down for maintenance"),
         ];
         let clip = Clip::new("words", b"x");
@@ -576,18 +578,18 @@ mod tests {
         }
         // hangs up in the middle
         let (api, server) = host(|mut stream| stream.read_exact(&mut [0; 100_000]).unwrap());
-        assert_eq!(send(&api, &Clip::big("lost", 50 << 20), &Canceller::default(), &mut |_| {}).unwrap_err(), "Connection lost");
+        assert_eq!(send(&api, &Clip::big("lost", 50 << 20), &Canceller::default(), &mut |_| {}).unwrap_err(), "Connection Lost");
         server.join().unwrap();
-        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        assert_eq!(send(&format!("http://{free}/"), &clip, &Canceller::default(), &mut |_| {}).unwrap_err(), "Catbox can't be reached");
-        assert_eq!(reason(&Error::Timeout(Timeout::RecvResponse), "Litterbox"), "No answer from Litterbox");
-        assert_eq!(upload(Path::new("C:/nowhere/x.mp4"), Host::Catbox, None, &Canceller::default(), &mut |_| {}).unwrap_err(), "File not found");
+        // a port that no system gives to the servers of the other tests
+        assert_eq!(send("http://127.0.0.1:1/", &clip, &Canceller::default(), &mut |_| {}).unwrap_err(), "Catbox Can't Be Reached");
+        assert_eq!(reason(&Error::Timeout(Timeout::RecvResponse), "Litterbox"), "No Answer From Litterbox");
+        assert_eq!(upload(Path::new("C:/nowhere/x.mp4"), Host::Catbox, None, &Canceller::default(), &mut |_| {}).unwrap_err(), "File Not Found");
     }
 
     #[test]
     fn too_big_is_refused_before_sending() {
         let clip = Clip::big("big", Host::Catbox.max_bytes() + 1);
-        assert_eq!(upload(&clip.0, Host::Catbox, None, &Canceller::default(), &mut |_| {}).unwrap_err(), "Catbox takes up to 200 MB");
+        assert_eq!(upload(&clip.0, Host::Catbox, None, &Canceller::default(), &mut |_| {}).unwrap_err(), "Catbox Takes Up To 200 MB");
     }
 
     #[test]
@@ -606,8 +608,8 @@ mod tests {
         assert_eq!(delete_at(&api, LINK, "abc"), Err("Catbox: No such file".into()));
         server.join().unwrap();
         // checked before anyone is asked
-        assert_eq!(delete("https://files.catbox.moe/../../x?", "abc"), Err("Not a Catbox link".into()));
-        assert_eq!(delete(LINK, ""), Err("Userhash required".into()));
+        assert_eq!(delete("https://files.catbox.moe/../../x?", "abc"), Err("Not A Catbox Link".into()));
+        assert_eq!(delete(LINK, ""), Err("Userhash Required".into()));
     }
 
     #[test]

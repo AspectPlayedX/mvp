@@ -9,9 +9,14 @@ use std::time::{Duration, SystemTime};
 use crate::job::is_running;
 use crate::{ext_of, is_video_path, VIDEO_SUFFIXES};
 
-/// Without its extension, in the units Windows counts. It allows 255; this leaves room for " (2)" and for what goes
+/// Without its extension, in the units the system counts. It allows 255; this leaves room for " (2)" and for what goes
 /// around the names of our work files.
 const LONGEST: usize = 230;
+
+/// What a letter counts for: Windows goes by UTF-16, others by bytes.
+fn units(c: char) -> usize {
+    if cfg!(windows) { c.len_utf16() } else { c.len_utf8() }
+}
 
 /// The audio types `audio_extension` hands out.
 const AUDIO_SUFFIXES: [&str; 7] = [".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".mka"];
@@ -47,11 +52,11 @@ fn tidy(name: &str) -> String {
     if is_device(device) { format!("{device}_{}", &kept[device.len()..]) } else { kept.to_string() }
 }
 
-/// As much of it as so many of Windows' units hold.
-fn beginning(text: &str, mut units: usize) -> &str {
+/// As much of it as so many units hold.
+fn beginning(text: &str, mut room: usize) -> &str {
     let mut fits = |c: char| {
-        let left = units.checked_sub(c.len_utf16());
-        units = left.unwrap_or(0);
+        let left = room.checked_sub(units(c));
+        room = left.unwrap_or(0);
         left.is_some()
     };
     let end = text.char_indices().find(|(_, c)| !fits(*c)).map_or(text.len(), |(i, _)| i);
@@ -60,7 +65,7 @@ fn beginning(text: &str, mut units: usize) -> &str {
 
 /// The name of a file with something added to it, before the extension. If that gets too long, the name gives way.
 pub(crate) fn extended(name: &str, added: &str) -> String {
-    let room = LONGEST.saturating_sub(added.encode_utf16().count());
+    let room = LONGEST.saturating_sub(added.chars().map(units).sum());
     format!("{}{added}", beginning(name, room))
 }
 
@@ -308,19 +313,19 @@ pub(crate) mod tests {
     #[test]
     fn over_long_names_are_cut_between_characters() {
         let name = file_name(&format!("x{}", "😀".repeat(300)), ".mp4");
-        assert_eq!(name.encode_utf16().count(), 233);
+        assert_eq!(name.chars().map(units).sum::<usize>(), 233);
         assert!(name.starts_with("x😀😀") && name.ends_with("😀.mp4"));
         // a space that ends up last goes too
         assert_eq!(file_name(&format!("{} tail", "a".repeat(229)), ".mp4"), format!("{}.mp4", "a".repeat(229)));
         assert_eq!(extended("clip", " (converted)"), "clip (converted)");
-        assert_eq!(extended(&"é".repeat(251), " (converted)"), format!("{} (converted)", "é".repeat(218)));
+        assert_eq!(extended(&"é".repeat(251), " (converted)"), format!("{} (converted)", "é".repeat(218 / units('é'))));
     }
 
     #[test]
     fn every_name_we_give_fits() {
         let dir = folder("longest");
         // as long as a name can be
-        let longest = "ü".repeat(251);
+        let longest = "ü".repeat(251 / units('ü'));
         for name in [longest.clone(), extended(&longest, " (Discord 100 MB)")] {
             let taken = dir.join(name + ".mp4");
             fs::write(&taken, b"x").unwrap();
@@ -419,7 +424,7 @@ pub(crate) mod tests {
         }
         sweep_scratch(&dir);
         assert!(others.iter().all(|name| dir.join(name).exists()), "none is a day old");
-        assert!(!cfg!(windows) || !dir.join(left).exists(), "who made it has ended");
+        assert!(!dir.join(left).exists(), "who made it has ended");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

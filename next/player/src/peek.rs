@@ -351,7 +351,8 @@ impl Camera {
             self.open = Some(question.path.clone());
             (self.card, self.slow) = (!another, false);
             let (seek, decoder) = (if exact { "yes" } else { "no" }, if self.card { "auto-copy-safe" } else { "no" });
-            self.command(&["loadfile", &question.path.to_string_lossy(), "replace", "-1", &format!("start={at:.3},hr-seek={seek},hwdec={decoder}")]);
+            let options = format!("start={at:.3},hr-seek={seek},hwdec={decoder}");
+            ffi::load(&question.path.to_string_lossy(), &options, |args| unsafe { ffi::mpv_command_async(self.handle, 0, args) });
         } else {
             self.command(&["seek", &format!("{at:.3}"), if exact { "absolute+exact" } else { "absolute+keyframes" }]);
         }

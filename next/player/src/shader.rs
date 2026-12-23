@@ -22,18 +22,18 @@ pub fn is_here() -> bool {
 
 /// Blocks for a minute at most. The error is for the screen.
 pub fn download() -> Result<(), String> {
-    let file = file().ok_or("No folder to save to")?;
+    let file = file().ok_or("No Folder To Save To")?;
     get(LATEST, RELEASES, &file)
 }
 
 fn get(latest: &str, releases: &str, file: &Path) -> Result<(), String> {
     let ask = |url: &str| upload::get(url, "GitHub", Duration::from_secs(30), MOST);
-    let link = asset(&ask(latest)?, releases).ok_or("Shader not found on GitHub")?;
+    let link = asset(&ask(latest)?, releases).ok_or("Shader Not Found On GitHub")?;
     let shader = ask(&link)?;
     if !shader.contains("//!HOOK") {
-        return Err("Not a shader".into());
+        return Err("Not A Shader".into());
     }
-    settings::replace(file, &shader).map_err(|_| "Can't save shader".into())
+    settings::replace(file, &shader).map_err(|_| "Can't Save Shader".into())
 }
 
 /// The link to the one for twice the size, with 16 layers, in what GitHub says about a release. From its author's own
@@ -79,7 +79,7 @@ mod tests {
         let file = folder.join("FSRCNNX.glsl");
         let release = |at: &str| format!("{{\"browser_download_url\":\"{at}x/FSRCNNX_x2_16-0-4-1.glsl\"}}");
         let at = serve(|at| vec![release(at), "<html>Sign in</html>".into()]);
-        assert_eq!(get(&at, &at, &file), Err("Not a shader".into()));
+        assert_eq!(get(&at, &at, &file), Err("Not A Shader".into()));
         assert!(!file.exists());
         let at = serve(|at| vec![release(at), "//!HOOK LUMA\n".into()]);
         assert_eq!(get(&at, &at, &file), Ok(()));

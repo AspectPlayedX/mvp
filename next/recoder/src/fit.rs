@@ -17,7 +17,7 @@ use crate::cut::copy_heard;
 use crate::errors::explain_io;
 use crate::ffmpeg::{worker, Tools};
 use crate::frames::{stretch, Stretch, GAP};
-use crate::job::{run_job, Canceller, CANCELLED, QUIET, REPORT};
+use crate::job::{run_job, Canceller, CANCELLED, QUIET, REPORT, TIMED};
 use crate::names::{extended, file_size, sweep, unique_path, Kind, Scratch, Work};
 use crate::probe::{accept, probe, MediaInfo, Video};
 use crate::sound::{self, Sound};
@@ -57,10 +57,10 @@ impl Clarity {
 
     pub fn word(self) -> &'static str {
         match self {
-            Clarity::Sharp => "sharp",
-            Clarity::Clear => "clear",
-            Clarity::Soft => "soft",
-            Clarity::Blurry => "blurry",
+            Clarity::Sharp => "Sharp",
+            Clarity::Clear => "Clear",
+            Clarity::Soft => "Soft",
+            Clarity::Blurry => "Blurry",
         }
     }
 }
@@ -133,10 +133,10 @@ pub struct Encoding {
 }
 
 impl Encoding {
-    /// e.g. "720p · 24 fps · 1.7 Mbps"
+    /// e.g. "720p · 24 FPS · 1.7 Mbps"
     pub fn describe(&self) -> String {
         let rate = if self.video_kbps >= 1000 { format!("{:.1} Mbps", self.video_kbps as f64 / 1000.0) } else { format!("{} kbps", self.video_kbps) };
-        format!("{}p · {} fps · {rate}", self.width.min(self.height), self.fps.round())
+        format!("{}p · {} FPS · {rate}", self.width.min(self.height), self.fps.round())
     }
 
     fn preset(&self) -> &'static str {
@@ -480,19 +480,23 @@ impl Job<'_> {
             push(&["-hwaccel", "auto"]);
         }
         if let Some(s) = self.stretch {
-            push(&["-noaccurate_seek", "-ss", &format!("{:.6}", s.key + GAP)]);
+            push(&["-noaccurate_seek", "-ss", &self.info.seek(s.key + GAP)]);
+        } else {
+            a.extend(self.info.whole().into_iter().map(OsString::from));
         }
+        let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
         push(&["-i"]);
         a.push(source());
         let mut from = 0;
         if let Some(s) = self.stretch.filter(|_| !first_pass && *self.sound != Sound::Silent) {
             // the sound is read by itself, since it doesn't begin at a keyframe
-            a.extend(["-ss", &format!("{:.6}", s.start), "-t", &format!("{:.6}", self.duration), "-i"].map(OsString::from));
+            a.extend(["-ss", &self.info.seek(s.start), "-t", &format!("{:.6}", self.duration), "-i"].map(OsString::from));
             a.push(source());
             from = 1;
         }
         let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
         push(&["-map", "0:V:0", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-vf", &self.filters(e)]);
+        push(&TIMED);
         a.extend(video_arguments(encoder, e, self.duration, pass).into_iter().map(OsString::from));
         if first_pass {
             a.extend(["-an", "-f", "null"].map(OsString::from));
@@ -529,7 +533,7 @@ pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event
     }
     let megabytes = options.target_bytes / 1_000_000;
     if let FitAction::TooLong { needed_mb } = action {
-        return Err(format!("Too long for {megabytes} MB, needs {needed_mb} MB"));
+        return Err(format!("Too Long For {megabytes} MB, Needs {needed_mb} MB"));
     }
     let video = info.picture()?;
 
@@ -554,7 +558,7 @@ pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event
         }
     }
 
-    let (mut encoding, sound) = source.encode(options.target_bytes, options.prefs).map_err(|mb| format!("Too long for {megabytes} MB, needs {mb} MB"))?;
+    let (mut encoding, sound) = source.encode(options.target_bytes, options.prefs).map_err(|mb| format!("Too Long For {megabytes} MB, Needs {mb} MB"))?;
     let scratch = Scratch::new().map_err(|e| explain_io(&e))?;
     let log = scratch.join("passes");
     let log = log.as_path();
@@ -600,7 +604,7 @@ pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event
         // same picture, a little fewer bits: it was planned for this size and only just missed
         encoding = Encoding { video_kbps, clarity: Clarity::of(bpp(video_kbps, encoding.width, encoding.height, encoding.fps)), ..encoding };
     }
-    Err(format!("Can't get it under {megabytes} MB"))
+    Err(format!("Can't Get It Under {megabytes} MB"))
 }
 
 #[cfg(test)]
@@ -707,7 +711,7 @@ mod tests {
         assert_eq!((e.width, e.height, e.fps), (1280, 720, 24.0));
         assert!(e.scale && e.change_fps);
         assert_eq!(e.clarity, Clarity::Clear);
-        assert_eq!(e.describe(), "720p · 24 fps · 1.7 Mbps");
+        assert_eq!(e.describe(), "720p · 24 FPS · 1.7 Mbps");
     }
 
     #[test]

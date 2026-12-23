@@ -1,7 +1,6 @@
 //! The clips as files: choosing one, dropping one on the window, copying, recycling and bringing back. Whatever Windows or
 //! a disk may take its time over is done on another thread, and its answer taken up here.
 
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread;
@@ -17,7 +16,7 @@ use super::sound::Heard;
 use super::{Facts, Player};
 use crate::folder::{dir_name, Entry};
 use crate::library::rebased;
-use crate::shell::{self, Trashed};
+use crate::shell::{self, Trashed, BIN, NOT_RECYCLED};
 use crate::theme::{self, T1, T2};
 use crate::{folder, motion, mpv, upload};
 
@@ -45,6 +44,9 @@ pub enum Answer {
     Shifted(Instant, Shift, Vec<(PathBuf, Result<PathBuf, String>)>),
     Made(PathBuf, Result<(), String>),
     PresetGone(Result<(), String>),
+    /// the player was to be the one that videos open with
+    #[cfg(not(windows))]
+    Default(Result<(), String>),
     /// an upload was deleted from its host
     Unshared(String, Result<(), String>),
 }
@@ -63,6 +65,8 @@ pub struct Binned {
     trashed: Trashed,
     /// it was the open one: brought back, it is opened again
     was_open: bool,
+    /// it was a favourite, and is one again then
+    starred: bool,
 }
 
 /// Why files or a folder are being called something else, or put elsewhere.
@@ -112,7 +116,9 @@ pub const SOON: Duration = Duration::from_millis(300);
 
 /// Wait until the file can be moved: until everybody who had it open lets that happen. That may be mpv still closing it,
 /// or an ffmpeg that was reading its sound.
+#[cfg(windows)]
 pub fn wait_until_free(file: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
     const DELETE: u32 = 0x1_0000;
     const IN_USE: i32 = 32;
     let until = Instant::now() + Duration::from_secs(3);
@@ -121,6 +127,10 @@ pub fn wait_until_free(file: &Path) {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Here it can be moved at any time: whoever has it open keeps it.
+#[cfg(not(windows))]
+pub fn wait_until_free(_file: &Path) {}
 
 /// The clipboard belongs to whoever sits at the computer: a player under test leaves it alone.
 pub fn clipboard(fill: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -165,10 +175,10 @@ impl Player {
     fn answer(&mut self, ctx: &Context, answer: Answer) {
         match answer {
             Answer::First(Some(path)) => self.open(ctx, &path),
-            Answer::First(None) | Answer::Newest(None) => self.tell("No videos"),
+            Answer::First(None) | Answer::Newest(None) => self.tell("No Videos"),
             Answer::Newest(Some(path)) if self.clip.as_ref().is_some_and(|c| c.path == path) => {
                 let now = ctx.input(|i| i.time);
-                self.say("Newest clip".into(), now);
+                self.say("Newest Clip".into(), now);
             }
             Answer::Newest(Some(path)) => self.open(ctx, &path),
             Answer::Copied(path, heard, Ok(size)) => {
@@ -179,31 +189,40 @@ impl Player {
                     self.tell(text);
                 }
             }
-            Answer::Copied(_, _, Err(why)) => self.regret("Copy failed", &why),
-            Answer::CopiedFrame(Ok([w, h])) => self.tell(format!("Frame copied · {w} × {h}")),
-            Answer::CopiedFrame(Err(why)) => self.regret("Copy failed", &why),
-            Answer::CopiedAll(count, Ok(size)) => self.tell(format!("{} copied · {}", clips(count), recoder::human_size(size))),
-            Answer::CopiedAll(_, Err(why)) => self.regret("Copy failed", &why),
+            Answer::Copied(_, _, Err(why)) => self.regret("Copy Failed", &why),
+            Answer::CopiedFrame(Ok([w, h])) => self.tell(format!("Frame Copied · {w} × {h}")),
+            Answer::CopiedFrame(Err(why)) => self.regret("Copy Failed", &why),
+            Answer::CopiedAll(count, Ok(size)) => self.tell(format!("{} Copied · {}", clips(count), recoder::human_size(size))),
+            Answer::CopiedAll(_, Err(why)) => self.regret("Copy Failed", &why),
             Answer::Recycled(when, all) => {
                 all.iter().for_each(|(path, ..)| self.folder.has_left(path));
                 self.look_again(ctx);
                 let (count, mut binned, mut deleted, mut failed) = (all.len(), Vec::new(), 0, None);
-                for (_, was_open, result) in all {
+                let mut unstarred = false;
+                for (path, was_open, result) in all {
+                    let starred = result.is_ok() && self.library.is_starred(&path);
+                    if starred {
+                        self.library.star(&path, false);
+                        unstarred = true;
+                    }
                     match result {
-                        Ok(Some(trashed)) => binned.push(Binned { trashed, was_open }),
+                        Ok(Some(trashed)) => binned.push(Binned { trashed, was_open, starred }),
                         Ok(None) => deleted += 1,
                         Err(why) => failed = Some(why),
                     }
+                }
+                if unstarred {
+                    self.keep_library();
                 }
                 // there is nothing to bring back of what is still there, or gone for good
                 self.undo_next &= !binned.is_empty();
                 let some = |n: usize, does: &str| if count == 1 { does.to_owned() } else { format!("{} {}", clips(n), does.to_lowercase()) };
                 match (binned.len(), failed) {
                     (0, Some(why)) if why == "Cancelled" => self.tell(why),
-                    (0, Some(why)) => self.regret("Recycling failed", &why),
+                    (0, Some(why)) => self.regret(NOT_RECYCLED, &why),
                     (0, None) => self.tell(some(deleted, "Deleted")),
-                    (n, None) => self.offer(if count == 1 { "Moved to Recycle Bin".into() } else { format!("{} moved to Recycle Bin", clips(n)) }, vec![("Undo", Do::Undo)]),
-                    (n, Some(why)) => self.offer(format!("{n} of {count} moved to Recycle Bin: {why}"), vec![("Undo", Do::Undo)]),
+                    (n, None) => self.offer(if count == 1 { format!("Moved To {BIN}") } else { format!("{} Moved To {BIN}", clips(n)) }, vec![("Undo", Do::Undo)]),
+                    (n, Some(why)) => self.offer(format!("{n} Of {count} Moved To {BIN}: {why}"), vec![("Undo", Do::Undo)]),
                 }
                 if !binned.is_empty() {
                     self.deeds.keep(when, Deed::Recycled(binned));
@@ -211,7 +230,12 @@ impl Player {
             }
             Answer::Restored(when, all) => {
                 let (count, mut left, mut failed, mut open) = (all.len(), Vec::new(), None, None);
+                let mut starred = false;
                 for (binned, result) in all {
+                    if result.is_ok() && binned.starred {
+                        self.library.star(&binned.trashed.file, true);
+                        starred = true;
+                    }
                     match result {
                         Ok(()) if binned.was_open => open = Some(binned.trashed.file),
                         Ok(()) => {}
@@ -221,14 +245,17 @@ impl Player {
                         }
                     }
                 }
+                if starred {
+                    self.keep_library();
+                }
                 match open {
                     Some(file) => self.open(ctx, &file),
                     None => self.look_again(ctx),
                 }
                 match failed {
                     None if count == 1 => self.tell("Restored"),
-                    None => self.tell(format!("{} restored", clips(count))),
-                    Some(why) => self.regret("Restoring failed", &why),
+                    None => self.tell(format!("{} Restored", clips(count))),
+                    Some(why) => self.regret("Restoring Failed", &why),
                 }
                 if !left.is_empty() {
                     self.deeds.keep(when, Deed::Recycled(left));
@@ -240,15 +267,19 @@ impl Player {
                 self.start.seek = Some(dir);
                 self.look_again(ctx);
             }
-            Answer::Made(_, Err(why)) => self.regret("Folder not created", &why),
+            Answer::Made(_, Err(why)) => self.regret("Folder Not Created", &why),
             Answer::PresetGone(Ok(())) => {}
-            Answer::PresetGone(Err(why)) => self.regret("Preset not deleted", &why),
+            Answer::PresetGone(Err(why)) => self.regret("Preset Not Deleted", &why),
+            #[cfg(not(windows))]
+            Answer::Default(Ok(())) => self.tell("Default For Videos"),
+            #[cfg(not(windows))]
+            Answer::Default(Err(why)) => self.regret("Not Set As Default", &why),
             Answer::Unshared(url, Ok(())) => {
                 self.forget_upload(&url);
-                self.tell("Deleted from Catbox");
+                self.tell("Deleted From Catbox");
             }
             // it may have been uploaded without the account, or be gone already
-            Answer::Unshared(url, Err(why)) => self.offer(format!("Delete failed: {why}"), vec![("Forget", Do::Forget(url))]),
+            Answer::Unshared(url, Err(why)) => self.offer(format!("Delete Failed: {why}"), vec![("Forget", Do::Forget(url))]),
         }
     }
 
@@ -256,7 +287,7 @@ impl Player {
 
     pub(super) fn pick_file(&mut self, ctx: &Context) {
         if cfg!(feature = "robot") {
-            return self.tell("Open dialog");
+            return self.tell("Open Dialog");
         }
         let folder = Some(Path::new(&self.settings.last_folder)).filter(|f| !f.as_os_str().is_empty());
         self.picker.video(ctx, Purpose::Open, folder);
@@ -265,7 +296,7 @@ impl Player {
     /// Which directory the start screen shows.
     pub(super) fn pick_directory(&mut self, ctx: &Context) {
         if cfg!(feature = "robot") {
-            return self.tell("Directory dialog");
+            return self.tell("Directory Dialog");
         }
         self.picker.folder(ctx, Purpose::Directory, self.directory().as_deref());
     }
@@ -273,7 +304,7 @@ impl Player {
     /// Where clips are saved from now on.
     pub(super) fn pick_clip_folder(&mut self, ctx: &Context) {
         if cfg!(feature = "robot") {
-            return self.tell("Folder dialog");
+            return self.tell("Folder Dialog");
         }
         let own = self.clip.as_ref().and_then(|c| c.path.parent());
         self.picker.folder(ctx, Purpose::ClipFolder, self.settings.export_folder.as_deref().or(own));
@@ -291,7 +322,7 @@ impl Player {
         match self.kind_of(&path) {
             Dropped::Folder | Dropped::Clip => self.take_in(ctx, path),
             Dropped::Subtitles => self.add_subtitles(&path),
-            Dropped::Else => self.tell("Not a video"),
+            Dropped::Else => self.tell("Not A Video"),
         }
     }
 
@@ -333,9 +364,9 @@ impl Player {
         }
         let Some((_, kind)) = &self.held else { return };
         let (says, taken) = match kind {
-            Dropped::Clip | Dropped::Folder => ("Drop to play", true),
-            Dropped::Subtitles => ("Drop to add subtitles", true),
-            Dropped::Else => ("Not a video", false),
+            Dropped::Clip | Dropped::Folder => ("Drop To Play", true),
+            Dropped::Subtitles => ("Drop To Add Subtitles", true),
+            Dropped::Else => ("Not A Video", false),
         };
         // the pictures on the start screen would be read before the words
         let dim = if self.clip.is_some() { 50.0 } else { 80.0 };
@@ -389,17 +420,17 @@ impl Player {
     pub(super) fn copy_frame(&mut self, ctx: &Context) {
         let (Some(path), Some(tools)) = (self.current().map(Path::to_path_buf), self.tools.get().cloned()) else { return };
         let at = self.transport.now().position;
-        self.ask(ctx, "Copying frame", move || Answer::CopiedFrame(frame_to_clipboard(&tools, &path, at)));
+        self.ask(ctx, "Copying Frame", move || Answer::CopiedFrame(frame_to_clipboard(&tools, &path, at)));
     }
 
     // Recycling
 
-    /// Delete: to the Recycle Bin, and on to the next clip.
+    /// Delete: to the Recycle Bin, and on to the clip before it.
     pub(super) fn recycle(&mut self, ctx: &Context) {
         // also one that can't be played
         let failed = self.clip.as_ref().filter(|_| self.error.is_some()).map(|c| c.path.as_path());
         let Some(path) = self.current().or(failed.filter(|path| path.exists())).map(Path::to_path_buf) else { return };
-        let next = self.folder.beside(&path, 1).or(self.folder.beside(&path, -1)).map(Path::to_path_buf);
+        let next = self.folder.beside(&path, -1).or(self.folder.beside(&path, 1)).map(Path::to_path_buf);
         self.put_away(ctx, path, next);
     }
 
@@ -418,7 +449,7 @@ impl Player {
         let open = self.clip.as_ref().map(|c| c.path.clone()).filter(|open| files.contains(open));
         let next = open.and_then(|open| {
             let beside = |by: isize| (1..).map(|n| self.folder.beside(&open, n * by)).take_while(Option::is_some).flatten().find(|path| !files.iter().any(|file| file == path));
-            beside(1).or(beside(-1)).map(Path::to_path_buf)
+            beside(-1).or(beside(1)).map(Path::to_path_buf)
         });
         self.bin(ctx, files, next);
     }
@@ -441,10 +472,8 @@ impl Player {
         self.start.ask_again();
         let open = self.clip.as_ref().map(|c| c.path.clone()).filter(|open| files.contains(open));
         if open.is_some() {
-            let now = self.transport.now();
             match next {
-                // playing or paused, as it was
-                Some(next) => self.load(ctx, &next, 0.0, !now.paused || now.ended || self.error.is_some()),
+                Some(next) => self.pick_up(ctx, &next, true),
                 None => self.close(),
             }
         }
@@ -563,16 +592,16 @@ impl Player {
         self.undo_next &= !there.is_empty();
         match (shift, failed) {
             (Shift::Rename, None) => self.tell("Renamed"),
-            (Shift::Rename, Some(why)) => self.regret("Rename failed", why),
+            (Shift::Rename, Some(why)) => self.regret("Rename Failed", why),
             (Shift::Undo, None) => self.tell("Undone"),
-            (Shift::Undo, Some(why)) => self.regret("Undo failed", why),
+            (Shift::Undo, Some(why)) => self.regret("Undo Failed", why),
             (Shift::Move, None) => {
                 let dir = there[0].1.parent().map(dir_name).unwrap_or_default();
-                let what = if count == 1 { "Moved".into() } else { format!("{} moved", clips(count)) };
-                self.offer(format!("{what} to {dir}"), vec![("Undo", Do::Undo)]);
+                let what = if count == 1 { "Moved".into() } else { format!("{} Moved", clips(count)) };
+                self.offer(format!("{what} To {dir}"), vec![("Undo", Do::Undo)]);
             }
-            (Shift::Move, Some(why)) if there.is_empty() => self.regret("Move failed", why),
-            (Shift::Move, Some(why)) => self.offer(format!("{} of {count} moved: {why}", there.len()), vec![("Undo", Do::Undo)]),
+            (Shift::Move, Some(why)) if there.is_empty() => self.regret("Move Failed", why),
+            (Shift::Move, Some(why)) => self.offer(format!("{} Of {count} Moved: {why}", there.len()), vec![("Undo", Do::Undo)]),
         }
         if shift != Shift::Undo && !there.is_empty() {
             self.deeds.keep(when, Deed::Shifted(there));
@@ -596,13 +625,14 @@ impl Player {
         for piece in &mut self.pieces {
             rebased(&piece.source, old, new).into_iter().for_each(|there| piece.source = there);
         }
+        self.watched.moved(old, new);
         if self.library.moved(old, new) {
             self.keep_library();
         }
     }
 
     pub(super) fn make_folder(&mut self, ctx: &Context, dir: PathBuf) {
-        self.ask(ctx, "Creating folder", move || {
+        self.ask(ctx, "Creating Folder", move || {
             let made = std::fs::create_dir(&dir).map_err(|e| shell::why(&e));
             Answer::Made(dir, made)
         });
@@ -674,8 +704,10 @@ mod tests {
         assert!(matches!(deeds.0.pop(), Some((when, Deed::Shifted(_))) if when == second));
     }
 
+    #[cfg(windows)]
     #[test]
     fn waits_for_whoever_has_the_file_and_no_longer() {
+        use std::os::windows::fs::OpenOptionsExt;
         let file = std::env::temp_dir().join(format!("mvp-next-free-{}.tmp", std::process::id()));
         std::fs::write(&file, "x").unwrap();
         // shares everything but deleting, as ffmpeg does

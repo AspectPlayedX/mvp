@@ -1,5 +1,5 @@
-//! Clips pulled off a list: onto a folder here, which moves them, or out of the window into another program, which gets
-//! copies.
+//! Clips pulled off a list: onto a folder here, which moves them, or, on Windows, out of the window into another program, which
+//! gets copies.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,6 +11,7 @@ use eframe::egui::{self, vec2, Align2, Context, CursorIcon, Id, Key, Order, Poin
 use super::start::Thumbnail;
 use super::{Facts, Player};
 use crate::input::fresh;
+use crate::native::DRAGS_OUT;
 use crate::theme::{self, T1};
 
 /// Points the pointer has to go before it is no longer a click.
@@ -111,7 +112,10 @@ impl Player {
         if !ctx.input(|i| i.pointer.primary_down()) {
             return self.let_fall(ctx, true);
         }
-        let Some(at) = ctx.input(|i| i.pointer.latest_pos()).filter(|at| f.window.contains(*at) && f.active) else {
+        let Some(at) = ctx.input(|i| i.pointer.latest_pos()).filter(|at| !DRAGS_OUT || f.window.contains(*at) && f.active) else {
+            if !DRAGS_OUT {
+                return;
+            }
             // on into another program, or onto the desktop
             pull.out = Some(Instant::now());
             // a player under test keeps to its own window
