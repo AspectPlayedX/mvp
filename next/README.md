@@ -7,7 +7,7 @@ A clone of [Mvp](../README.md), rebuilt to look, run and feel better. It has its
 
 ## Running
 
-`libmpv-2.dll` goes next to the exe (see [Mvp](../README.md#running)). Cutting, sharing and the loudness in the seek bar need `ffmpeg.exe` and `ffprobe.exe`, next to the exe or on the PATH.
+`libmpv-2.dll` goes next to the exe (see [Mvp](../README.md#install)). Cutting, sharing and the loudness in the seek bar need `ffmpeg.exe` and `ffprobe.exe`, next to the exe or on the PATH.
 
 ```powershell
 cd next
