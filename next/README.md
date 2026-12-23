@@ -1,6 +1,6 @@
 # Mvp Next
 
-A clone of [Mvp](../README.md), rebuilt to look, run and feel better. It has its own exe, settings and single window, so both can be used side by side. On its first start it takes over Mvp's settings and list of uploads.
+[Mvp](../README.md), rebuilt to look, run and feel better. Where the first version is still installed, both run side by side: this one has its own exe, settings and single window. On its first start it takes over the settings and list of uploads of the first.
 
 - `player/` – the window: libmpv for the picture, egui for everything on it
 - `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of Mvp's port of shujaly's Recoder
@@ -114,6 +114,8 @@ Both are in the right-click menu, next to Fit For Discord, Share and Re-encode. 
 ```powershell
 cargo test
 ```
+
+On Windows the player's tests need `libmpv-2.dll` in `target\debug` as well, or they don't start. Every push runs all of them on Windows and Linux, see [`test.yml`](../.github/workflows/test.yml).
 
 Those that need the real thing are skipped without it: `RECODER_TEST_FFMPEG_DIR` names a folder with `ffmpeg.exe` and `ffprobe.exe`, `MVP_TEST_CLIP` a video with sound for the ones that start libmpv.
 

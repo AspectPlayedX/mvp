@@ -1203,13 +1203,14 @@ pub(crate) mod tests {
     #[test]
     fn a_window_that_learns_its_scale_late_keeps_the_size_it_was_given() {
         with_window(|window, native| {
-            let (given, twice) = (picture(window), sized(300, 200, 2000, 1200));
+            // Windows makes no window larger than the screen, whichever that is here
+            let (given, other) = (picture(window), sized(300, 200, 900, 560));
             native.arriving.set(Some(given));
-            let scale = || unsafe { SendMessageW(window, WM_DPICHANGED, Some(WPARAM(96 << 16 | 96)), Some(LPARAM(&raw const twice as isize))) };
+            let scale = || unsafe { SendMessageW(window, WM_DPICHANGED, Some(WPARAM(96 << 16 | 96)), Some(LPARAM(&raw const other as isize))) };
             scale();
             assert_eq!(picture(window), given);
             scale();
-            assert_eq!(outline(window), twice, "but only once");
+            assert_eq!(outline(window), other, "but only once");
         });
     }
 

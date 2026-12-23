@@ -116,12 +116,7 @@ Press <kbd>F1</kbd> in the player for all of them.
 
 ## In this repository
 
-| Folder | |
-|---|---|
-| [`next/`](next) | Mvp as shown here: the player and its recoder. [Full guide](next/README.md) |
-| [`player/`](player), [`recoder/`](recoder) | The first version, which still builds and runs beside it |
-
-Run the tests with `cargo test`, in `next/` or here for the first version.
+Everything is in [`next/`](next): the player, the recoder that works on the clips, and the installer. The [full guide](next/README.md) says more about each, and how to run the tests.
 
 <div align="center">
 <br>
