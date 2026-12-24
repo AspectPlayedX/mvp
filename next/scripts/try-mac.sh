@@ -376,9 +376,8 @@ state
 open settings
 wait 1
 tap Set As Default
-wait 4
+wait 2.5
 say SCREEN
-wait 4
 look default
 state
 END
@@ -491,7 +490,8 @@ if runs; then kill -9 "$(player)"; fi
 check 'and has written down where its window was' grep -q '^window=' "$settings"
 
 check 'it starts without a file' within 30 open -a "$app"
-sleep 12
+# by then the clips on the page have been read, for the pointer to look through them
+sleep 40
 screen mvp-start
 used() { ps -o cputime= -p "$(player)" | awk -F '[:.]' '{ print ($1 * 60 + $2) * 100 + $3 }'; }
 from=$(used)
