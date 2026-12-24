@@ -139,6 +139,10 @@ pub fn upscale(tools: &Tools, options: &UpscaleOptions, cancel: &Canceller, on_f
         run.args(QUIET);
         if options.scaler == Scaler::Fsrcnnx {
             run.args(["-init_hw_device", "vulkan"]);
+            // in MVP.app ffmpeg has Vulkan beside it, but asks macOS for it by name alone, which doesn't look there
+            if let Some(libraries) = ffmpeg.parent().and_then(Path::parent).map(|contents| contents.join("Frameworks")).filter(|dir| cfg!(target_os = "macos") && dir.is_dir()) {
+                run.env("DYLD_LIBRARY_PATH", libraries);
+            }
             if let Some(folder) = shader.and_then(Path::parent).filter(|f| !f.as_os_str().is_empty()) {
                 // the filter can't be told a whole path without its colon being taken for something else
                 run.current_dir(whole(folder));

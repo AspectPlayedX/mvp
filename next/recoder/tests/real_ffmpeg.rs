@@ -635,11 +635,13 @@ fn every_scaler_makes_the_same_picture_larger() {
     let shader = room.folder.join("some folder").join("FSRCNNX.glsl");
     fs::create_dir_all(shader.parent().unwrap()).unwrap();
     fs::write(&shader, "//!HOOK LUMA\n//!BIND HOOKED\n//!DESC nothing\nvec4 hook() {\n    return HOOKED_tex(HOOKED_pos);\n}\n").unwrap();
+    // a computer may lack it, but MVP.app has its own, which has to work
+    let brings_vulkan = room.tools.ffmpeg.as_ref().unwrap().ancestors().nth(2).is_some_and(|contents| contents.join("Frameworks/libvulkan.1.dylib").is_file());
     for (n, scaler) in Scaler::ALL.into_iter().enumerate() {
         let codec = if n % 2 == 0 { CodecKey::H264 } else { CodecKey::H265 };
         let options = UpscaleOptions { shader: Some(shader.clone()), ..larger(&source, scaler, codec) };
         let done = upscale(&room.tools, &options, &Canceller::default(), &mut |_| {});
-        if scaler == Scaler::Fsrcnnx && done.is_err() {
+        if scaler == Scaler::Fsrcnnx && done.is_err() && !brings_vulkan {
             eprintln!("skipped: no Vulkan, {done:?}");
             continue;
         }
