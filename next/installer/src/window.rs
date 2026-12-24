@@ -3,6 +3,7 @@
 //! A pane of frosted glass lies over a picture, and on it the words for what comes along. Its bright edge is the progress: it
 //! moves to the left, takes the words with it, and what is behind it is clear. Taking the player away is the same backwards.
 
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -173,8 +174,8 @@ pub fn run() -> eframe::Result {
     let removing = me.file_name().is_some_and(|name| name.eq_ignore_ascii_case(UNINSTALL));
     // a folder that is somebody's current one can't be deleted
     let _ = std::env::set_current_dir(std::env::temp_dir());
-    // all that is packed but the player, libmpv and the script belongs to ffmpeg
-    let is_tool = |name: &str| ![PLAYER, "libmpv-2.dll", SCRIPT].contains(&name);
+    // all else that is packed belongs to ffmpeg
+    let is_tool = |name: &str| ![PLAYER, "libmpv-2.dll", SCRIPT, "licences.txt"].contains(&name);
     let (stage, size, tools) = match Pack::open(&me) {
         Ok(pack) => (Stage::Ready, pack.size(), pack.size_of(is_tool)),
         Err(_) if removing => (Stage::Ready, 0, 0),
@@ -201,7 +202,7 @@ pub fn run() -> eframe::Result {
         &format!("{NAME} Setup"),
         options,
         Box::new(move |cc| {
-            theme::install(&cc.egui_ctx);
+            furnish(&cc.egui_ctx);
             motion::set_reduced(&cc.egui_ctx, !animations());
             #[cfg(feature = "robot")]
             crate::robot::prepare(&cc.egui_ctx);
@@ -209,6 +210,13 @@ pub fn run() -> eframe::Result {
             Ok(Box::new(setup))
         }),
     )
+}
+
+/// The player's fonts and colours. They are made for the dark: where Windows is set to light, egui would draw the letters for that,
+/// and the row of pixels at the top of the window that is Windows' own would be white (see `frame`).
+fn furnish(ctx: &Context) {
+    theme::install(ctx);
+    ctx.set_theme(egui::Theme::Dark);
 }
 
 /// Windows' "Animation effects". They are on unless it says otherwise.
@@ -232,7 +240,7 @@ fn script(file: &Path, arguments: &[&str]) -> Result<(), String> {
         .env_remove("PSModulePath")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("PowerShell didn't start: {e}"))?;
+        .map_err(|e| format!("PowerShell Didn't Start: {e}"))?;
     if ran.status.success() {
         return Ok(());
     }
@@ -243,18 +251,38 @@ fn script(file: &Path, arguments: &[&str]) -> Result<(), String> {
 fn complaint(said: &str) -> String {
     let words: Vec<&str> = said.lines().take_while(|l| !l.starts_with("At ")).flat_map(str::split_whitespace).collect();
     let text: String = words.join(" ").chars().take(150).collect();
-    if text.is_empty() { "Windows refused a change".into() } else { text }
+    if text.is_empty() { "Windows Refused A Change".into() } else { text }
+}
+
+/// Another program has it.
+const SHARING_VIOLATION: i32 = 32;
+
+/// Two that work at once would pull the files from under each other. This one is alone until the file is dropped, or it ends in
+/// any other way: then Windows takes the file away.
+fn alone() -> Result<fs::File, String> {
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let (dir, mut only) = (std::env::temp_dir(), fs::OpenOptions::new());
+    only.write(true).create(true).share_mode(0).custom_flags(DELETE_ON_CLOSE);
+    fs::create_dir_all(&dir).and_then(|()| only.open(dir.join("mvp-setup.lock"))).map_err(|e| match e.raw_os_error() {
+        Some(SHARING_VIOLATION) => format!("{NAME} Setup Is Already Running"),
+        _ => e.to_string(),
+    })
+}
+
+/// Whether both lead to the same folder. A program is told its path the way it was typed.
+fn is_same(a: &Path, b: &Path) -> bool {
+    a == b || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// A player that runs would write its settings over the new ones, and keeps its files from being removed.
 fn expect_closed() -> Result<(), String> {
-    const SHARING_VIOLATION: i32 = 32;
     // a program that runs can't be written to
     let open = fs::OpenOptions::new().write(true).open(folder().join(PLAYER)).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION));
-    if open { Err(format!("{NAME} is open. Close it first")) } else { Ok(()) }
+    if open { Err(format!("{NAME} Is Open. Close It First")) } else { Ok(()) }
 }
 
 fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<(), String> {
+    let _alone = alone()?;
     expect_closed()?;
     let mut pack = std::env::current_exe().and_then(|me| Pack::open(&me)).map_err(|e| e.to_string())?;
     let staging = std::env::temp_dir().join(format!("mvp-setup-{}", std::process::id()));
@@ -273,18 +301,19 @@ fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<
         script(&staging.join(SCRIPT), &arguments)?;
         // the player knows best how to write that down
         let kept = Command::new(folder().join(PLAYER)).args(["--without", &features.without()]).status();
-        if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, but the choice of features wasn't saved".into()) }
+        if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, But The Choice Of Tools Wasn't Saved".into()) }
     });
     let _ = fs::remove_dir_all(&staging);
     done
 }
 
 fn uninstall() -> Result<(), String> {
+    let _alone = alone()?;
     expect_closed()?;
     let dir = folder();
     // This one can't be deleted either, but it can be moved, on the same drive. Windows clears that folder now and then.
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let inside = me.parent() == Some(&dir);
+    let inside = me.parent().is_some_and(|at| is_same(at, &dir));
     let away = dir.parent().and_then(Path::parent).unwrap_or(&dir).join("Temp").join(format!("mvp-uninstall-{}.exe", std::process::id()));
     if inside {
         away.parent().map(fs::create_dir_all).transpose().and_then(|_| fs::rename(&me, &away)).map_err(|e| e.to_string())?;
@@ -356,6 +385,11 @@ impl eframe::App for Setup {
         if let Some(robot) = &mut self.robot {
             robot.read(output);
         }
+    }
+
+    /// This is done for a minimised window too, of which nothing is drawn.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.stay(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -557,10 +591,6 @@ impl Setup {
         self.early = now < deaf || (ctx.input(|i| i.pointer.any_click()) && self.pressed < deaf);
 
         let working = self.is_working();
-        // half an installation is worse than waiting for the rest
-        if working && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        }
         let on_pixel = |v: f32| (v * ctx.pixels_per_point()).round() / ctx.pixels_per_point();
         let wide = window.width();
         let edge = on_pixel(if self.removing { wide * part } else { wide * (1.0 - part) - self.given(part, now) }.max(0.0));
@@ -629,6 +659,13 @@ impl Setup {
             }
             // Windows leaves this choice to its own page
             Does::SetAsDefault => start(Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=mvp")),
+        }
+    }
+
+    /// Half an installation is worse than waiting for the rest.
+    fn stay(&self, ctx: &Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && matches!(*self.told.lock().unwrap(), Stage::Working(_)) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
     }
 
@@ -1047,7 +1084,41 @@ mod tests {
     fn an_error_is_whole_and_without_where_it_was() {
         let said = "Copy-Item : Cannot find path 'C:\\x' because \r\nit does not exist.\r\nAt C:\\install.ps1:78 char:5\r\n+ Copy-Item\r\n";
         assert_eq!(complaint(said), "Copy-Item : Cannot find path 'C:\\x' because it does not exist.");
-        assert_eq!(complaint(""), "Windows refused a change");
+        assert_eq!(complaint(""), "Windows Refused A Change");
+    }
+
+    #[test]
+    fn the_script_runs_and_complains_in_a_folder_with_any_name() {
+        let dir = std::env::temp_dir().join(format!("mvp-script-{} O'Brien & J\u{f6}rg \u{41f}\u{451}\u{442}\u{440} \u{7530}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(SCRIPT);
+        // what the real one does about its errors, and an error that names the folder
+        let real = include_str!("../../scripts/install.ps1");
+        let begins = real.find("$ErrorActionPreference").unwrap()..real.find("$name =").unwrap();
+        let last = "[IO.File]::WriteAllText((Join-Path $Source 'told'), $Source)\nGet-Item -LiteralPath (Join-Path $Source 'missing')\n'went on'\n";
+        fs::write(&file, format!("param([string]$Source, [switch]$Update)\n{}{last}", &real[begins])).unwrap();
+        let source = dir.to_string_lossy();
+        let why = script(&file, &["-Source", &source, "-Update"]).unwrap_err();
+        let missing = format!("Cannot find path '{}' because it does not exist.", dir.join("missing").display());
+        assert_eq!((why, fs::read_to_string(dir.join("told")).unwrap().as_str()), (missing.chars().take(150).collect(), &*source));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(script(&file, &[]).is_err());
+    }
+
+    #[test]
+    fn only_one_works_at_a_time() {
+        let first = alone().unwrap();
+        assert_eq!(alone().unwrap_err(), "MVP Setup Is Already Running");
+        drop(first);
+        assert!(alone().is_ok() && !std::env::temp_dir().join("mvp-setup.lock").exists());
+    }
+
+    #[test]
+    fn a_folder_is_the_same_however_it_is_written() {
+        let dir = std::env::temp_dir();
+        let shouted = PathBuf::from(dir.to_string_lossy().to_uppercase());
+        assert!(is_same(&dir, &shouted) && is_same(&dir.join("missing"), &dir.join("missing")));
+        assert!(!is_same(&dir, dir.parent().unwrap()) && !is_same(&dir, &dir.join("missing")));
     }
 
     #[test]
@@ -1130,7 +1201,7 @@ mod tests {
     impl Tried {
         fn new(stage: Stage, removing: bool) -> Tried {
             let ctx = Context::default();
-            theme::install(&ctx);
+            furnish(&ctx);
             let size = if removing { 0 } else { 332_000_000 };
             let setup = Setup { size, removing, ..Setup::new(stage) };
             let mut tried = Tried { ctx, setup, size: SIZE, maximised: false, now: 0.0, again: Default::default(), cursor: Default::default() };
@@ -1366,6 +1437,33 @@ mod tests {
         assert!(broken.hand(&[MARK]).0.is_empty() && broken.hand(&[FIRST_WORD]).0.is_empty());
         assert_eq!(broken.hand(&[MAIN]).0, [Does::Close]);
         assert!(Tried::new(Stage::Ready, true).hand(&[MARK]).0.is_empty());
+    }
+
+    #[test]
+    fn the_work_can_t_be_cut_off_not_even_in_a_minimised_window() {
+        for (stage, stays) in [(Stage::Ready, false), (Stage::Working(0.4), true), (Stage::Done, false), (Stage::Failed("Why".into()), false)] {
+            let tried = Tried::new(stage, false);
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(raw.viewport_id).or_default().events.push(egui::ViewportEvent::Close);
+            // nothing is drawn of a minimised one: this is all it hears
+            let minimised = tried.ctx.run_logic(&raw, |ctx| tried.setup.stay(ctx)).viewport_commands;
+            let kept = |commands: &[ViewportCommand]| commands.contains(&ViewportCommand::CancelClose);
+            assert_eq!(minimised.get(&egui::ViewportId::ROOT).is_some_and(|commands| kept(commands)), stays);
+            // it is over, but the line isn't there yet
+            *tried.setup.told.lock().unwrap() = Stage::Done;
+            assert!(tried.ctx.run_logic(&raw, |ctx| tried.setup.stay(ctx)).viewport_commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn windows_is_told_that_the_window_is_dark() {
+        let mut setup = Setup::new(Stage::Ready);
+        let ctx = Context::default();
+        furnish(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| _ = setup.show(ui));
+        output.textures_delta.clear();
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&ViewportCommand::SetTheme(egui::SystemTheme::Dark)), "{commands:?}");
     }
 
     #[test]

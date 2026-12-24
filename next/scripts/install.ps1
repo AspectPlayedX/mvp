@@ -6,14 +6,17 @@
 # -Uninstall, which Settings > Apps > Installed apps runs, takes everything back except the user's settings.
 param([string]$Source, [switch]$Update, [switch]$Desktop, [switch]$PlayerOnly, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
+# The setup program shows what went wrong: whole, in every language, and without where in here that was
+if ([Console]::IsErrorRedirected) { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false }
+trap { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 
 $name = 'MVP'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp'
 $exe = Join-Path $dest 'mvp.exe'
 $script = Join-Path $dest 'install.ps1'
 $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.lnk"
-$onDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk"
-$shell = New-Object -ComObject WScript.Shell
+# the desktop has no path while the drive it was moved to is missing: then this would lie in the program's own folder, and isn't made
+$onDesktop = [IO.Path]::Combine($dest, [Environment]::GetFolderPath('Desktop'), "$name.lnk")
 # what may be installed: the player with libmpv, and from the setup program its uninstaller, the licences and ffmpeg
 $ffmpeg = '(ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
 $ours = "(mvp\.exe|libmpv-2\.dll|uninstall\.exe|licences\.txt|$ffmpeg)"
@@ -50,16 +53,30 @@ function Install-File([string]$From, [string]$To) {
     Move-Item -LiteralPath "$To.new" -Destination $To
 }
 
-# Explorer keeps its own list of what opens what.
+# Explorer keeps its own list of what opens what. Telling it takes a compiler, which can't work where the name of the user has letters
+# that aren't in this Windows' code page. Then it finds out by itself, later
 function Send-AssociationsChanged {
-    Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, int f, System.IntPtr a, System.IntPtr b);'
-    [Win32.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    try {
+        Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, int f, System.IntPtr a, System.IntPtr b);'
+        [Win32.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    } catch { }
+}
+
+# WScript.Shell, which is known for this, fails at such names too. This one changes a shortcut that is there: an empty file will do.
+function Save-Shortcut([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { [IO.File]::Create($Path).Close() }
+    $folder = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $Path))
+    $link = $folder.ParseName((Split-Path $Path -Leaf)).GetLink
+    $link.Path = $exe
+    $link.WorkingDirectory = $dest
+    $link.Save()
 }
 
 if ($Uninstall) {
+    $shell = New-Object -ComObject WScript.Shell
     # 0x35: Retry and Cancel with a warning sign, 4: Retry
     while (Get-Process -Name 'mvp' -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
-        if ($shell.Popup("Close $name first", 0, $name, 0x35) -ne 4) { exit 1 }
+        if ($shell.Popup("Close $name First", 0, $name, 0x35) -ne 4) { exit 1 }
     }
     # a folder in use can't go, and Windows may have started this in it
     Set-Location $env:TEMP
@@ -83,7 +100,7 @@ if (-not $Source) { $Source = Join-Path $PSScriptRoot '..\target\release' }
 # a missing file ends the script here, before anything has changed
 'mvp.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) } | Out-Null
 # an old one that runs can't be removed, and would write its settings where nobody looks any more
-if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -in $firstExe, $oldExe) { throw "$name is open. Close it first" }
+if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -in $firstExe, $oldExe) { throw "$name Is Open. Close It First" }
 if (Test-Path -LiteralPath $oldOnDesktop) { $Desktop = $true }
 $files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$" | Where-Object { -not $PlayerOnly -or $_.Name -notmatch "^$ffmpeg$" }
 if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
@@ -94,13 +111,13 @@ if ($PlayerOnly) { Get-ChildItem -LiteralPath $dest -File | Where-Object Name -M
 Get-ChildItem -LiteralPath $dest -File -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
 
 $open = '"' + $exe + '" "%1"'
-Write-RegValue "$classes\$progId" '(default)' 'Video file'
+Write-RegValue "$classes\$progId" '(default)' 'Video File'
 Write-RegValue "$classes\$progId\DefaultIcon" '(default)' ('"' + $exe + '",0')
 Write-RegValue "$classes\$progId\shell\open\command" '(default)' $open
 Write-RegValue $app 'FriendlyAppName' $name
 Write-RegValue "$app\shell\open\command" '(default)' $open
 Write-RegValue "$own\Capabilities" 'ApplicationName' $name
-Write-RegValue "$own\Capabilities" 'ApplicationDescription' 'Minimal, lightweight video player'
+Write-RegValue "$own\Capabilities" 'ApplicationDescription' 'Minimal, Lightweight Video Player'
 foreach ($ext in $extensions) {
     Write-RegValue "$classes\$ext\OpenWithProgids" $progId ''
     Write-RegValue "$app\SupportedTypes" $ext ''
@@ -115,12 +132,8 @@ Send-AssociationsChanged
 foreach ($folder in (Split-Path $shortcut), (Split-Path $onDesktop) | Where-Object { Test-Path -LiteralPath $_ }) {
     Get-ChildItem -LiteralPath $folder -File -Filter "$name.lnk" | Where-Object Name -CNE "$name.lnk" | Rename-Item -NewName "$name.lnk" -ErrorAction SilentlyContinue
 }
-foreach ($path in @($shortcut) + @($onDesktop | Where-Object { $Desktop })) {
-    $link = $shell.CreateShortcut($path)
-    $link.TargetPath = $exe
-    $link.WorkingDirectory = $dest
-    $link.Save()
-}
+Save-Shortcut $shortcut
+if ($Desktop -and (Split-Path $onDesktop) -ne $dest) { Save-Shortcut $onDesktop }
 
 Write-RegValue $entry 'DisplayName' $name
 Write-RegValue $entry 'DisplayIcon' $exe

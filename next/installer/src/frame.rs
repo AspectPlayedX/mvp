@@ -1,24 +1,26 @@
-//! What Windows does with a window that has no frame, where it needs to be told: the round corners, and how large it is when it is
-//! maximised.
+//! What Windows does with a window that has no frame, where it needs to be told: the round corners, that it is dark, and how large it
+//! is when it is maximised.
 
 use eframe::CreationContext;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass};
 use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA};
-use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, NCCALCSIZE_PARAMS, WM_NCCALCSIZE, WM_NCDESTROY};
+use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, NCCALCSIZE_PARAMS, WM_NCCALCSIZE, WM_NCDESTROY, WM_SETTINGCHANGE};
 
 pub fn dress(cc: &CreationContext<'_>) {
     let Ok(RawWindowHandle::Win32(handle)) = cc.window_handle().map(|h| h.as_raw()) else { return };
     let window = HWND(handle.hwnd.get() as _);
     // Windows 11 rounds the corners of ordinary windows by itself, but not of one without a frame. Windows 10 ignores it
-    let round = 2u32;
-    unsafe {
-        let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), 4);
-        let _ = SetWindowSubclass(window, Some(on_message), 1, 0);
-    }
+    attribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, 2);
+    attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+    let _ = unsafe { SetWindowSubclass(window, Some(on_message), 1, 0) };
+}
+
+fn attribute(window: HWND, what: DWMWINDOWATTRIBUTE, value: u32) {
+    let _ = unsafe { DwmSetWindowAttribute(window, what, (&raw const value).cast(), 4) };
 }
 
 unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
@@ -27,6 +29,10 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
         // SAFETY: with this message lparam points to these, to be changed. winit has just put the whole of the work area into the first
         let r = unsafe { &mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0] };
         *r = short_of_bars(*r, hidden_bars(r));
+    }
+    if message == WM_SETTINGCHANGE {
+        // winit has just gone by what Windows is set to
+        attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     }
     if message == WM_NCDESTROY {
         let _ = unsafe { RemoveWindowSubclass(window, Some(on_message), 1) };
