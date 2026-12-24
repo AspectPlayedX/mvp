@@ -64,6 +64,29 @@ What differs from Windows:
 - `Set As Default` works once MVP is in Applications.
 - H.264 and H.265 are encoded by the Mac's own encoder when `GPU` is chosen.
 
+### Working on the Mac code
+
+What only the Mac needs is in `player/src/mac`; `main.rs` puts these files in the place of Windows' own, so what is `pub` in them has to keep its name.
+
+| File | What it does |
+|---|---|
+| `native.rs` | The window, its three buttons and menu, keeping the Mac awake, the user's preferences |
+| `screens.rs` | Where screens are, and what the menu bar and the Dock leave of them |
+| `instance.rs` | One player at a time, files from Finder, quitting |
+| `shell.rs` | Clipboard, Finder, links, `Set As Default` |
+| `trash_bin.rs` | To the Trash and back |
+| `fonts.rs` | The system's fonts |
+
+Worth knowing before changing them:
+
+- AppKit may only be called on the main thread, which is where the interface runs.
+- The window's buttons are made nearly invisible, not hidden: ⌘W and ⌘M press them.
+- winit's application delegate knows nothing of files, so it is given a class of ours, made from its own. AppKit looks at what a delegate can do only when it is set, so it is set again.
+- macOS may keep a program from reading the Trash, even what it put there. Such a clip is kept open, so that Undo can bring it back. Finder can't empty the Trash of it meanwhile, so at most 48 are.
+- A disk without clones, such as exFAT, gets a whole copy on the way back.
+- `scripts/pack-mac.sh` has to run in bash 3.2, which comes with macOS. The types of video in it and in `shell.rs` belong together; a test compares them.
+- `scripts/try-mac.sh` puts clips into Movies and writes settings, so it only runs on a machine that is thrown away afterwards.
+
 ## Shortcuts
 
 | Playback | | Trim | |

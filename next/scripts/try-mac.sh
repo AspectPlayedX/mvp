@@ -1,9 +1,5 @@
 #!/bin/bash
-# try-mac.sh <image.dmg> <player for testing> <folder>: installs MVP from its disk image and tries all of it that a machine can try.
-# What it finds, with pictures, goes to the folder. Every step is taken, whatever became of the one before; it fails at the end.
-# For a machine that is thrown away afterwards: it puts clips into Movies, moves the pointer and writes settings.
-# The player for testing is built with `cargo build -p player --features robot`.
-# shellcheck disable=SC2329,SC2016 # the functions are what `check` and `note` are given, and jq has names with a $ of its own
+# shellcheck disable=SC2329,SC2016
 set -uo pipefail
 
 [ "${GITHUB_ACTIONS:-}" ] || { echo 'Only for a machine that is thrown away afterwards' >&2; exit 1; }
@@ -22,23 +18,19 @@ failed=0
 
 say() { echo "$*" | tee -a "$out/result.txt"; }
 part() { say; say "== $*"; echo "== $*" >> "$log"; }
-# check <what should be so> <command>: whether it is
 check() {
     local what=$1
     shift
     echo "-- $what: $*" >> "$log"
     if "$@" >> "$log" 2>&1; then say "ok      $what"; else say "FAILED  $what"; failed=1; fi
 }
-# the same for what may well be otherwise on a machine without a graphics card or a person
 note() {
     local what=$1
     shift
     echo "-- $what: $*" >> "$log"
     if "$@" >> "$log" 2>&1; then say "ok      $what"; else say "no      $what"; fi
 }
-# within <seconds> <command>: macOS has no `timeout`
 within() { /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
-# Waits until a command succeeds, at most so many seconds
 until_true() {
     local most=$1
     shift
@@ -50,7 +42,6 @@ until_true() {
 }
 screen() { within 20 screencapture -x "$out/$1.png" >> "$log" 2>&1 || say "no      picture of the screen: $1"; }
 finish() {
-    # what crashed, if anything did
     mkdir -p "$out/crashes"
     cp "$HOME"/Library/Logs/DiagnosticReports/*.ips "$out/crashes/" 2> /dev/null
     cp "$settings" "$out/settings.txt" 2> /dev/null
@@ -74,11 +65,9 @@ rmdir "$mount"
 check 'its signature holds' codesign --verify --deep --strict --verbose=2 "$app"
 check 'its description is well-formed' plutil -lint "$app/Contents/Info.plist"
 plutil -p "$app/Contents/Info.plist" >> "$log" 2>&1
-# without a certificate it is refused, which is why a person has to allow it once
 note 'it is accepted without being asked about' spctl --assess --type execute -vv "$app"
 {
     echo 'Files that are named inside but not linked, so that they would be looked for while it runs:'
-    # grep would take minutes for files without lines
     within 120 /usr/bin/perl -0777 -ne 'print "$&\n" while m{/(?:opt/homebrew|usr/local)/[A-Za-z0-9._/\@+-]*\.(?:dylib|so|conf|json)}g' "$app"/Contents/MacOS/* "$app"/Contents/Frameworks/* |
         sort | uniq -c | sort -rn | head -n 60
 } >> "$log"
@@ -94,7 +83,6 @@ mkdir -p "$clips"
 check 'a clip with two audio tracks' make -f lavfi -i testsrc2=size=1920x1080:rate=60 -f lavfi -i "$(tone 440)" -f lavfi -i "$(tone 880)" -map 0 -map 1 -map 2 -t 12 \
     -c:v libx264 -preset ultrafast -g 120 -pix_fmt yuv420p -c:a aac -metadata:s:a:0 title=Game -metadata:s:a:1 title=Microphone "$replay"
 check 'a short one' make -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i "$(tone 330)" -t 8 -c:v libx264 -preset ultrafast -g 60 -pix_fmt yuv420p -c:a aac "$ace"
-# these two are played by the player as it is given away, so they have no sound
 check 'one in H.265' make -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 60 -c:v libx265 -preset ultrafast -x265-params log-level=error -pix_fmt yuv420p "$owls"
 check 'one for QuickTime' make -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 60 -c:v libx264 -preset ultrafast -pix_fmt yuv420p "$scrim"
 length() { "$ffprobe" -v error -show_entries format=duration -of csv=p=0 "$1"; }
@@ -120,7 +108,6 @@ install_name_tool -change "$linked" @executable_path/../Frameworks/libmpv.2.dyli
 plutil -replace CFBundleIdentifier -string com.mvp.player.robot "$robot/Contents/Info.plist"
 check 'the player for testing is put together' codesign --force --sign - "$robot"
 
-# The pictures the player has taken of itself, as files that anything can show
 pictures() {
     local file size
     for file in "$1"/*.rgba; do
@@ -129,7 +116,6 @@ pictures() {
         tail -c +9 "$file" | "$ffmpeg" -v error -y -f rawvideo -pixel_format rgba -video_size "$size" -i - -frames:v 1 "${file%.rgba}.png" >> "$log" 2>&1 && rm "$file"
     done
 }
-# play <name> [clip]: plays the script it is given in a window of its own. `say SCREEN name` in it takes a picture of the whole screen
 play() {
     local name=$1 folder=$out/$1 line code
     shift
@@ -144,7 +130,6 @@ play() {
     pictures "$folder"
     check "$name: it ends by itself" test "$code" = 0
 }
-# told <name> <question>: what the player said about itself, all of it in a list, as jq is asked
 told() { sed -n 's/^STATE //p' "$out/$1/said.txt" | tee -a "$log" | jq -s -e "$2"; }
 
 play start <<END
@@ -281,7 +266,6 @@ END
 check 'every dialog opens' told dialogs '.[0].panel == "features"'
 check 'keys go by their names on a Mac' grep -q '⌘' "$out/dialogs/shortcuts.json"
 
-# what has been made since the file $1, the latest first
 made() { find "$clips" -type f -newer "$1" ! -name '.*' -print0 | xargs -0 ls -t; }
 touch "$out/before"
 sleep 1
@@ -345,14 +329,12 @@ check 'a clip is encoded again' lasts "$(cat "$out/recode/made.txt")" 11.5 12.5
 note 'and by the hardware' grep videotoolbox "$out/recode/encoder.txt"
 
 part 'Started by the system'
-# launched <name> [file]: as Finder would start it, with a script
 launched() {
     local name=$1 folder=$out/$1
     shift
     mkdir -p "$folder"
     { cat; echo close; } > "$folder/steps.txt"
     touch "$folder/out.txt" "$folder/said.txt"
-    # one picture of the whole screen, where the script says SCREEN
     { until_true 50 grep -q '^SCREEN' "$folder/said.txt" && screen "$name/screen"; } &
     within 60 open -n -W --env MVP_ROBOT="$folder/steps.txt" --env MVP_PLACE=40,60,960,540 --env RUST_BACKTRACE=1 --stdout "$folder/out.txt" --stderr "$folder/said.txt" -a "$robot" "$@" >> "$log" 2>&1
     check "$name: it ends by itself" test "$?" = 0
@@ -394,7 +376,6 @@ osascript -e 'set volume output muted true' >> "$log" 2>&1
 player() { pgrep -x MVP | head -n 1; }
 runs() { [ "$(player)" ]; }
 is_gone() { ! runs; }
-# a file that plays is one the player has open
 plays() { lsof -a -p "$(player)" -- "$1"; }
 check 'open -a starts it' within 30 open -a "$app" "$owls"
 check 'and it plays the file it was given' until_true 20 plays "$owls"
@@ -409,7 +390,6 @@ check 'which then plays' until_true 15 plays "$owls"
 check 'all that was one player' test "$(player)" = "$first"
 
 cat > "$out/pointer.js" <<'END'
-// bounds | click x y [times] | drag x y by-x by-y: in MVP's window, from its top left corner, or its right edge below 0
 ObjC.import('CoreGraphics')
 const windows = () => ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)))
 function bounds() {
@@ -444,7 +424,6 @@ function run(words) {
 }
 END
 pointer() { within 20 osascript -l JavaScript "$out/pointer.js" "$@" 2>> "$log" | tee -a "$log"; }
-# whether two answers of `pointer` differ as jq is asked, with $a before and $b after
 differ() { jq -n -e --argjson a "$1" --argjson b "$2" "$3"; }
 before=$(pointer bounds)
 echo "the window: $before" >> "$log"
@@ -469,7 +448,6 @@ sleep 1.5
 screen mvp-settings
 note 'Escape is typed' type_in 'key code 53'
 sleep 1
-# beside the system's three buttons, where its own title bar would be
 pointer click 100 24 > /dev/null
 is_closed() { ! plays "$owls"; }
 note 'the way back in the title strip can be clicked' until_true 5 is_closed
@@ -490,7 +468,6 @@ if runs; then kill -9 "$(player)"; fi
 check 'and has written down where its window was' grep -q '^window=' "$settings"
 
 check 'it starts without a file' within 30 open -a "$app"
-# by then the clips on the page have been read, for the pointer to look through them
 sleep 40
 screen mvp-start
 used() { ps -o cputime= -p "$(player)" | awk -F '[:.]' '{ print ($1 * 60 + $2) * 100 + $3 }'; }
