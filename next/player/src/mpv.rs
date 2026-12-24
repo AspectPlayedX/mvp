@@ -73,6 +73,7 @@ mod system {
 mod system {
     use super::*;
     use eframe::glow::HasContext;
+    #[cfg(target_os = "linux")]
     use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
     type Lookup = dyn Fn(&CStr) -> *const c_void + Send + Sync;
@@ -81,7 +82,9 @@ mod system {
         /// what eframe looks OpenGL's functions up with
         lookup: Option<Arc<Lookup>>,
         /// the line to the X server or the Wayland desktop, and which of them it is
+        #[cfg(target_os = "linux")]
         line: usize,
+        #[cfg(target_os = "linux")]
         kind: c_int,
         /// there is no graphics card, as in a virtual machine: the processor draws
         slow: bool,
@@ -91,6 +94,7 @@ mod system {
 
     /// Once, before the renderer is made.
     pub fn set_screen(cc: &eframe::CreationContext<'_>) {
+        #[cfg(target_os = "linux")]
         let (kind, line) = match cc.display_handle().map(|h| h.as_raw()) {
             Ok(RawDisplayHandle::Xlib(x)) => (ffi::RENDER_PARAM_X11_DISPLAY, x.display.map_or(0, |d| d.as_ptr() as usize)),
             Ok(RawDisplayHandle::Wayland(w)) => (ffi::RENDER_PARAM_WL_DISPLAY, w.display.as_ptr() as usize),
@@ -99,9 +103,16 @@ mod system {
         // SAFETY: eframe has made its context the current one
         let slow = cc.gl.as_ref().is_some_and(|gl| {
             let name = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
-            ["llvmpipe", "softpipe", "swrast", "SWR"].iter().any(|slow| name.contains(slow))
+            ["llvmpipe", "softpipe", "swrast", "SWR", "Apple Software Renderer"].iter().any(|slow| name.contains(slow))
         });
-        let _ = SCREEN.set(Screen { lookup: cc.get_proc_address.clone(), line, kind, slow });
+        let _ = SCREEN.set(Screen {
+            lookup: cc.get_proc_address.clone(),
+            #[cfg(target_os = "linux")]
+            line,
+            #[cfg(target_os = "linux")]
+            kind,
+            slow,
+        });
     }
 
     /// Mesa's processor renderer draws nothing at all at random when mpv scales in its better ways, and is ten times quicker
@@ -118,12 +129,20 @@ mod system {
 
     /// Without this Intel's and AMD's decoders can't pass their pictures on inside the graphics card. Where a Wayland desktop
     /// shares no memory they can't either, and the library that tries to (libva) breaks down over it.
+    #[cfg(target_os = "linux")]
     pub fn screen() -> Option<RenderParam> {
         let usable = |screen: &&Screen| screen.line != 0 && (screen.kind != ffi::RENDER_PARAM_WL_DISPLAY || crate::outputs::share_memory());
         let screen = SCREEN.get().filter(usable)?;
         Some(RenderParam { kind: screen.kind, data: screen.line as *mut c_void })
     }
 
+    /// The Mac's decoder needs none.
+    #[cfg(target_os = "macos")]
+    pub fn screen() -> Option<RenderParam> {
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn cuda_init() -> *mut c_void {
         unsafe {
             let library = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_LAZY);
@@ -137,6 +156,7 @@ pub use system::set_screen;
 
 /// NVIDIA's decoder takes some 30 ms to wake up, once per process. mpv would do that on the window's thread, just before the
 /// first picture. Without such a card nothing happens.
+#[cfg(not(target_os = "macos"))]
 fn wake_decoder() {
     let init = system::cuda_init();
     if !init.is_null() {
@@ -529,6 +549,7 @@ impl Started {
         if let Some((path, start, looped)) = first {
             load(handle, &started.board, &path, start, looped);
         }
+        #[cfg(not(target_os = "macos"))]
         let _ = thread::Builder::new().name("wake decoder".into()).spawn(wake_decoder);
         Ok(started)
     }

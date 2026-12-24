@@ -82,7 +82,7 @@ impl Drop for OnCancel {
 
 /// Start a process that ends when we do, however we end: a crash or a kill must not leave ffmpeg writing on.
 pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     leash::tie(command);
     let child = command.spawn()?;
     #[cfg(windows)]
@@ -90,33 +90,37 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
     Ok(child)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use leash::is_running;
 
-/// Not asked anywhere else: what a process has left lying around goes when it is old.
-#[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn is_running(_process: u32) -> bool {
-    true
-}
-
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub(crate) use leash::give_way;
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 mod leash {
-    use std::ffi::{c_int, c_long, c_uint};
+    #[cfg(target_os = "linux")]
+    use std::ffi::c_long;
+    use std::ffi::{c_int, c_uint};
     use std::io;
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+    #[cfg(target_os = "macos")]
+    use std::process::{Child, Stdio};
+    #[cfg(target_os = "macos")]
+    use std::sync::Mutex;
 
+    #[cfg(target_os = "linux")]
     extern "C" {
         fn prctl(option: c_int, value: c_long, ...) -> c_int;
         fn getppid() -> c_int;
+    }
+
+    extern "C" {
         fn kill(process: c_int, signal: c_int) -> c_int;
         fn setpriority(which: c_uint, who: c_uint, priority: c_int) -> c_int;
     }
 
     /// Linux ends the process with the thread that started it. Whoever starts one waits for it on the same thread.
+    #[cfg(target_os = "linux")]
     pub fn tie(command: &mut Command) {
         const SET_DEATH_SIGNAL: c_int = 1;
         const KILL: c_long = 9;
@@ -129,6 +133,28 @@ mod leash {
                 if getppid() as u32 == ours { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) }
             });
         }
+    }
+
+    /// A Mac ends no process with another. So all that we start join the group of a shell that does nothing but wait for our
+    /// end.
+    #[cfg(target_os = "macos")]
+    pub fn tie(command: &mut Command) {
+        static GUARD: Mutex<Option<Child>> = Mutex::new(None);
+        let mut guard = super::locked(&GUARD);
+        if guard.as_mut().is_none_or(|shell| !matches!(shell.try_wait(), Ok(None))) {
+            *guard = self::guard().ok();
+        }
+        if let Some(shell) = guard.as_ref() {
+            command.process_group(shell.id() as i32);
+        }
+    }
+
+    /// Our end, of whatever kind, closes the pipe it reads from, and then it takes its group with it.
+    #[cfg(target_os = "macos")]
+    fn guard() -> io::Result<Child> {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "read -r _; kill -9 0"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        shell.process_group(0).spawn()
     }
 
     /// An encode gets what others leave of the processor, but never nothing: a tenth of a core that everybody wants.
@@ -157,6 +183,28 @@ mod leash {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
 
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_process_ends_with_its_guard_and_gives_way_meanwhile() {
+            use std::os::unix::process::CommandExt;
+            let mut guard = super::guard().unwrap();
+            let mut sleep = crate::ffmpeg::worker("/bin/sleep".as_ref());
+            let mut child = sleep.arg("60").stdout(Stdio::null()).process_group(guard.id() as i32).spawn().unwrap();
+            let asked = std::process::Command::new("/bin/ps").args(["-o", "nice=", "-p", &child.id().to_string()]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&asked.stdout).trim(), "10");
+            assert!(super::is_running(child.id()) && super::is_running(std::process::id()) && super::is_running(1));
+            // as our end would
+            drop(guard.stdin.take());
+            let began = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(began.elapsed() < Duration::from_secs(20), "it lives on");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = guard.wait();
+            assert!(!super::is_running(child.id()));
+        }
+
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_process_ends_with_whoever_started_it_and_gives_way_meanwhile() {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -396,7 +444,8 @@ pub(crate) fn run_job(ffmpeg: &mut Command, total: f64, cancel: &Canceller, on_f
         complaints
     });
     if let Some(stdout) = stdout {
-        each_line(stdout, |line| on_fraction_of(line, total, on_fraction));
+        let mut most = 0.0;
+        each_line(stdout, |line| on_fraction_of(line, total, &mut most, on_fraction));
     }
     over(cancel, &complaints.join().unwrap_or_default())
 }
@@ -427,12 +476,13 @@ pub(crate) fn run_picturing(
         }
     });
     let mut complaints = Complaints::default();
+    let mut most = 0.0;
     if let Some(stderr) = stderr {
         each_line(stderr, |line| {
             if !is_report(line) {
                 return complaints.add(line);
             }
-            on_fraction_of(line, total, on_fraction);
+            on_fraction_of(line, total, &mut most, on_fraction);
             if let Some(newest) = pictures.try_iter().last() {
                 on_picture(newest);
             }
@@ -465,11 +515,13 @@ fn over(cancel: &Canceller, complaints: &Complaints) -> Result<(), String> {
     }
 }
 
-fn on_fraction_of(line: &str, total: f64, on_fraction: &mut dyn FnMut(f64)) {
+/// `most` is how far it was: when one of several streams ends, ffmpeg goes back to the time of another.
+fn on_fraction_of(line: &str, total: f64, most: &mut f64, on_fraction: &mut dyn FnMut(f64)) {
     // despite the name, this is in microseconds
     if let Some(us) = line.strip_prefix("out_time_ms=").and_then(|v| v.parse::<f64>().ok()) {
         if total > 0.0 {
-            on_fraction((us / 1_000_000.0 / total).clamp(0.0, 0.999));
+            *most = (us / 1_000_000.0 / total).clamp(*most, 0.999);
+            on_fraction(*most);
         }
     }
 }
@@ -503,6 +555,15 @@ mod tests {
         // too late for the first call, so this one runs at once
         let _late = cancel.on_cancel(count(&calls));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn what_is_done_stays_done() {
+        let (mut most, mut heard) = (0.0, Vec::new());
+        for line in ["out_time_ms=N/A", "out_time_ms=-20000", "out_time_ms=1000000", "frame=30", "out_time_ms=950000", "out_time_ms=1500000", "out_time_ms=2100000"] {
+            on_fraction_of(line, 2.0, &mut most, &mut |done| heard.push(done));
+        }
+        assert_eq!(heard, [0.0, 0.5, 0.5, 0.75, 0.999]);
     }
 
     #[test]

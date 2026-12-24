@@ -139,9 +139,10 @@ mod tests {
     use super::*;
     use crate::desktop::native_path;
 
-    /// The same place in other letters, which only Windows takes for the same.
+    /// The same place in other letters, which Linux doesn't take for the same.
     fn otherwise(path: &str) -> PathBuf {
-        if cfg!(windows) { path.to_lowercase().into() } else { native_path(path) }
+        let path = native_path(path);
+        if cfg!(target_os = "linux") { path } else { path.to_string_lossy().to_lowercase().into() }
     }
 
     #[test]

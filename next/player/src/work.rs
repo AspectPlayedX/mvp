@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+#[cfg(target_os = "macos")]
+use std::os::darwin::fs::FileTimesExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileTimesExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -594,7 +596,7 @@ fn keep_date(file: &Path, original: Option<fs::Metadata>) {
     if let Ok(at) = was.modified() {
         times = times.set_modified(at);
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     if let Ok(at) = was.created() {
         times = times.set_created(at);
     }

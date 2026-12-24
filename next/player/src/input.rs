@@ -103,6 +103,42 @@ fn same(a: Modifiers, b: Modifiers) -> bool {
     (a.alt, a.shift, a.ctrl || a.command) == (b.alt, b.shift, b.ctrl || b.command)
 }
 
+/// Whether the open clip, or the ones chosen in a list, are to be thrown away. A Mac's own keyboard has no Delete but what is
+/// Backspace elsewhere, and Finder wants ⌘ with that.
+pub fn throws_away(ctx: &egui::Context) -> bool {
+    fresh(ctx, Key::Delete) || (cfg!(target_os = "macos") && fresh_with(ctx, Modifiers::COMMAND, Key::Backspace))
+}
+
+/// How a key is called here. The interface has the names a PC's keyboard has: "Ctrl+Shift+C". Other words stay as they are.
+#[cfg(not(target_os = "macos"))]
+pub fn key_name(key: &str) -> &str {
+    key
+}
+
+/// A Mac has signs for the keys that are held, and other keys for some things: "⇧⌘C".
+#[cfg(any(test, target_os = "macos"))]
+fn on_a_mac(key: &str) -> String {
+    let (held, key) = key.rsplit_once('+').unwrap_or(("", key));
+    // in the order that every menu there has them in
+    let signs = [("Alt", '⌥'), ("Shift", '⇧'), ("Ctrl", '⌘')].into_iter().filter(|(name, _)| held.split('+').any(|held| held == *name));
+    let mut signs: String = signs.map(|(_, sign)| sign).collect();
+    let key = match key {
+        "Delete" => "⌘⌫",
+        "Backspace" => "⌫",
+        "Enter" => "Return",
+        "F11" => "⌃⌘F",
+        "Arrows" if !signs.is_empty() => " Arrows",
+        other => other,
+    };
+    signs.push_str(key);
+    signs
+}
+
+#[cfg(target_os = "macos")]
+pub fn key_name(key: &str) -> String {
+    on_a_mac(key)
+}
+
 /// How far the wheel was turned, in notches: 1 for each step of an ordinary wheel, fractions for a touchpad.
 pub fn wheel(ctx: &egui::Context) -> f32 {
     ctx.input(|i| {
@@ -199,6 +235,18 @@ mod tests {
             assert!(!fresh(ctx, Key::Space), "taken by the first to ask");
         });
         frames(&[(Key::Period, Modifiers::NONE); 3], |_, ctx| assert_eq!(repeated(ctx, Key::Period), 1));
+    }
+
+    #[test]
+    fn keys_are_called_what_is_written_on_them() {
+        let names = ["Ctrl+Shift+C", "Ctrl+←", "Shift+Arrows", "Arrows", "Delete", "Backspace", "Enter", "F11", "Space", "K", "Double-Click To Rename", ""];
+        let on_a_mac = names.map(on_a_mac);
+        assert_eq!(on_a_mac, ["⇧⌘C", "⌘←", "⇧ Arrows", "Arrows", "⌘⌫", "⌫", "Return", "⌃⌘F", "Space", "K", "Double-Click To Rename", ""]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(names.map(|name| key_name(name).to_string()), on_a_mac);
+        } else {
+            assert_eq!(names.map(|name| key_name(name).to_string()), names);
+        }
     }
 
     #[test]

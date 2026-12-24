@@ -428,7 +428,7 @@ fn clips_from_phones_come_out_upright_everywhere() {
 fn reeled(room: &Room, source: &Path) -> Vec<(String, Reel, Vec<Vec<u8>>)> {
     let (info, keys) = (room.probe(source), keyframes(&room.tools, source, &Canceller::default()));
     let mut by_way = Vec::new();
-    for (way, keys) in Way::ALL.into_iter().flat_map(|way| [(way, Some(&keys)), (way, None)]) {
+    for (way, keys) in Way::ALL.iter().flat_map(|way| [(*way, Some(&keys)), (*way, None)]) {
         let reel = Reel::plan(&info, keys, info.duration, Reel::SMALL).unwrap();
         let mut pictures: Vec<Vec<u8>> = vec![Vec::new(); reel.count()];
         // in two goes, as the player does

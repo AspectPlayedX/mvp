@@ -642,6 +642,8 @@ impl Player {
                 self.on_top = !self.on_top;
                 let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                #[cfg(target_os = "macos")]
+                self.native.stay_on_top(self.on_top);
             }
             Choice::Open => self.pick_file(ctx),
             Choice::Directory => self.pick_directory(ctx),

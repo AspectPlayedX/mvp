@@ -142,6 +142,8 @@ impl Player {
             self.first = first;
             go_first(first);
         }
+        #[cfg(target_os = "macos")]
+        self.native.busy(self.jobs.long().is_some());
         self.native.stay_awake(if playing && !minimised && self.transport.mpv.state().pictured {
             Awake::Screen
         } else if playing || self.jobs.is_running() {
@@ -199,6 +201,16 @@ impl Player {
         });
     }
 
+    /// The system's own buttons are in the title strip as well, and come and go with it. Nothing of ours can lie over them.
+    #[cfg(target_os = "macos")]
+    pub(super) fn system_buttons(&self, frame: &eframe::Frame, ctx: &Context, f: &Facts, alpha: f32) {
+        let strip = f.window.with_max_y(f.window.top() + chrome::TITLE);
+        frame.set_traffic_lights_position(ctx, strip.y_range(), chrome::CAPTIONS_IN);
+        let place = chrome::captions(strip);
+        let under_menu = [place.left_center(), place.center(), place.right_center()].into_iter().any(|at| ctx.layer_id_at(at).is_some_and(|layer| layer.order == Order::Foreground));
+        self.native.show_buttons(alpha, under_menu || !self.has_buttons(f));
+    }
+
     /// The window's own buttons are there to be used: a dialog in a small window lies over them.
     pub(super) fn has_buttons(&self, f: &Facts) -> bool {
         let buttons = chrome::captions(f.window.with_max_y(f.window.top() + chrome::TITLE));
@@ -228,7 +240,8 @@ impl Player {
             if strip.clicked() {
                 self.strip.click(f.now, at);
             }
-            let far = if f.fullscreen { TEAR_OFF } else { 0.0 };
+            // a Mac's full screen is a place of its own, which nothing is pulled out of
+            let far = if !f.fullscreen { 0.0 } else if cfg!(target_os = "macos") { f32::INFINITY } else { TEAR_OFF };
             // whoever pulls away from a button has thought better of it; the clip's name is there to be pulled as well
             let on_button = |from| (self.has_buttons(f) && chrome::captions(rect).contains(from)) || on("back", from) || on_handle(from);
             let pulled = from.is_some_and(|from| !on_button(from) && from.distance(at) >= far);

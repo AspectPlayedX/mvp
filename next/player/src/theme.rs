@@ -557,6 +557,7 @@ pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
 
 /// A small label over a control: what it is and the key that does the same.
 pub fn tip(response: Response, name: &str, key: &str) -> Response {
+    let key = crate::input::key_name(key);
     let (rect, window) = (response.rect, response.ctx.content_rect());
     // it begins or ends where the control does; with no room for that egui puts it above, over the title of a dialog
     let room = (window.right() - rect.left()).max(rect.right() - window.left()) - 24.0;
@@ -571,7 +572,7 @@ pub fn tip(response: Response, name: &str, key: &str) -> Response {
         }
         ui.horizontal(|ui| {
             ui.label(name);
-            ui.label(egui::RichText::new(key).font(text(12.0)).color(T2));
+            ui.label(egui::RichText::new(&*key).font(text(12.0)).color(T2));
         });
     })
 }
@@ -1033,6 +1034,7 @@ pub fn menu_row(ui: &mut Ui, icon: Option<icons::menu::Icon>, string: &str, key:
         right -= if icon.is_none() { 0.0 } else { 18.0 * k };
     }
     let y = beside_large(ui.painter(), rect.center().y, k);
+    let key = crate::input::key_name(key);
     let taken = if key.is_empty() { 0.0 } else { ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, key, text(12.0 * k), color).width() + 16.0 * k };
     let words = if icon.is_some() { menu_words(ui.ctx()) } else { 28.0 };
     let room = Rect::from_min_max(pos2(rect.left() + words * k, rect.top()), pos2(right - taken, rect.bottom()));

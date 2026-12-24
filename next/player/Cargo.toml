@@ -34,6 +34,56 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "way
 x11rb = { version = "0.13", features = ["screensaver"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-uniform-type-identifiers",
+    "NSAccessibility",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "FoundationErrors",
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDate",
+    "NSDateFormatter",
+    "NSDictionary",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSString",
+    "NSURL",
+    "NSUserDefaults",
+] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
 [target.'cfg(windows)'.dependencies]
 # what #[implement] writes out names this one directly
 windows-core = "0.62"

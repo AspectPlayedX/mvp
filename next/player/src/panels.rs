@@ -123,6 +123,8 @@ const RING: f32 = 4.0;
 const GUTTER: f32 = 12.0;
 /// The least there must be between the outcome and the buttons.
 const APART: f32 = 16.0;
+/// How much each of several buttons there can give away: on other systems the letters are wider.
+const TIGHTER: f32 = 8.0;
 /// Enter presses nothing before a dialog has been up this long, in seconds: it may still be meant for what was there before.
 const SETTLED: f64 = 0.25;
 
@@ -197,12 +199,16 @@ enum Aside {
 }
 
 impl Aside {
-    fn width(&self, ui: &Ui) -> f32 {
+    /// As wide as it likes to be, or if there is less room than that, as narrow as it can.
+    fn width(&self, ui: &Ui, room: f32) -> f32 {
         match self {
             Aside::Nothing => 0.0,
             Aside::Outcome(outcome) => outcome.width(ui),
             Aside::Button(name) => theme::button_width(ui, name, 72.0),
-            Aside::Buttons(names) => names.iter().map(|name| theme::button_width(ui, name, 72.0) + 8.0).sum::<f32>() - 8.0,
+            Aside::Buttons(names) => {
+                let usual = names.iter().map(|name| theme::button_width(ui, name, 72.0) + 8.0).sum::<f32>() - 8.0;
+                usual.min(room.max(usual - names.len() as f32 * TIGHTER))
+            }
         }
     }
 
@@ -221,9 +227,10 @@ impl Aside {
             }
             Aside::Buttons(names) => names,
         };
+        let less = ((self.width(ui, f32::INFINITY) - self.width(ui, rect.width())) / names.len() as f32).ceil();
         let (mut left, mut pressed) = (rect.min, None);
         for (button, name) in [Pressed::Aside, Pressed::Second, Pressed::Third].into_iter().zip(names) {
-            let rect = Rect::from_min_size(left, vec2(theme::button_width(ui, name, 72.0), ROW));
+            let rect = Rect::from_min_size(left, vec2(theme::button_width(ui, name, 72.0) - less, ROW));
             if theme::button_at(ui, rect, id.with(button as u8), name, Fill::Quiet, true).clicked() {
                 pressed = Some(button);
             }
@@ -329,7 +336,8 @@ fn page_with<S>(
             ui.data_mut(|d| d.insert_temp(row_tops(), Vec::<f32>::new()));
             let foot = rows(ui, state);
             let beside = room.x >= 380.0 || !matches!(foot.aside, Aside::Outcome(_));
-            let beside = beside && foot.aside.width(ui) + APART + buttons(ui, &foot, room.x).1 <= room.x;
+            let left = room.x - APART - buttons(ui, &foot, room.x).1;
+            let beside = beside && foot.aside.width(ui, left) <= left;
             let (mut pressed, mut hidden) = (None, false);
             if !beside {
                 let (_, rect) = ui.allocate_space(vec2(room.x, ROW));
@@ -1990,7 +1998,7 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool
             row(ui, name, COLUMN, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     // a box is nearer to its own words than to those before it
-                    ui.spacing_mut().item_spacing.x = 2.0 * GAP;
+                    ui.spacing_mut().item_spacing.x = 20.0;
                     ticks.into_iter().flatten().for_each(|(on, string)| drop(theme::check(ui, on, string)));
                 })
             });
@@ -2005,7 +2013,7 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool
                 let usual = ui.spacing().interact_size.y;
                 ui.spacing_mut().interact_size.y = usual.min(tick);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0 * GAP;
+                    ui.spacing_mut().item_spacing.x = 20.0;
                     ticks.into_iter().flatten().for_each(|(on, string)| drop(theme::check(ui, on, string)));
                 });
             });
@@ -2173,10 +2181,11 @@ pub fn shortcuts(ui: &mut Ui, with: Features) -> bool {
 }
 
 fn shortcut(ui: &mut Ui, rect: Rect, does: &str, caps: &[&str]) {
+    let caps: Vec<_> = caps.iter().map(|cap| crate::input::key_name(cap)).collect();
     ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, does, theme::text(13.0), T1);
     let mut right = rect.right();
     for cap in caps.iter().rev() {
-        let galley = ui.painter().layout_no_wrap((*cap).to_owned(), theme::text(12.0), T2);
+        let galley = ui.painter().layout_no_wrap(cap.to_string(), theme::text(12.0), T2);
         let width = (galley.size().x + 10.0).max(18.0).ceil();
         let key = Rect::from_min_size(pos2(right - width, rect.center().y - 9.0), vec2(width, 18.0));
         ui.painter().rect_filled(key, 4.0, theme::veil(10.0));

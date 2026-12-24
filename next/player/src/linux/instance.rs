@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::moving::full_path;
 use crate::native::{self, Handle};
 
 /// What a launch turned out to be.
@@ -41,15 +42,6 @@ pub fn start(file: Option<&Path>) -> Launch {
 fn name() -> String {
     let desktop = ["DISPLAY", "WAYLAND_DISPLAY"].iter().find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty())).unwrap_or_default();
     format!("mvp-{}-{desktop}", unsafe { libc::getuid() })
-}
-
-/// The other player may have another working folder, so files go by their full path. Anything else (a link) goes as is.
-pub fn full_path(file: &Path) -> PathBuf {
-    if file.exists() {
-        std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf())
-    } else {
-        file.to_path_buf()
-    }
 }
 
 /// Any user of this computer can use such a name: files are only taken from ourselves and only given to ourselves.

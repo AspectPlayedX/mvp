@@ -3,9 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[path = "linux/bus.rs"]
 mod bus;
+#[cfg(not(windows))]
+mod capitals;
 mod chosen;
 mod chrome;
 mod cinema;
@@ -17,26 +19,33 @@ mod features;
 mod ffi;
 mod folder;
 mod folder_art;
-#[cfg_attr(not(windows), path = "linux/fonts.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/fonts.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/fonts.rs")]
 mod fonts;
 mod icons;
 mod input;
-#[cfg_attr(not(windows), path = "linux/instance.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/instance.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/instance.rs")]
 mod instance;
 mod later;
 mod library;
-#[cfg(any(test, not(windows)))]
+#[cfg(any(test, target_os = "linux"))]
 mod mark;
 mod motion;
-mod mpv;
-#[cfg_attr(not(windows), path = "linux/native.rs")]
-mod native;
 #[cfg(not(windows))]
+mod moving;
+mod mpv;
+#[cfg_attr(target_os = "linux", path = "linux/native.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/native.rs")]
+mod native;
+#[cfg(target_os = "linux")]
 #[path = "linux/outputs.rs"]
 mod outputs;
 mod panels;
 mod peek;
 mod pick;
+#[cfg(not(windows))]
+mod place;
 mod presets;
 mod reel;
 mod rewind;
@@ -44,7 +53,8 @@ mod scan;
 mod scene;
 mod settings;
 mod shader;
-#[cfg_attr(not(windows), path = "linux/shell.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/shell.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/shell.rs")]
 mod shell;
 mod subtitles;
 mod theme;
@@ -56,7 +66,7 @@ mod upload;
 mod wake;
 mod watched;
 mod work;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[path = "linux/x.rs"]
 mod x;
 
@@ -104,20 +114,29 @@ fn main() -> eframe::Result {
         mpv::Started::new(&options, choose, first)
     });
     let tools = thread::spawn(recoder::find_tools);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fonts::look_ahead();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(app::NAME)
         .with_inner_size([960.0, 540.0])
-        .with_min_inner_size(native::SMALLEST)
-        .with_decorations(false);
+        .with_min_inner_size(native::SMALLEST);
+    #[cfg(not(target_os = "macos"))]
+    {
+        viewport = viewport.with_decorations(false);
+    }
     #[cfg(windows)]
     {
         // `native` brings its own icons and its own way of dropping files
         viewport = viewport.with_icon(egui::IconData::default()).with_drag_and_drop(false);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // The system's own buttons lie on the picture, and the rest of its title bar isn't seen. The icon is the bundle's
+        viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+        viewport = viewport.with_icon(egui::IconData::default()).with_drag_and_drop(true);
+    }
+    #[cfg(target_os = "linux")]
     {
         // the name is what a desktop knows the installed player by
         viewport = viewport.with_icon(native::icon()).with_app_id("mvp").with_drag_and_drop(true);
@@ -130,14 +149,16 @@ fn main() -> eframe::Result {
         }
     }
     let begun = app::Begun { file, at, listener, settings, watched, mpv, hearing, tools };
-    #[cfg_attr(windows, allow(unused_mut))]
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     native::choose_display(&mut options);
+    #[cfg(target_os = "macos")]
+    instance::expect_files();
     let ended = eframe::run_native(app::NAME, options, Box::new(|cc| Ok(Box::new(app::Player::new(cc, begun)?))));
     // Ending in the usual way, a graphics driver takes itself apart while mpv may still be decoding with it. Everything is
     // saved by now, so there is no need to wait for either.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     if ended.is_ok() {
         // SAFETY: it only ends the program
         unsafe { libc::_exit(0) };

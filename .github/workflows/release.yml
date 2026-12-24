@@ -1,0 +1,222 @@
+name: Release
+
+# Started by hand: builds what people download and leaves it with the run, together with all that was found out on the way.
+# Nothing is published. On the Mac, which nobody here has, the packed player is also tried as far as a machine can.
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: What to build
+        type: choice
+        default: macOS
+        options:
+          - macOS
+          - Windows
+          - Linux
+          - All
+
+# a run that is started again takes the place of the one before
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.what }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: next
+
+jobs:
+  macos:
+    name: macOS
+    if: inputs.what == 'macOS' || inputs.what == 'All'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      # only what is asked for, as fast as it goes
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      REPORT: ${{ github.workspace }}/report
+    steps:
+      - uses: actions/checkout@v5
+        timeout-minutes: 3
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
+        with:
+          workspaces: next
+          cache-on-failure: true
+
+      - name: mpv and ffmpeg
+        timeout-minutes: 12
+        run: |
+          mkdir -p "$REPORT"
+          # it also counts as failed when something else on this machine has a file of the same name, so look what is there
+          brew install --quiet --formula mpv ffmpeg-full 2>&1 | tee "$REPORT/homebrew.txt" || true
+          brew list --versions mpv ffmpeg ffmpeg-full sdl2-compat sdl3 molten-vk | tee -a "$REPORT/homebrew.txt" || true
+          ls -l "$(brew --prefix)/lib/libmpv.dylib" "$(brew --prefix)/opt/ffmpeg-full/bin/ffmpeg"
+
+      # a clip like those of a recorder, and a second disk, for the tests that want one. Without them those are passed over
+      - name: What the tests need
+        id: needs
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          tools=$(brew --prefix)/opt/ffmpeg-full/bin
+          echo "RECODER_TEST_FFMPEG_DIR=$tools" >> "$GITHUB_ENV"
+          clip="$RUNNER_TEMP/Replay 2026-12-20 21-14-08.mp4"
+          "$tools/ffmpeg" -v error -f lavfi -i testsrc2=size=1280x720:rate=60 -f lavfi -i sine=440 -f lavfi -i sine=880 -map 0 -map 1 -map 2 -t 12 \
+            -c:v libx264 -preset ultrafast -g 120 -pix_fmt yuv420p -c:a aac -metadata:s:a:0 title=Game -metadata:s:a:1 title=Microphone "$clip"
+          echo "MVP_TEST_CLIP=$clip" >> "$GITHUB_ENV"
+          disk=$(hdiutil attach -nomount ram://1048576 | awk '{ print $1 }')
+          diskutil apfs create "$disk" MVPTEST
+          touch /Volumes/MVPTEST/there
+          echo "MVP_TEST_DISK=/Volumes/MVPTEST" >> "$GITHUB_ENV"
+
+      # whatever becomes of these, the rest is worth seeing: the last step says no in the end
+      - name: Tests
+        id: tests
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          RUST_BACKTRACE: 1
+        run: cargo test --workspace --no-fail-fast 2>&1 | tee "$REPORT/tests.txt"
+
+      - name: The player for testing
+        id: tester
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          cargo build -p player --features robot 2>&1 | tee "$REPORT/tester.txt"
+          cp target/debug/mvp "$RUNNER_TEMP/tester"
+
+      - name: Pack
+        id: pack
+        timeout-minutes: 15
+        run: bash scripts/pack-mac.sh 2>&1 | tee "$REPORT/pack.txt"
+
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.pack.outcome == 'success'
+        timeout-minutes: 5
+        with:
+          name: MVP-macOS-arm64
+          path: next/target/release/MVP-macOS-arm64.dmg
+          compression-level: 0
+
+      # with Homebrew out of the way nothing in the app can lean on it unnoticed
+      - name: Try
+        id: try
+        if: always() && steps.pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          brew=$(brew --prefix)
+          sudo mv "$brew" "$brew-away"
+          trap 'sudo mv "$brew-away" "$brew"' EXIT
+          bash scripts/try-mac.sh target/release/MVP-macOS-arm64.dmg "$RUNNER_TEMP/tester" "$REPORT/tried"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: macOS-report
+          path: report
+          if-no-files-found: ignore
+
+      - name: What came of it
+        if: always()
+        timeout-minutes: 1
+        env:
+          NEEDS: ${{ steps.needs.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+          TESTER: ${{ steps.tester.outcome }}
+          PACK: ${{ steps.pack.outcome }}
+          TRY: ${{ steps.try.outcome }}
+        run: |
+          {
+            echo "What the tests need: $NEEDS. Tests: $TESTS. The player for testing: $TESTER. Pack: $PACK. Try: $TRY."
+            echo '```'
+            grep -h -E '^test result|^test .* FAILED$|^error' "$REPORT/tests.txt" || true
+            tail -n 16 "$REPORT/pack.txt" || true
+            cat "$REPORT/tried/result.txt" || true
+            echo '```'
+          } 2> /dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$NEEDS $TESTS $TESTER $PACK $TRY" = 'success success success success success' ]
+
+  windows:
+    name: Windows
+    if: inputs.what == 'Windows' || inputs.what == 'All'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        timeout-minutes: 3
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
+        with:
+          workspaces: next
+
+      - name: libmpv and ffmpeg
+        timeout-minutes: 10
+        run: |
+          gh release download -R shinchiro/mpv-winbuild-cmake -p 'mpv-dev-x86_64-2*.7z' -O mpv.7z
+          7z e -y mpv.7z libmpv-2.dll -otarget/release
+          gh release download latest -R BtbN/FFmpeg-Builds -p 'ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip' -O ffmpeg.zip
+          7z x -y ffmpeg.zip -ounpacked
+          mv unpacked/*/bin ffmpeg
+
+      - name: Pack
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./scripts/pack.ps1 -Ffmpeg (Resolve-Path ffmpeg).Path
+
+      - uses: actions/upload-artifact@v6
+        timeout-minutes: 5
+        with:
+          name: MVP-Setup
+          path: next/target/release/MVP-Setup.exe
+          compression-level: 0
+
+  linux:
+    name: Linux
+    if: inputs.what == 'Linux' || inputs.what == 'All'
+    # the oldest system it is meant for
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        timeout-minutes: 3
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
+        with:
+          workspaces: next
+
+      - name: libmpv
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libmpv-dev libssl-dev
+
+      - name: Pack
+        timeout-minutes: 30
+        run: |
+          cargo build --release -p player
+          version=$(awk -F '"' '/^version/ { print $2; exit }' player/Cargo.toml)
+          folder=MVP-$version-linux-x86_64
+          mkdir "$folder"
+          install -m 755 target/release/mvp scripts/install.sh "$folder/"
+          install -m 644 scripts/mvp.svg "$folder/"
+          tar -czf "$folder.tar.gz" --owner=0 --group=0 "$folder"
+
+      - uses: actions/upload-artifact@v6
+        timeout-minutes: 5
+        with:
+          name: MVP-linux-x86_64
+          path: next/MVP-*-linux-x86_64.tar.gz
+          compression-level: 0

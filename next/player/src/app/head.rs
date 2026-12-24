@@ -54,7 +54,11 @@ impl Player {
     pub(super) fn head(&mut self, ui: &mut Ui, f: &Facts, count: &Count) -> Option<PathBuf> {
         let strip = f.window.with_max_y(f.window.top() + chrome::TITLE);
         let edge = margin(f.window.width());
-        let (left, right) = (strip.left() + edge, if f.fullscreen { strip.right() - edge } else { chrome::captions(strip).left() - 12.0 });
+        // all of the strip, or what the window's own buttons leave of it
+        let free = if f.fullscreen { strip } else { chrome::beside_captions(strip) };
+        let side = |taken: bool| if taken { 12.0 } else { edge };
+        let left = (free.left() + side(free.left() > strip.left())).max(strip.left() + edge);
+        let right = free.right() - side(free.right() < strip.right());
         self.start.handles.clear();
 
         let wide = |string: &str, font: FontId| theme::wide(ui.painter(), string, &font);

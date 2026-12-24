@@ -402,14 +402,17 @@ fn data() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use crate::shell::data;
+
+#[cfg(target_os = "linux")]
 fn data() -> Option<PathBuf> {
     crate::shell::own_folder("XDG_CONFIG_HOME", ".config")
 }
 
-const OWN: &str = if cfg!(windows) { "MVP" } else { "mvp" };
+const OWN: &str = if cfg!(target_os = "linux") { "mvp" } else { "MVP" };
 /// What that folder was called while the player was "Mvp Next".
-const BEFORE: &str = if cfg!(windows) { "Mvp Next" } else { "mvp-next" };
+const BEFORE: &str = if cfg!(target_os = "linux") { "mvp-next" } else { "Mvp Next" };
 const SETTINGS: &str = "settings.txt";
 const UPLOADS: &str = "shared.txt";
 

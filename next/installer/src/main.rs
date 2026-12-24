@@ -16,6 +16,13 @@ mod ground;
 #[path = "../../player/src/icons.rs"]
 mod icons;
 #[cfg(windows)]
+mod input {
+    //! What theme.rs asks of the player's module of this name: only a Mac calls its keys differently.
+    pub fn key_name(key: &str) -> &str {
+        key
+    }
+}
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../player/src/mark.rs"]
 mod mark;

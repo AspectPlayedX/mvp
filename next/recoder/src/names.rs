@@ -93,7 +93,8 @@ pub fn unique_path(path: PathBuf) -> PathBuf {
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    if cfg!(windows) {
+    // neither Windows nor a Mac's disk tells APEX from Apex
+    if cfg!(any(windows, target_os = "macos")) {
         abs(a).to_string_lossy().to_lowercase() == abs(b).to_string_lossy().to_lowercase()
     } else {
         abs(a) == abs(b)

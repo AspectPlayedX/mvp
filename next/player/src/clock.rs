@@ -126,8 +126,18 @@ pub fn local(at: SystemTime) -> libc::tm {
     local
 }
 
+/// 21:23, or 9:23 PM where the Mac is set to that.
+#[cfg(target_os = "macos")]
+pub fn time_of_day(at: SystemTime) -> String {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+    let since = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let (date, no, short) = (NSDate::dateWithTimeIntervalSince1970(since), NSDateFormatterStyle::NoStyle, NSDateFormatterStyle::ShortStyle);
+    // the space before PM is a narrow one, which not every font has
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(&date, no, short).to_string().replace('\u{202f}', " ")
+}
+
 /// 21:23, or 9:23 PM where the language is one that counts to twelve.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn time_of_day(at: SystemTime) -> String {
     use std::sync::OnceLock;
     static TO_TWELVE: OnceLock<bool> = OnceLock::new();
@@ -145,7 +155,7 @@ pub fn time_of_day(at: SystemTime) -> String {
     in_words(local.tm_hour, local.tm_min, to_twelve)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn in_words(hour: i32, minute: i32, to_twelve: bool) -> String {
     if to_twelve {
         format!("{}:{minute:02} {}", (hour + 11) % 12 + 1, if hour < 12 { "AM" } else { "PM" })
@@ -205,7 +215,7 @@ mod tests {
         assert_eq!(now.told(now), "Today");
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn noon_and_midnight_are_twelve() {
         assert_eq!([(0, 5), (9, 23), (12, 0), (21, 23)].map(|(h, m)| in_words(h, m, true)), ["12:05 AM", "9:23 AM", "12:00 PM", "9:23 PM"]);

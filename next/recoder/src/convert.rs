@@ -16,14 +16,16 @@ use crate::probe::{accept, keeps_subtitles, probe, probe_until, Audio, MediaInfo
 use crate::sound::{self, Sound};
 use crate::{ext_of, pick_encoder, quality_value, Codec, CodecKey};
 
-/// Our quality values are on the scale of the software encoder, which most graphics cards share. These two families
-/// count AV1 and VP9 differently.
-fn on_scale_of(encoder: &str, value: i32) -> i32 {
+/// Our quality values are on the scale of the software encoder, which most graphics cards share. Two families count AV1
+/// and VP9 differently, and Apple's counts the other way round.
+pub(crate) fn on_scale_of(encoder: &str, value: i32) -> i32 {
     match encoder {
         // 0-255 instead of 0-63
         "av1_amf" => (value * 4).min(255),
         // 1-51 for every codec
         "av1_qsv" | "vp9_qsv" => (value * 51 + 31) / 63,
+        // 1-100, and more is better
+        "h264_videotoolbox" | "hevc_videotoolbox" => (110 - value * 9 / 4).clamp(1, 100),
         _ => value,
     }
 }
@@ -39,6 +41,8 @@ pub(crate) fn quality_arguments(encoder: &str, value: i32) -> Vec<String> {
         vec!["-rc", "cqp", "-qp_i", &v, "-qp_p", &v, "-quality", "balanced"]
     } else if encoder.ends_with("_vaapi") {
         vec!["-rc_mode", "CQP", "-qp", &v]
+    } else if encoder.ends_with("_videotoolbox") {
+        vec!["-q:v", &v]
     } else if encoder == "libsvtav1" {
         vec!["-crf", &v, "-preset", "6"]
     } else if encoder == "libvpx-vp9" {
@@ -344,6 +348,9 @@ mod tests {
         assert!(at("av1_amf", 0).contains("-qp_i 180 -qp_p 180") && at("av1_amf", 100).contains("-qp_i 96 -qp_p 96"));
         assert!(at("av1_qsv", 0).contains("-global_quality 36 ") && at("av1_qsv", 100).contains("-global_quality 19 "));
         assert_eq!((on_scale_of("hevc_amf", 36), on_scale_of("h264_qsv", 17), on_scale_of("vp9_qsv", 42)), (36, 17, 34));
+        // videotoolbox 1-100, the other way round
+        assert_eq!((on_scale_of("hevc_videotoolbox", 36), on_scale_of("hevc_videotoolbox", 19), on_scale_of("h264_videotoolbox", 17)), (29, 68, 72));
+        assert_eq!(quality_arguments("h264_videotoolbox", 32).join(" "), "-q:v 38");
     }
 
     #[test]

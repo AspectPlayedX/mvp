@@ -79,6 +79,7 @@ fn encoding(encoder: &str) -> Vec<&'static str> {
         "hevc_amf" => vec!["-quality", "quality", "-qp_i", "16", "-qp_p", "18", "-qp_b", "20"],
         "h264_qsv" => vec!["-preset", "veryslow", "-global_quality:v", "15"],
         "hevc_qsv" => vec!["-preset", "veryslow", "-global_quality:v", "18"],
+        "h264_videotoolbox" | "hevc_videotoolbox" => vec!["-q:v", "80"],
         "libx265" => vec!["-preset", "slow", "-x265-params", "log-level=error:aq-mode=3", "-crf", "18"],
         _ => vec!["-preset", "slower", "-x264-params", "aq-mode=3", "-crf", "15"],
     }

@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::convert::on_scale_of;
 use crate::errors::{cause, explain_io, shorten};
 use crate::ffmpeg::{command, worker, Tools, PATIENCE};
 use crate::frame::{shrunk, Picture};
@@ -599,31 +600,37 @@ pub struct BlurEngine {
     libraries: String,
 }
 
-/// Blur's own: name, and what encodes it on the processor, with NVIDIA, AMD and Intel.
-const PRESETS: [(&str, [&str; 4]); 4] = [
-    ("h264", ["libx264", "h264_nvenc", "h264_amf", "h264_qsv"]),
-    ("h265", ["libx265", "hevc_nvenc", "hevc_amf", "hevc_qsv"]),
-    ("av1", ["libaom-av1", "av1_nvenc", "av1_amf", "av1_qsv"]),
-    ("vp9", ["libvpx-vp9", "", "", ""]),
+/// Blur's own: name, and what encodes it on the processor, with NVIDIA, AMD, Intel and Apple.
+const PRESETS: [(&str, [&str; 5]); 4] = [
+    ("h264", ["libx264", "h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox"]),
+    ("h265", ["libx265", "hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox"]),
+    ("av1", ["libaom-av1", "av1_nvenc", "av1_amf", "av1_qsv", ""]),
+    ("vp9", ["libvpx-vp9", "", "", "", ""]),
 ];
-const CARDS: [&str; 4] = ["cpu", "nvidia", "amd", "intel"];
+const CARDS: [&str; 5] = ["cpu", "nvidia", "amd", "intel", "mac"];
+const MAC: usize = 4;
 
 impl BlurEngine {
     /// Where its installer puts it, next to the player, or wherever PATH leads to.
     pub fn find() -> Option<BlurEngine> {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let own = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
+        let home = |rest: &str| var("HOME").map(|home| home.join(rest));
         let usual = if cfg!(windows) {
             vec![var("ProgramFiles(x86)"), var("ProgramFiles"), var("LOCALAPPDATA").map(|dir| dir.join("Programs")), var("LOCALAPPDATA")]
+        } else if cfg!(target_os = "macos") {
+            Vec::new()
         } else {
-            let home = |rest: &str| var("HOME").map(|home| home.join(rest));
             vec![var("XDG_DATA_HOME"), home(".local/share"), home(".local/lib"), Some("/opt".into()), Some("/usr/share".into()), Some("/usr/lib".into())]
         };
         let installed = [own].into_iter().chain(usual).flatten().map(|dir| dir.join("blur"));
+        // a Mac has it all in one bundle
+        let bundles = if cfg!(target_os = "macos") { vec![Some("/Applications".into()), home("Applications")] } else { Vec::new() };
+        let bundles = bundles.into_iter().flatten().map(|dir: PathBuf| dir.join("Blur.app/Contents/Resources"));
         let path = std::env::var_os("PATH").unwrap_or_default();
         // on Linux what is there may be a link to the program, and its own folder elsewhere
         let linked = std::env::split_paths(&path).filter_map(|dir| dir.join("blur").canonicalize().ok()?.parent().map(Path::to_path_buf));
-        let folder = installed.chain(std::env::split_paths(&path)).chain(linked).find(|dir| BlurEngine::is_in(dir))?;
+        let folder = installed.chain(bundles).chain(std::env::split_paths(&path)).chain(linked).find(|dir| BlurEngine::is_in(dir))?;
         let settings = settings_folder().unwrap_or_default();
         let read = |name: &str| fs::read_to_string(settings.join(name)).unwrap_or_default();
         Some(BlurEngine::new(folder, &read("blur.cfg"), &read("presets.cfg")))
@@ -633,19 +640,31 @@ impl BlurEngine {
         lib(folder, "blur.py").is_file() && vspipe(folder).is_some()
     }
 
-    /// What runs Blur's scripts. Only on Windows does it bring its own.
+    /// What runs Blur's scripts. On Linux it doesn't bring its own.
     fn runner(&self, start: fn(&Path) -> Command) -> Command {
         let mut run = start(&vspipe(&self.folder).unwrap_or_else(|| "vspipe".into()));
         if !self.libraries.is_empty() {
             run.env("LD_LIBRARY_PATH", &self.libraries).env("PYTHONPATH", format!("{}/python3.12/site-packages", self.libraries));
         }
+        if self.is_bundle() {
+            let own = |rest: &str| self.folder.join(rest);
+            run.env("PYTHONHOME", own("python")).env("PYTHONPATH", own("python/lib/python3.12/site-packages"));
+            run.env("VK_ICD_FILENAMES", own("vulkan/icd.d/MoltenVK_icd.json"));
+        }
         run
+    }
+
+    /// On a Mac it has Python and VapourSynth inside, and they have to be told where they are.
+    fn is_bundle(&self) -> bool {
+        cfg!(target_os = "macos") && self.folder.join(BUNDLED_VSPIPE).is_file()
     }
 
     /// How its scripts find the plugins that read the clip.
     fn plugins(&self) -> &'static str {
         if cfg!(windows) {
             "enable_lsmash=true"
+        } else if cfg!(target_os = "macos") {
+            if self.is_bundle() { "macos_bundled=true" } else { "macos_bundled=false" }
         } else if self.folder.join("vapoursynth-plugins").is_dir() {
             "linux_bundled=true"
         } else {
@@ -670,11 +689,16 @@ impl BlurEngine {
 
     /// The settings that Blur itself was last used with.
     pub fn own_config() -> Option<BlurConfig> {
-        BlurConfig::parse(&fs::read_to_string(settings_folder()?.join(".blur-config.cfg")).ok()?)
+        let mut config = BlurConfig::parse(&fs::read_to_string(settings_folder()?.join(".blur-config.cfg")).ok()?)?;
+        if cfg!(target_os = "macos") && config.gpu_encoding {
+            // there it is the encoder's own number, of which more is better
+            config.quality = (110 - config.quality.min(100)) * 4 / 9;
+        }
+        Some(config)
     }
 
     fn models_folder(&self) -> PathBuf {
-        lib(&self.folder, "models")
+        if cfg!(target_os = "macos") { self.folder.join("models") } else { lib(&self.folder, "models") }
     }
 
     /// What RIFE can work with, by name.
@@ -694,8 +718,8 @@ impl BlurEngine {
 
     /// ffmpeg's arguments for the picture. A preset that only the processor has runs there.
     fn encoding(&self, config: &BlurConfig, gpu: bool, usable: &[String]) -> Vec<String> {
-        let (quality, card) = (config.quality.to_string(), card(gpu, usable));
-        for card in [card, 0] {
+        for card in [card(gpu, usable), 0] {
+            let quality = if card == MAC { on_scale_of("h264_videotoolbox", config.quality as i32).to_string() } else { config.quality.to_string() };
             if let Some([_, _, arguments]) = self.presets.iter().find(|p| p[0] == CARDS[card] && p[1] == config.encode_preset) {
                 return arguments_of(&arguments.replace("{quality}", &quality));
             }
@@ -704,7 +728,7 @@ impl BlurEngine {
                 return built_in(encoder, &quality);
             }
         }
-        built_in("libx264", &quality)
+        built_in("libx264", &config.quality.to_string())
     }
 
     /// The numbers the encoder takes for `BlurConfig::quality`. The lower the better.
@@ -773,23 +797,33 @@ fn lib(folder: &Path, name: &str) -> PathBuf {
 
 fn vspipe(folder: &Path) -> Option<PathBuf> {
     if cfg!(windows) {
-        Some(lib(folder, "vapoursynth").join("vspipe.exe")).filter(|vspipe| vspipe.is_file())
-    } else {
-        crate::ffmpeg::find_system_tool("vspipe")
+        return Some(lib(folder, "vapoursynth").join("vspipe.exe")).filter(|vspipe| vspipe.is_file());
     }
+    let own = Some(folder.join(BUNDLED_VSPIPE)).filter(|vspipe| cfg!(target_os = "macos") && vspipe.is_file());
+    own.or_else(|| crate::ffmpeg::find_system_tool("vspipe"))
 }
+
+/// Within Blur for the Mac.
+const BUNDLED_VSPIPE: &str = "vapoursynth/vspipe";
 
 /// Where Blur keeps what was set in it.
 fn settings_folder() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
-    let all = if cfg!(windows) { var("APPDATA") } else { var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config"))) };
+    let home = |rest: &str| Some(var("HOME")?.join(rest));
+    let all = if cfg!(windows) {
+        var("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home("Library/Application Support")
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| home(".config"))
+    };
     Some(all?.join("blur"))
 }
 
 /// Which of `CARDS` encodes.
 fn card(gpu: bool, usable: &[String]) -> usize {
     let has = |family: &str| usable.iter().any(|name| name.ends_with(family));
-    if !gpu { 0 } else { ["_nvenc", "_amf", "_qsv"].iter().position(|family| has(family)).map_or(0, |i| i + 1) }
+    if !gpu { 0 } else { ["_nvenc", "_amf", "_qsv", "_videotoolbox"].iter().position(|family| has(family)).map_or(0, |i| i + 1) }
 }
 
 fn built_in(encoder: &str, quality: &str) -> Vec<String> {
@@ -797,6 +831,7 @@ fn built_in(encoder: &str, quality: &str) -> Vec<String> {
         _ if encoder.ends_with("_nvenc") => vec!["-preset", "p5", "-rc", "vbr", "-cq", quality],
         _ if encoder.ends_with("_amf") => vec!["-rc", "cqp", "-qp_i", quality, "-qp_p", quality, "-qp_b", quality],
         _ if encoder.ends_with("_qsv") => vec!["-global_quality", quality, "-preset", "veryfast"],
+        _ if encoder.ends_with("_videotoolbox") => vec!["-q:v", quality],
         "libaom-av1" => vec!["-cpu-used", "4", "-crf", quality],
         "libvpx-vp9" => vec!["-deadline", "good", "-crf", quality, "-b:v", "0"],
         _ => vec!["-preset", "veryfast", "-crf", quality],
@@ -1187,6 +1222,9 @@ mod tests {
         assert_eq!(with("slow", true, &nvidia), "-c:v libx264 -crf 16");
         assert_eq!(with("vp9", true, &nvidia), "-c:v libvpx-vp9 -deadline good -crf 16 -b:v 0");
         assert_eq!(with("gone", true, &nvidia), "-c:v libx264 -preset veryfast -crf 16");
+        let apple = vec!["libx264".to_owned(), "h264_videotoolbox".into()];
+        assert_eq!(with("h265", true, &apple), "-c:v hevc_videotoolbox -q:v 74");
+        assert_eq!(with("av1", true, &apple), "-c:v libaom-av1 -cpu-used 4 -crf 16");
         let range = |preset: &str, gpu| engine.quality_range(&BlurConfig { encode_preset: preset.into(), gpu_encoding: gpu, ..BlurConfig::default() }, &nvidia);
         assert_eq!((range("h264", true), range("h264", false), range("vp9", true)), (1..=51, 0..=51, 15..=50));
         assert_eq!(engine.encode_presets(true, &nvidia), ["h264", "h265", "av1", "mine"]);

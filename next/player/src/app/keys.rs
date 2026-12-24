@@ -11,7 +11,7 @@ use super::{dialogs::Panel, sound, Facts, Player};
 use crate::chrome::speed_text;
 use crate::features::Feature;
 use crate::folder;
-use crate::input::{fresh, fresh_with, repeated, repeated_with, wheel};
+use crate::input::{fresh, fresh_with, repeated, repeated_with, throws_away, wheel};
 use crate::mpv::Kind;
 use crate::transport::Now;
 use crate::trim::Trim;
@@ -58,6 +58,9 @@ impl Player {
         self.ring(ctx, f);
         if pressed(Key::F1) {
             self.panel = Some(Panel::Shortcuts);
+        }
+        if cfg!(target_os = "macos") && fresh_with(ctx, Modifiers::COMMAND, Key::Comma) {
+            self.panel = Some(Panel::Settings);
         }
         if pressed(Key::F) || pressed(Key::F11) || fresh_with(ctx, Modifiers::ALT, Key::Enter) {
             self.toggle_fullscreen(ctx, f);
@@ -218,7 +221,7 @@ impl Player {
             }
         }
         // what the pointer merely rests on isn't thrown away
-        if fresh(ctx, Key::Delete) {
+        if throws_away(ctx) {
             let files = if self.picked.len() > 0 || !nowhere { files(self) } else { Vec::new() };
             self.put_all_away(ctx, files);
         }
@@ -270,7 +273,7 @@ impl Player {
         if fresh(ctx, Key::B) {
             self.star(&files, f.now);
         }
-        if fresh(ctx, Key::Delete) {
+        if throws_away(ctx) {
             self.put_all_away(ctx, files.clone());
         }
         if self.picked.len() > 0 {
@@ -441,7 +444,8 @@ impl Player {
         if fresh(ctx, Key::N) {
             self.open_newest(ctx);
         }
-        if fresh(ctx, Key::Delete) {
+        // on the page Backspace leads back, but here it has nothing else to do
+        if throws_away(ctx) || (cfg!(target_os = "macos") && self.clip.is_some() && fresh(ctx, Key::Backspace)) {
             self.recycle(ctx);
         }
     }

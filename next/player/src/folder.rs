@@ -128,10 +128,10 @@ fn in_order(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Paths that are the same for the system are the same here: Windows doesn't tell capitals from small letters, Linux does.
+/// Paths that are the same for the system are the same here: Windows and macOS don't tell capitals from small letters, Linux does.
 pub fn spelled(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if cfg!(windows) { text.to_lowercase() } else { text.into_owned() }
+    if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text.into_owned() }
 }
 
 /// Reads folders on a thread: one on a sleeping disk or a network drive can take seconds.
@@ -279,15 +279,22 @@ pub fn list(dir: &Path) -> Result<Listing, &'static str> {
 }
 
 #[cfg(windows)]
-fn is_hidden(meta: &std::fs::Metadata) -> bool {
+fn is_hidden(_: &Path, meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
     meta.file_attributes() & HIDDEN_OR_SYSTEM != 0
 }
 
+/// Not only by its name, as the user's own Library is. And what is a folder only on the disk is none in Finder either.
+#[cfg(target_os = "macos")]
+fn is_hidden(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::darwin::fs::MetadataExt;
+    meta.st_flags() & libc::UF_HIDDEN != 0 || crate::shell::is_package(path)
+}
+
 /// Only its name says so.
-#[cfg(not(windows))]
-fn is_hidden(_: &std::fs::Metadata) -> bool {
+#[cfg(target_os = "linux")]
+fn is_hidden(_: &Path, _: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -296,10 +303,10 @@ fn folders_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
     let folder = |e: std::fs::DirEntry| {
         let meta = e.metadata().ok()?;
-        let shown = !is_hidden(&meta) && !e.file_name().to_string_lossy().starts_with('.');
         // a link to a folder is one as well
         let is_folder = meta.is_dir() || (meta.is_symlink() && e.path().is_dir());
-        (shown && is_folder).then(|| e.path())
+        let shown = is_folder && !e.file_name().to_string_lossy().starts_with('.') && !is_hidden(&e.path(), &meta);
+        shown.then(|| e.path())
     };
     read.flatten().filter_map(folder).collect()
 }
@@ -543,7 +550,7 @@ mod tests {
     fn what_is_in_a_hidden_folder_is_nowhere() {
         let dir = place("hidden", &[("Apex/a.mp4", 1), ("Apex/Old/b.mp4", 2), ("Tarkov/c.mp4", 3), ("d.mp4", 4)]);
         let mut library = crate::library::Library::default();
-        library.hide(&dir.join(if cfg!(windows) { "APEX" } else { "Apex" }), true);
+        library.hide(&dir.join(if cfg!(target_os = "linux") { "Apex" } else { "APEX" }), true);
         let under = |dir: &Path, hidden: &Hidden| {
             let mut names = told(&all_under(dir, hidden));
             names.sort();

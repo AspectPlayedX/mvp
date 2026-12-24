@@ -481,8 +481,26 @@ fn caption(strip: Rect, i: usize) -> Rect {
 }
 
 /// All three of them.
+#[cfg(not(target_os = "macos"))]
 pub fn captions(strip: Rect) -> Rect {
     caption(strip, 2).union(caption(strip, 0))
+}
+
+/// On a Mac they are the system's, at the left: the first begins this far in, and the last ends this far from the edge.
+#[cfg(target_os = "macos")]
+pub const CAPTIONS_IN: f32 = 18.0;
+#[cfg(target_os = "macos")]
+const CAPTIONS: f32 = 76.0;
+
+#[cfg(target_os = "macos")]
+pub fn captions(strip: Rect) -> Rect {
+    strip.with_max_x(strip.left() + CAPTIONS)
+}
+
+/// What the window's own buttons leave of its title strip.
+pub fn beside_captions(strip: Rect) -> Rect {
+    let buttons = captions(strip);
+    if cfg!(target_os = "macos") { strip.with_min_x(buttons.right()) } else { strip.with_max_x(buttons.left()) }
 }
 
 /// Where the maximise button is: Windows wants to know, for its snap layouts.

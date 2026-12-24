@@ -61,8 +61,14 @@ fn dialog(folder: Option<&Path>) -> FileDialog {
     owned(dialog)
 }
 
+/// By itself: from another thread the window would be blocked by it twice over.
+#[cfg(target_os = "macos")]
+fn owned(dialog: FileDialog) -> FileDialog {
+    dialog
+}
+
 /// By the player's window, once there is one.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn owned(dialog: FileDialog) -> FileDialog {
     match crate::native::window() {
         Some(window) => dialog.set_parent(window.as_ref()),

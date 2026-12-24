@@ -86,6 +86,20 @@ pub struct Begun {
     pub tools: JoinHandle<Tools>,
 }
 
+#[cfg(target_os = "macos")]
+impl Begun {
+    /// Finder tells of the file once the program runs, which is still before there is a window. Whether it has: mpv doesn't know of it yet.
+    fn with_first_file(mut self) -> (Begun, bool) {
+        let file = if self.file.is_none() { instance::first_file() } else { None };
+        let came = file.is_some();
+        if let Some(file) = file {
+            self.at = self.watched.place_in(&file);
+            self.file = Some(file);
+        }
+        (self, came)
+    }
+}
+
 /// The open clip, and what is being found out about it. Replaced as a whole when another one opens, so that no late
 /// answer can end up with the wrong clip.
 struct Clip {
@@ -308,6 +322,8 @@ pub struct Player {
 impl Player {
     pub fn new(cc: &eframe::CreationContext<'_>, begun: Begun) -> Result<Player, String> {
         let ctx = &cc.egui_ctx;
+        #[cfg(target_os = "macos")]
+        let (begun, came_late) = begun.with_first_file();
         theme::install(ctx);
         ctx.options_mut(|o| {
             // egui's own: Ctrl+Q would close the player, Ctrl and + would blow up its controls
@@ -316,6 +332,10 @@ impl Player {
         });
         let started = begun.mpv.join().map_err(|_| "Mpv Stopped While Starting".to_owned())??;
         let mpv = Mpv::new(started, ctx);
+        #[cfg(target_os = "macos")]
+        if let Some(file) = begun.file.as_ref().filter(|_| came_late) {
+            mpv.load(file, begun.at, begun.settings.loop_playback && begun.hearing.added_to(file).is_none());
+        }
         let native = Native::attach(native::handle(cc), ctx);
         #[cfg(not(windows))]
         mpv::set_screen(cc);
@@ -1050,6 +1070,9 @@ impl Player {
         let mut part = faded(ui, f.window, alpha);
         let place = self.clip.as_ref().and_then(|c| self.folder.place(&c.path)).filter(|(_, of)| *of > 1);
         let said = self.said(ui.ctx());
+        // the system draws them on a Mac, beside all that is ours
+        let own = !cfg!(target_os = "macos");
+        let strip = if own || f.fullscreen { strip } else { chrome::beside_captions(strip) };
         let title = chrome::Title {
             name: self.clip.as_ref().map_or("", |c| c.name.as_str()),
             said: &said,
@@ -1060,7 +1083,7 @@ impl Player {
             listing: self.clips.is_open(),
             active: f.active,
             maximised: f.maximised,
-            buttons: self.has_buttons(f),
+            buttons: own && self.has_buttons(f),
             until: self.sheet.filter(|sheet| sheet.top() < strip.bottom()).map_or(f32::INFINITY, |sheet| sheet.left()),
         };
         let naming = self.naming.as_mut();
@@ -1144,8 +1167,10 @@ impl eframe::App for Player {
         self.play_robot(ctx, raw);
         self.place.release_after_drag(ctx, raw);
         // a player under test has nobody's hand on its edges
-        #[cfg(all(not(windows), not(feature = "robot")))]
+        #[cfg(all(target_os = "linux", not(feature = "robot")))]
         self.native.catch_edges(raw);
+        #[cfg(target_os = "macos")]
+        self.native.complete(raw);
     }
 
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -1259,6 +1284,8 @@ impl eframe::App for Player {
         }
         self.dim(ui, &f);
         self.title_strip(ui, &f, alphas[0]);
+        #[cfg(target_os = "macos")]
+        self.system_buttons(frame, &ctx, &f, alphas[0]);
         self.carry_pull(&ctx, &f);
         self.context_menu(&ctx, &picture, &f);
         self.clip_menu(&ctx, &f);
@@ -1293,7 +1320,7 @@ impl eframe::App for Player {
             robot.read(output);
             robot.look.take().into_iter().for_each(|path| robot::write_look(ctx, output, &path));
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         self.native.show_edges(output);
         self.scene.glaze(ctx, &mut output.shapes);
     }
@@ -1310,12 +1337,19 @@ impl eframe::App for Player {
         if self.uploads_unsaved {
             self.save_uploads();
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         crate::shell::hand_over_clipboard();
         self.cinema.free();
         self.transport.mpv.free_renderer();
         if let Some(gl) = gl {
             self.scene.destroy(gl);
         }
+        // Everything is saved. Quit from the menu never comes back to `main`, and the usual way out would take the graphics
+        // driver apart while mpv may still be decoding with it
+        #[cfg(target_os = "macos")]
+        // SAFETY: it only ends the program
+        unsafe {
+            libc::_exit(0)
+        };
     }
 }

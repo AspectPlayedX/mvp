@@ -48,17 +48,19 @@ pub struct Reel {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
     Cuda,
-    /// every other card's: Direct3D, or VA-API on Linux
+    /// every other card's: Direct3D, VA-API on Linux, or Apple's own
     System,
 }
 
 impl Way {
-    pub const ALL: [Way; 2] = [Way::Cuda, Way::System];
+    /// No Mac has a card of NVIDIA's.
+    pub const ALL: &'static [Way] = if cfg!(target_os = "macos") { &[Way::System] } else { &[Way::Cuda, Way::System] };
 
     fn device(self) -> [&'static str; 4] {
         match self {
             Way::Cuda => ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
             Way::System if cfg!(windows) => ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"],
+            Way::System if cfg!(target_os = "macos") => ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"],
             Way::System => ["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"],
         }
     }

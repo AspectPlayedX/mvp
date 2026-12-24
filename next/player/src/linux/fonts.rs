@@ -8,6 +8,8 @@ use std::thread::{self, JoinHandle};
 use eframe::egui::{FontData, FontTweak};
 use eframe::epaint::text::VariationCoords;
 
+use crate::capitals::rise;
+
 /// The first of these that is there. The interface was drawn for one with their proportions.
 const FAMILIES: [&str; 10] =
     ["Inter", "Inter Variable", "Adwaita Sans", "Noto Sans", "Cantarell", "Ubuntu Sans", "Ubuntu", "Open Sans", "DejaVu Sans", "Liberation Sans"];
@@ -103,25 +105,6 @@ fn choose(all: &[Entry], family: &str) -> Option<[Entry; 2]> {
     Some([regular.clone(), near(STRONG)?.clone()])
 }
 
-/// egui centres a line by its ascent and descent, which leaves capitals too high or too low by this much, in heights of the font.
-fn rise(font: &[u8], index: u32) -> Option<f32> {
-    let u16_at = |at: usize| Some(u16::from_be_bytes(font.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_be_bytes(font.get(at..at + 4)?.try_into().ok()?) as usize);
-    let i16_at = |at: usize| u16_at(at).map(|n| f32::from(n as i16));
-    let start = if font.starts_with(b"ttcf") { u32_at(12 + 4 * index as usize)? } else { 0 };
-    let table = |name: &[u8; 4]| {
-        let mut entries = (0..usize::from(u16_at(start + 4)?)).map(|i| start + 12 + 16 * i);
-        entries.find(|at| font.get(*at..at + 4) == Some(name)).and_then(|at| u32_at(at + 8))
-    };
-    let (head, hhea, os2) = (table(b"head")?, table(b"hhea")?, table(b"OS/2")?);
-    let em = f32::from(u16_at(head + 18)?);
-    let capitals = if u16_at(os2)? >= 2 { i16_at(os2 + 88)? } else { 0.7 * em };
-    const USE_TYPO: u16 = 1 << 7;
-    let at = if u16_at(os2 + 62)? & USE_TYPO != 0 { os2 + 68 } else { hhea + 4 };
-    let (ascent, descent) = (i16_at(at)?, i16_at(at + 2)?);
-    (em > 0.0).then(|| (capitals - ascent - descent) / 2.0 / em)
-}
-
 /// For a script the interface's font doesn't have: whatever the system would write this letter with.
 pub fn with_letter(letter: char) -> Option<(String, FontData)> {
     let found = ask("fc-match", "%{file}\t%{index}", &format!("sans-serif:outline=true:charset={:x}", letter as u32))?;
@@ -160,6 +143,5 @@ mod tests {
             let up = rise((*font.font).as_ref(), font.index).unwrap();
             assert!((-0.2..0.1).contains(&up), "{up}");
         }
-        assert_eq!(rise(b"no font", 0), None);
     }
 }

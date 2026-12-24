@@ -2,21 +2,22 @@
 //! manager, and links. Any of it may have to wait for a disk or for another program, so call what returns something from a
 //! thread of its own, see `on_thread`. The rest sees to that itself.
 
-use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::SystemTime;
 
-use eframe::egui::{ColorImage, Context};
+use eframe::egui::ColorImage;
 
 use crate::clock;
+use crate::moving::{reason, rename_only};
+pub use crate::moving::{bring_to, home, is_free, move_into, move_to, on_thread, rename, why};
 
 /// What the place for deleted files is called here, and what is written on the way there.
 pub const BIN: &str = "Trash";
@@ -30,22 +31,6 @@ const TYPES: [&str; 14] = [
     "video/mp4", "video/x-matroska", "video/quicktime", "video/x-msvideo", "video/vnd.avi", "video/webm", "video/x-m4v", "video/x-ms-wmv", "video/x-flv", "video/mpeg",
     "video/mp2t", "video/3gpp", "video/ogg", "video/x-ogm+ogg",
 ];
-
-/// Does `work` on a thread of its own. The frame after it is done finds the answer in the receiver.
-pub fn on_thread<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
-    let (tx, answer) = channel();
-    let ctx = ctx.clone();
-    // without a thread the receiver is cut off, just as when `work` breaks
-    let _ = thread::Builder::new().spawn(move || {
-        let _ = tx.send(work());
-        ctx.request_repaint();
-    });
-    answer
-}
-
-pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute())
-}
 
 /// A folder of the user's own: where the variable says, or else in the usual place.
 pub fn own_folder(variable: &str, usual: &str) -> Option<PathBuf> {
@@ -73,112 +58,6 @@ fn named_folder(list: &str, name: &str, home: &Path) -> Option<PathBuf> {
         None => PathBuf::from(&path),
     };
     (folder.is_absolute() && folder != home).then_some(folder)
-}
-
-/// Another name in the same folder. Never takes the place of what has that name already.
-pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
-    rename_only(old, new).map_err(|e| why(&e))
-}
-
-fn rename_only(old: &Path, new: &Path) -> io::Result<()> {
-    let text = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(ErrorKind::InvalidInput));
-    let (from, to) = (text(old)?, text(new)?);
-    // SAFETY: both end with a zero and outlive the call
-    if unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        // the same file under its own name, on a disk that takes capitals for small letters
-        Some(libc::EEXIST) if is_same(old, new) && lower(old) == lower(new) => fs::rename(old, new),
-        // a disk that can't look and rename in one step
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) if fs::symlink_metadata(new).is_err() => fs::rename(old, new),
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
-        _ => Err(error),
-    }
-}
-
-fn lower(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
-}
-
-fn is_same(a: &Path, b: &Path) -> bool {
-    let id = |path: &Path| fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
-    id(a).is_some() && id(a) == id(b)
-}
-
-/// In few words.
-pub fn why(error: &io::Error) -> String {
-    match error.raw_os_error() {
-        Some(libc::EBUSY | libc::ETXTBSY) => "The File Is In Use".into(),
-        Some(libc::EACCES | libc::EPERM) => "No Access".into(),
-        Some(libc::EROFS) => "Read-Only Drive".into(),
-        Some(libc::ENOSPC | libc::EDQUOT) => "Disk Full".into(),
-        Some(libc::EEXIST | libc::ENOTEMPTY) => "The Name Is Taken".into(),
-        Some(libc::ENAMETOOLONG) => "Name Too Long".into(),
-        _ => error.to_string(),
-    }
-}
-
-/// The same for a file that was to go somewhere else.
-fn reason(error: &io::Error) -> String {
-    match error.raw_os_error() {
-        Some(libc::EACCES | libc::EPERM) => "Access Denied".into(),
-        Some(libc::EEXIST | libc::ENOTEMPTY) => "File Name Taken".into(),
-        Some(libc::ENOENT | libc::ENOTDIR) => "File Not Found".into(),
-        Some(libc::EBUSY | libc::ETXTBSY) => "File In Use".into(),
-        _ => why(error),
-    }
-}
-
-/// Moves a file into a folder, which may be on another disk. A number is added to its name where that is taken. Returns where it is
-/// from then on.
-pub fn move_into(file: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let to = recoder::unique_path(dir.join(file.file_name().ok_or("Not A File")?));
-    move_to(file, &to).map(|()| to)
-}
-
-/// Here a file can be moved at any time: whoever has it open keeps it.
-pub fn is_free(_file: &Path) -> bool {
-    true
-}
-
-/// Never over another file. On another disk it is whole before it gets its name, and only then does the original go.
-pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
-    if bring_to(from, to)? {
-        // both are there, which is better than neither
-        return fs::remove_file(from).map_err(|_| "Copied, Original Kept".into());
-    }
-    Ok(())
-}
-
-/// The same, but on another disk the original stays. Returns whether it did.
-pub fn bring_to(from: &Path, to: &Path) -> Result<bool, String> {
-    let Err(why) = rename_only(from, to) else { return Ok(false) };
-    if why.raw_os_error() != Some(libc::EXDEV) {
-        return Err(reason(&why));
-    }
-    // the dot in front keeps the player from offering it meanwhile
-    let half = to.with_file_name(half_name(to.file_name().unwrap_or_default()));
-    let copied = fs::copy(from, &half).and_then(|_| {
-        let times = fs::FileTimes::new().set_modified(fs::metadata(from)?.modified()?);
-        // a copy of a file that can only be read can only be read as well, but whoever owns it may still date it
-        let copy = File::open(&half)?;
-        copy.set_times(times).and_then(|()| copy.sync_all())
-    });
-    if let Err(why) = copied.and_then(|()| rename_only(&half, to)) {
-        let _ = fs::remove_file(&half);
-        return Err(reason(&why));
-    }
-    Ok(true)
-}
-
-/// Not longer than names can be, whatever the file's own is.
-fn half_name(name: &OsStr) -> OsString {
-    let mut half = b".".to_vec();
-    half.extend(name.as_bytes().iter().take(200));
-    half.extend(format!(".{}.moving", std::process::id()).into_bytes());
-    OsString::from_vec(half)
 }
 
 /// Opens a link in the default browser.
@@ -403,41 +282,14 @@ fn note_about(data: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moving::tests::{other_disk, Scratch};
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
     #[test]
     fn the_installer_registers_every_type_the_player_becomes_the_default_for() {
         let installer = include_str!("../../../scripts/install.sh");
         assert!(installer.contains(&format!("types='{};'", TYPES.join(";"))));
         assert!(installer.contains(&format!("applications/{ENTRY}")));
-    }
-
-    /// A folder of our own, gone at the end of the test.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(test: &str) -> Scratch {
-            Scratch::on(&std::env::temp_dir(), test)
-        }
-
-        fn on(disk: &Path, test: &str) -> Scratch {
-            let folder = disk.join(format!("mvp {test} {}", std::process::id()));
-            fs::create_dir_all(&folder).unwrap();
-            Scratch(folder)
-        }
-
-        fn file(&self, content: &str) -> PathBuf {
-            let file = self.0.join("Clip #1 日本.mp4");
-            fs::write(&file, content).unwrap();
-            file
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 
     #[test]
@@ -481,20 +333,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&second.file).unwrap(), "second");
     }
 
-    /// Memory that looks like a disk of its own, there on every Linux.
-    fn other_disk() -> Option<&'static Path> {
-        let disk = |path: &Path| path.metadata().ok().map(|m| m.dev());
-        let there = Path::new("/dev/shm");
-        (disk(there).is_some() && disk(there) != disk(&home()?)).then_some(there)
-    }
-
     #[test]
     fn a_file_on_another_disk_goes_to_the_trash_there() {
         let Some(disk) = other_disk() else { return };
-        let scratch = Scratch::on(disk, "far");
+        let scratch = Scratch::on(&disk, "far");
         let file = scratch.file("far");
         let trashed = trash(&file).unwrap().unwrap();
-        assert!(trashed.data.starts_with(disk), "{:?}", trashed.data);
+        assert!(trashed.data.starts_with(&disk), "{:?}", trashed.data);
         let note = fs::read_to_string(note_about(&trashed.data).unwrap()).unwrap();
         assert!(note.contains("\nPath=mvp%20far"), "from the top of the disk, wherever that is put: {note}");
         assert_eq!(restore(&trashed), Ok(()));
@@ -516,43 +361,6 @@ mod tests {
             assert_eq!(answer, Err("Access Denied".into()));
             assert!(file.exists());
         }
-    }
-
-    #[test]
-    fn a_clip_that_is_moved_never_takes_the_place_of_another() {
-        let scratch = Scratch::new("move");
-        let elsewhere = other_disk().map(|disk| Scratch::on(disk, "move"));
-        for dir in [Some(scratch.0.join("Best")), elsewhere.as_ref().map(|s| s.0.clone())].into_iter().flatten() {
-            let file = scratch.file("first");
-            fs::create_dir_all(&dir).unwrap();
-            let written = file.metadata().unwrap().modified().unwrap();
-            let there = move_into(&file, &dir).unwrap();
-            assert_eq!((there.clone(), file.exists()), (dir.join(file.file_name().unwrap()), false));
-            assert_eq!(there.metadata().unwrap().modified().unwrap(), written);
-            // another one of that name gets a number
-            let second = scratch.file("second");
-            let numbered = move_into(&second, &dir).unwrap();
-            assert_ne!(numbered, there);
-            assert_eq!([&there, &numbered].map(|file| fs::read_to_string(file).unwrap()), ["first", "second"]);
-            // and back, as long as nobody has taken the place
-            assert_eq!(move_to(&there, &file), Ok(()));
-            assert_eq!(move_to(&numbered, &file), Err("File Name Taken".into()));
-            assert_eq!(fs::read_to_string(&file).unwrap(), "first");
-            assert_eq!(move_into(&scratch.0.join("gone.mp4"), &dir), Err("File Not Found".into()));
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no half copies");
-        }
-    }
-
-    #[test]
-    fn a_new_name_never_takes_the_place_of_another() {
-        let scratch = Scratch::new("rename");
-        let file = scratch.file("first");
-        let (small, other) = (scratch.0.join("clip #1 日本.mp4"), scratch.0.join("other.mp4"));
-        fs::write(&other, "other").unwrap();
-        assert_eq!(rename(&file, &other), Err("The Name Is Taken".into()));
-        assert_eq!(rename(&file, &small), Ok(()));
-        assert_eq!(fs::read_to_string(&small).unwrap(), "first");
-        assert_eq!(fs::read_to_string(&other).unwrap(), "other");
     }
 
     #[test]
@@ -580,14 +388,5 @@ mod tests {
         assert_eq!(named_folder("XDG_VIDEOS_DIR=\"/mnt/clips\"", "XDG_VIDEOS_DIR", home), Some("/mnt/clips".into()));
         assert_eq!(named_folder("XDG_VIDEOS_DIR=\"$HOME/\"", "XDG_VIDEOS_DIR", home), None, "turned off");
         assert_eq!(named_folder("", "XDG_VIDEOS_DIR", home), None);
-    }
-
-    #[test]
-    fn work_elsewhere_answers_and_wakes_the_interface() {
-        let ctx = Context::default();
-        let (woke, woken) = channel();
-        ctx.set_request_repaint_callback(move |_| woke.send(()).unwrap());
-        assert_eq!(on_thread(&ctx, || 7).recv(), Ok(7));
-        assert_eq!(woken.recv_timeout(Duration::from_secs(60)), Ok(()));
     }
 }

@@ -54,6 +54,9 @@ const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 fn main() {
     println!("cargo:rerun-if-changed=../player/build.rs");
     println!("cargo:rerun-if-changed=../player/src/mark.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        return find_mpv();
+    }
     // other linkers don't take a resource file as it is; the player runs without one too
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
@@ -67,6 +70,16 @@ fn main() {
     let file = Path::new(&std::env::var("OUT_DIR").unwrap()).join("player.res");
     std::fs::write(&file, out).unwrap();
     println!("cargo:rustc-link-arg-bins={}", file.display());
+}
+
+/// On a Mac Homebrew has it, for the linker and for a player that hasn't been packed. scripts/pack-mac.sh writes another place into
+/// the finished player, which needs room for that.
+fn find_mpv() {
+    println!("cargo:rustc-link-arg-bins=-Wl,-headerpad_max_install_names");
+    let mpv = |dir: &&str| Path::new(dir).join("libmpv.dylib").exists();
+    if let Some(dir) = ["/opt/homebrew/lib", "/usr/local/lib"].into_iter().find(mpv) {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
 }
 
 fn words(out: &mut Vec<u8>, words: impl IntoIterator<Item = u16>) {

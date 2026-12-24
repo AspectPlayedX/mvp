@@ -58,12 +58,10 @@ fn hidden(program: &Path, gives_way: bool) -> Command {
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
         c.creation_flags(CREATE_NO_WINDOW | if gives_way { BELOW_NORMAL_PRIORITY_CLASS } else { 0 });
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     if gives_way {
         crate::job::give_way(&mut c);
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = gives_way;
     c
 }
 
@@ -100,7 +98,11 @@ fn find_in_winget_packages(packages: &Path, exe_name: &str) -> Option<PathBuf> {
         .find_map(|e| search_bin(&e.path(), exe_name, 2))
 }
 
-/// Locate a system-wide ffmpeg/ffprobe on the path, or in the usual Windows install spots.
+/// Where Homebrew, on Apple's processors and on Intel's, and MacPorts put programs. What Finder starts has only the
+/// system's own folders on its path.
+const ON_A_MAC: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+/// Locate a system-wide ffmpeg/ffprobe on the path, or in the usual install spots of Windows and the Mac.
 pub(crate) fn find_system_tool(name: &str) -> Option<PathBuf> {
     let exe_name = exe(name);
     if let Some(paths) = env::var_os("PATH") {
@@ -120,6 +122,9 @@ pub(crate) fn find_system_tool(name: &str) -> Option<PathBuf> {
             return Some(found);
         }
         return find_in_winget_packages(&local.join("Microsoft").join("WinGet").join("Packages"), &exe_name);
+    }
+    if cfg!(target_os = "macos") {
+        return ON_A_MAC.iter().map(|dir| Path::new(dir).join(&exe_name)).find(|path| path.is_file());
     }
     None
 }
