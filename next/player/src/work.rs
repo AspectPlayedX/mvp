@@ -22,6 +22,7 @@ use recoder::{
     Picture, Scaler, Scratch, Tools, UpscaleOptions, VerticalOptions,
 };
 
+use crate::chosen::same_file;
 use crate::shell;
 use crate::upload::{self, Host, Shared};
 
@@ -59,9 +60,8 @@ pub enum Step {
     /// any other step but `Replace` it is only made for that one and goes away again; what comes of it lies where the cut
     /// would have.
     Cut(CutOptions),
-    /// The whole file in another codec, beside the original or, with `replace`, instead of it (see `Replace`).
-    /// `heard`: audio tracks to mix into one, counted from 0; None keeps every track.
-    Convert { codec: CodecKey, quality: u8, hardware: bool, heard: Option<Vec<usize>>, replace: bool },
+    /// The whole file in another codec, beside the original, with every track.
+    Convert { codec: CodecKey, quality: u8, hardware: bool },
     /// Shrink under a size Discord plays; a file that fits already stays as it is. `heard`: the audio tracks that go
     /// in, mixed into one. Right before an `Upload` the result is only made to be sent and goes away again.
     Fit { target_bytes: u64, prefs: FitPrefs, heard: Vec<usize> },
@@ -246,13 +246,7 @@ impl Job<'_> {
                 Step::Cut(options) => self.cut(options)?,
                 Step::Blur { config, rife_card } => self.blur(*config, rife_card)?,
                 Step::Upscale { scaler, lines, codec, hardware, shader } => self.upscale(scaler, lines, codec, hardware, shader)?,
-                Step::Convert { codec, quality, hardware, heard, replace } => {
-                    let source = self.source()?;
-                    self.convert(source.clone(), codec, quality, hardware, heard)?;
-                    if replace {
-                        self.take_place(source, false)?;
-                    }
-                }
+                Step::Convert { codec, quality, hardware } => self.convert(codec, quality, hardware)?,
                 Step::Fit { target_bytes, prefs, heard } => {
                     let to_be_sent = matches!(steps.peek(), Some(Step::Upload { .. }));
                     self.fit(target_bytes, prefs, heard, to_be_sent)?;
@@ -387,11 +381,12 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn convert(&mut self, source: PathBuf, codec: CodecKey, quality: u8, hardware: bool, heard: Option<Vec<usize>>) -> Result<(), String> {
+    fn convert(&mut self, codec: CodecKey, quality: u8, hardware: bool) -> Result<(), String> {
+        let source = self.source()?;
         self.begin("Re-encoding", file_name(&source))?;
         let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
         let levels = std::mem::take(&mut self.levels);
-        let options = ConvertOptions { sources: vec![source], codec, slider: quality, hardware, encoders, heard, destination: self.destination(), levels };
+        let options = ConvertOptions { sources: vec![source], codec, slider: quality, hardware, encoders, heard: None, destination: self.destination(), levels };
         let mut result = Err(CANCELLED.into());
         recoder::convert(self.tools, &options, self.cancel, |event| match event {
             Event::Started { .. } => self.progress(0.0),
@@ -476,7 +471,9 @@ impl Job<'_> {
     /// file of its own.
     fn replace(&mut self, swap: Swap, own: bool) -> Result<(), String> {
         let Swap { mut made, mut originals, part } = swap;
-        let original = originals.first().filter(|original| made.file != **original).cloned().ok_or("No File")?;
+        // once one of them was gone, somebody may have given it that name: it doesn't go with them
+        let original = originals.first().filter(|original| !same_file(original, &made.file)).cloned().ok_or("Original Not Found")?;
+        originals.retain(|file| !same_file(file, &made.file));
         let several = originals.len() > 1;
         let kept = if several { "All Files Kept" } else { "Both Files Kept" };
         let begun = self.begin(if several { "Replacing Originals" } else { "Replacing Original" }, file_name(&original));
@@ -495,8 +492,9 @@ impl Job<'_> {
             }
         }
         // either may have been moved or deleted since. What else went into it is gone already then
-        if let Some(gone) = [&original, &made.file].into_iter().find(|file| own && !file.is_file()) {
-            return Err(format!("{} Not Found", file_name(gone)));
+        let missing = |file: &Path| (!file.is_file()).then(|| format!("{} Not Found", file_name(file)));
+        if let Some(why) = missing(&original).or_else(|| missing(&made.file)) {
+            return Err(why);
         }
         originals.retain(|file| *file == original || file.exists());
         if own && !shell::is_free(&made.file) {
@@ -521,21 +519,20 @@ impl Job<'_> {
             }
         };
         // copying it may have taken a while
-        if copied && self.cancel.is_cancelled() {
+        let called_off = self.cancel.is_cancelled().then(|| CANCELLED.to_owned());
+        if let Some(why) = called_off.or_else(|| missing(&original)).filter(|_| copied) {
             go_back(&made.file);
-            return Err(CANCELLED.into());
+            return Err(why);
         }
         // From here on it takes a moment, and stopping half-way would help nobody
         let recorded = fs::metadata(&original).ok();
-        if original.exists() {
-            if let Err(why) = patiently(|| (self.world.recycle)(&original)) {
-                go_back(&made.file);
-                return Err(match why.as_str() {
-                    // Windows had no bin for it and asked
-                    CANCELLED => kept.into(),
-                    _ => format!("{why}. {kept}"),
-                });
-            }
+        if let Err(why) = patiently(|| (self.world.recycle)(&original)) {
+            go_back(&made.file);
+            return Err(match why.as_str() {
+                // Windows had no bin for it and asked
+                CANCELLED => kept.into(),
+                _ => format!("{why}. {kept}"),
+            });
         }
         originals.retain(|file| *file == original || self.goes_as_well(file));
         // a clip in another format keeps its own extension
@@ -569,16 +566,18 @@ impl Job<'_> {
         false
     }
 
-    /// Ask the player to close this file, and wait until it has. A question that nobody takes up is answered too. False: it is
-    /// still needed.
+    /// Ask the player to close this file, and wait until it has, or the job is called off. A question that nobody takes up is
+    /// answered too. False: it is still needed.
     fn let_go(&self, file: &Path) -> Result<bool, String> {
         let (closed, answer) = channel();
         (self.send)(Msg::LetGo { file: file.to_path_buf(), closed });
         loop {
-            match answer.recv_timeout(Duration::from_millis(20)) {
-                Err(RecvTimeoutError::Timeout) if self.cancel.is_cancelled() => return Err(CANCELLED.into()),
-                Err(RecvTimeoutError::Timeout) => {}
-                answered => return Ok(answered.is_err()),
+            let answered = answer.recv_timeout(Duration::from_millis(20));
+            if self.cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            if answered != Err(RecvTimeoutError::Timeout) {
+                return Ok(answered.is_err());
             }
         }
     }
@@ -682,6 +681,11 @@ mod tests {
             names
         }
 
+        /// The clip re-encoded, in its own place.
+        fn recoded(&self) -> Vec<Step> {
+            vec![recode(), Step::Replace { original: self.clip.clone(), part: false }]
+        }
+
         fn cut(&self, name: &str) -> CutOptions {
             let (source, target) = (self.clip.clone(), self.folder.join(name));
             CutOptions { source, target, start: 0.5, end: 2.0, overwrite: false, exact: true, audio_only: false, keyframes: None, levels: Vec::new() }
@@ -730,8 +734,8 @@ mod tests {
         }
     }
 
-    fn recode(replace: bool) -> Step {
-        Step::Convert { codec: CodecKey::H265, quality: 30, hardware: false, heard: None, replace }
+    fn recode() -> Step {
+        Step::Convert { codec: CodecKey::H265, quality: 30, hardware: false }
     }
 
     fn swap(made: &Path, originals: &[&Path]) -> Swap {
@@ -757,7 +761,7 @@ mod tests {
         let was = loudness(&room.tools, &room.clip, 0);
         let near = |is: f64, wanted: f64| assert!((is - wanted).abs() < 0.7, "{is} instead of {wanted}");
         // cut out, and then again: it isn't turned down twice
-        let steps = vec![Step::Cut(room.cut("cut.mp4")), recode(false)];
+        let steps = vec![Step::Cut(room.cut("cut.mp4")), recode()];
         let heard = room.run_at(&[0.5, 1.0], WORLD, steps, &Canceller::default(), |_| {});
         let made = &heard.made.last().unwrap().file;
         near(loudness(&room.tools, made, 0), was - 6.0);
@@ -818,7 +822,7 @@ mod tests {
         // a clip from a month ago
         let recorded = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
         fs::File::options().write(true).open(&room.clip).and_then(|clip| clip.set_modified(recorded)).unwrap();
-        let heard = room.run(WORLD, vec![recode(true)], &Canceller::default(), |msg| {
+        let heard = room.run(WORLD, room.recoded(), &Canceller::default(), |msg| {
             if let Msg::LetGo { file, .. } = msg {
                 // everything that takes long is done by now, and the player still has its clip
                 assert_eq!(file, &room.clip);
@@ -835,6 +839,20 @@ mod tests {
         assert_eq!(recoder::probe(&room.tools, &room.clip).unwrap().audio.len(), 2, "every track is kept");
         let age = fs::metadata(&room.clip).unwrap().modified().unwrap().duration_since(recorded).unwrap_or_default();
         assert!(age < Duration::from_secs(2), "it is as old as it was, not {age:?} younger");
+    }
+
+    #[test]
+    fn what_is_made_of_a_clip_that_is_called_something_else_by_then_stays_beside_it() {
+        let Some(room) = Room::new("renamed") else { return };
+        let ace = room.folder.join("ace.mp4");
+        // the rename has waited for the encoder to be done with the file
+        let heard = room.run(WORLD, room.recoded(), &Canceller::default(), |msg| {
+            if matches!(msg, Msg::LetGo { .. }) {
+                fs::rename(&room.clip, &ace).unwrap();
+            }
+        });
+        assert_eq!(heard.said[4..], ["failed: clip.mp4 Not Found", "finished"]);
+        assert_eq!(room.files(), ["ace.mp4", "clip (converted).mp4"]);
     }
 
     #[test]
@@ -857,18 +875,15 @@ mod tests {
         let blurred = room.folder.join("clip - Blur.mp4");
         fs::write(&blurred, "blurred").unwrap();
         let steps = || vec![Step::Exchange(vec![swap(&blurred, &[&room.clip])])];
-        // called off while the player has the file: both are as they were
+        // called off, and let go of in the same moment: both are as they were
         let cancel = Canceller::default();
         let heard = room.run(WORLD, steps(), &cancel, |msg| {
             if matches!(msg, Msg::LetGo { .. }) {
                 cancel.cancel();
-                thread::sleep(Duration::from_millis(100));
             }
         });
-        assert_eq!(heard.said.last().unwrap(), "finished");
-        if heard.said.iter().any(|said| said.starts_with("failed")) {
-            assert_eq!(room.files(), ["clip - Blur.mp4", "clip.mp4"]);
-        }
+        assert_eq!(heard.said, ["Replacing Original: clip.mp4", "let go of clip.mp4", "failed: Cancelled", "finished"]);
+        assert_eq!(room.files(), ["clip - Blur.mp4", "clip.mp4"]);
         let heard = room.run(WORLD, steps(), &Canceller::default(), |_| {});
         let said = ["Replacing Original: clip.mp4", "let go of clip.mp4", "let go of clip - Blur.mp4", "made clip.mp4", "finished"];
         assert_eq!(heard.said, said);
@@ -942,6 +957,18 @@ mod tests {
         let stuck = World { bring: copy, recycle: |_| Err("Access Denied".into()), ..WORLD };
         room.run(stuck, steps(), &Canceller::default(), |_| {});
         untouched("the original can't go");
+        // the original gets another name meanwhile
+        let renamed = World {
+            bring: |from, to| {
+                fs::rename(to.with_file_name("clip.mp4"), to.with_file_name("ace.mp4")).unwrap();
+                copy(from, to)
+            },
+            ..WORLD
+        };
+        let heard = room.run(renamed, steps(), &Canceller::default(), |_| {});
+        assert_eq!((&heard.said[3..], room.files()), (&["failed: clip.mp4 Not Found".to_owned(), "finished".into()][..], vec!["ace.mp4".into(), "clips".into()]));
+        fs::rename(room.folder.join("ace.mp4"), &room.clip).unwrap();
+        untouched("another name");
         let heard = room.run(World { bring: copy, ..WORLD }, steps(), &Canceller::default(), |_| {});
         assert_eq!((heard.said[3].as_str(), room.files(), blurred.exists()), ("made clip.mp4", vec!["bin".into(), "clip.mp4".into(), "clips".into()], false));
         assert_eq!(fs::read(&room.clip).unwrap(), b"blurred");
@@ -1061,6 +1088,21 @@ mod tests {
     }
 
     #[test]
+    fn what_was_made_does_not_go_with_a_clip_whose_name_it_has() {
+        let Some(room) = Room::new("name") else { return };
+        let (made, [one, two, three]) = merged(&room);
+        // the third one was deleted, and somebody called the merged video that
+        fs::rename(&made, &three).unwrap();
+        let heard = room.run(WORLD, vec![Step::Exchange(vec![swap(&three, &[&one, &two, &three])])], &Canceller::default(), |_| {});
+        assert_eq!(heard.replaced[0].originals, [one, two]);
+        assert_eq!((fs::read(room.folder.join("one.mp4")).unwrap(), three.exists()), (b"merged.mp4".to_vec(), false));
+        // the only one: this has its place already
+        let same = if cfg!(windows) { room.folder.join("CLIP.mp4") } else { room.clip.clone() };
+        let heard = room.run(WORLD, vec![Step::Exchange(vec![swap(&same, &[&room.clip])])], &Canceller::default(), |_| {});
+        assert_eq!((heard.said, room.clip.exists()), (vec!["failed: Original Not Found".into(), "finished".into()], true));
+    }
+
+    #[test]
     fn of_several_each_takes_its_own_place() {
         let Some(room) = Room::new("each") else { return };
         let files = ["a", "b", "c"].map(|name| (room.folder.join(format!("{name} - Fit.mp4")), room.folder.join(format!("{name}.mkv"))));
@@ -1083,12 +1125,12 @@ mod tests {
     fn both_files_are_kept_when_the_original_cannot_go() {
         let Some(room) = Room::new("kept") else { return };
         let stuck = World { recycle: |_| Err("Access Denied".into()), ..WORLD };
-        let heard = room.run(stuck, vec![recode(true)], &Canceller::default(), |_| {});
+        let heard = room.run(stuck, room.recoded(), &Canceller::default(), |_| {});
         assert_eq!(heard.said[4..], ["failed: Access Denied. Both Files Kept", "finished"]);
         assert_eq!(room.files(), ["clip (converted).mp4", "clip.mp4"]);
         // Windows asked whether to delete it for good, and the answer was no
         let asked = World { recycle: |_| Err("Cancelled".into()), ..WORLD };
-        let heard = room.run(asked, vec![recode(true)], &Canceller::default(), |_| {});
+        let heard = room.run(asked, room.recoded(), &Canceller::default(), |_| {});
         assert_eq!(heard.said[4], "failed: Both Files Kept");
     }
 
@@ -1104,7 +1146,7 @@ mod tests {
         ];
         for (name, when) in moments {
             let (cancel, mut kept) = (Canceller::default(), None);
-            let heard = room.run(WORLD, vec![recode(true)], &cancel, |msg| {
+            let heard = room.run(WORLD, room.recoded(), &cancel, |msg| {
                 if when(msg) {
                     if let Msg::LetGo { closed, .. } = msg {
                         // never answered
@@ -1122,7 +1164,7 @@ mod tests {
         // before it begins
         let cancel = Canceller::default();
         cancel.cancel();
-        assert_eq!(room.run(WORLD, vec![recode(true)], &cancel, |_| {}).said, ["failed: Cancelled", "finished"]);
+        assert_eq!(room.run(WORLD, room.recoded(), &cancel, |_| {}).said, ["failed: Cancelled", "finished"]);
     }
 
     #[test]
@@ -1168,7 +1210,7 @@ mod tests {
         assert!((heard.made[0].length - 3.0).abs() < 0.05, "{:?}", heard.made);
         fs::remove_file(&heard.made[0].file).unwrap();
 
-        let heard = room.run(WORLD, vec![Step::Cut(room.cut("ace.mp4")), recode(false)], &Canceller::default(), |_| {});
+        let heard = room.run(WORLD, vec![Step::Cut(room.cut("ace.mp4")), recode()], &Canceller::default(), |_| {});
         assert_eq!(room.files(), ["ace - Upscaled.mp4", "ace.mp4", "clip.mp4"], "{:?}", heard.said);
         assert!((heard.made.last().unwrap().length - 1.5).abs() < 0.05);
     }
@@ -1227,10 +1269,10 @@ mod tests {
     fn the_player_hears_of_the_end_whatever_happens() {
         let Some(room) = Room::new("panic") else { return };
         let broken = World { recycle: |_| panic!("on purpose"), ..WORLD };
-        let heard = room.run(broken, vec![recode(true)], &Canceller::default(), |_| {});
+        let heard = room.run(broken, room.recoded(), &Canceller::default(), |_| {});
         assert_eq!(heard.said[4..], ["failed: Unexpected Error", "finished"]);
         // nothing to work on is an error too, not silence
-        let rx = spawn_with(WORLD, &Context::default(), &room.tools, &Encoders::default(), Input::default(), vec![recode(false)], &Canceller::default());
+        let rx = spawn_with(WORLD, &Context::default(), &room.tools, &Encoders::default(), Input::default(), vec![recode()], &Canceller::default());
         assert!(matches!(&rx.iter().collect::<Vec<_>>()[..], [Msg::Failed(why), Msg::Finished] if why == "No File"));
     }
 }

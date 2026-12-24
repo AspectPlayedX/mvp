@@ -666,7 +666,7 @@ impl Player {
                 Some(AfterAction::Skip) => {}
                 Some(AfterAction::Continue { recycle, recode }) => {
                     if recode {
-                        self.recode(ctx, form.exported.clone(), true);
+                        self.recode(ctx, form.exported.clone(), None, true);
                     }
                     if recycle {
                         self.put_away(ctx, form.source.clone(), Some(form.exported.clone()));
@@ -678,12 +678,7 @@ impl Player {
                 match panels::recode(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, tools) {
                     None => return false,
                     Some(RecodeAction::Cancel) => {}
-                    Some(RecodeAction::Convert { .. }) if form.part.is_some() => {
-                        let s = &self.settings;
-                        let step = Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, heard: None, replace: false };
-                        self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Recode);
-                    }
-                    Some(RecodeAction::Convert { replace }) => self.recode(ctx, file.clone(), replace),
+                    Some(RecodeAction::Convert { replace }) => self.recode(ctx, file.clone(), form.part.take(), replace),
                 }
             }
             Panel::Fit(form, file) => match panels::fit(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders) {
@@ -935,16 +930,16 @@ impl Player {
         self.run_all(ctx, files.into_iter().zip(steps).collect(), replace);
     }
 
-    fn recode(&mut self, ctx: &Context, file: PathBuf, replace: bool) {
+    fn recode(&mut self, ctx: &Context, file: PathBuf, part: Option<CutOptions>, replace: bool) {
         let s = &self.settings;
-        let step = Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, heard: None, replace };
-        let then = if replace { Then::Replace } else { Then::Recode };
-        self.run(ctx, Some(file), vec![step], then);
+        let step = Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware };
+        let (steps, then) = in_place(replace, &file, step, Then::Recode);
+        self.run_on(ctx, file, part, steps, then);
     }
 }
 
 /// What makes a file of a clip, and what is said of it. `replace`: it goes on to take the clip's place.
-fn in_place(replace: bool, clip: &Path, step: Step, then: Then) -> (Vec<Step>, Then) {
+pub(super) fn in_place(replace: bool, clip: &Path, step: Step, then: Then) -> (Vec<Step>, Then) {
     if replace { (vec![step, Step::Replace { original: clip.to_path_buf(), part: false }], Then::Replace) } else { (vec![step], then) }
 }
 

@@ -139,7 +139,7 @@ impl Errand {
 
     /// Whether what it makes takes the place of a clip in the end.
     fn replaces(&self) -> bool {
-        self.steps.iter().any(|step| matches!(step, Step::Convert { replace: true, .. } | Step::Replace { .. }))
+        self.steps.iter().any(|step| matches!(step, Step::Replace { .. }))
     }
 
     /// Whether it needs this file as it is.
@@ -156,13 +156,12 @@ impl Errand {
 
     /// The files that aren't there any more, or are something else, once it is over.
     fn moves(&self) -> Vec<&Path> {
-        let of = |step| match step {
-            &Step::Convert { replace: true, .. } => self.input.iter().map(PathBuf::as_path).collect(),
+        let all = self.steps.iter().flat_map(|step| match step {
             Step::Replace { original, .. } => vec![original.as_path()],
             Step::Exchange(swaps) => swaps.iter().flat_map(|swap| swap.originals.iter().chain([&swap.made.file])).map(PathBuf::as_path).collect(),
             _ => Vec::new(),
-        };
-        self.steps.iter().flat_map(of).collect()
+        });
+        all.collect()
     }
 
     /// Whether this is one of those.
@@ -380,6 +379,11 @@ fn how_many(count: usize, of: usize) -> String {
         _ if count == of => format!("{of} Originals Replaced"),
         _ => format!("{count} Of {of} Originals Replaced"),
     }
+}
+
+/// For which clip something didn't work, and why: some reasons name it themselves, though maybe with a capital by now.
+fn whose(file: &Path, why: &str) -> String {
+    if why.to_lowercase().starts_with(&work::file_name(file).to_lowercase()) { why.to_owned() } else { format!("{}: {why}", crate::folder::name(file)) }
 }
 
 /// Several clips that were asked for together.
@@ -961,8 +965,6 @@ impl Player {
             self.clips.forget(original);
         }
         let Some(was) = self.stopped.take() else { return self.look_again(ctx) };
-        // what has only got the original's name is still the same
-        let from_start = from_start && was.file == original;
         let old = Some(was.file.as_path()).filter(|path| !replaced && path.exists());
         match old.or(made.filter(|path| path.exists())) {
             Some(path) => {
@@ -987,10 +989,11 @@ impl Player {
 
     fn finish(&mut self, ctx: &Context, job: Job) {
         let Job { errand, cancel, title, error, made, uploaded, replaced: swapped, kept, .. } = job;
+        let why = sentence(error.as_deref().unwrap_or("Unexpected Error"));
         let went = match (&made, &error) {
             (_, Some(_)) if cancel.is_cancelled() => None,
             (Some(made), None) => Some(Ok(facts(made))),
-            (_, why) => Some(Err(sentence(why.as_deref().unwrap_or("Unexpected Error")))),
+            _ => Some(Err(why.clone())),
         };
         self.jobs.ended = Some((errand.ticket, went));
         // a link that has come back counts, even when Cancel was pressed in the same moment
@@ -1011,16 +1014,17 @@ impl Player {
             self.tell(if matches!(errand.then, Then::Blur) { "Stopped" } else { "Cancelled" });
             return if batch { self.batch_over() };
         }
+        // also when it failed: what it has made may be there all the same
+        self.look_again(ctx);
         let made = match (made, error) {
             (Some(made), None) => made,
-            (_, why) if batch => {
-                let name = errand.input.as_deref().map(crate::folder::name).unwrap_or_default();
-                self.regret(&format!("{} · {name}", failure(&errand, &title)), &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())));
+            _ if batch => {
+                let says = whose(errand.input.as_deref().unwrap_or(Path::new("")), &why);
+                self.offer(format!("{} · {says}", failure(&errand, &title)), Vec::new());
                 return self.batch_over();
             }
-            (_, why) => return self.failed(&title, &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())), errand),
+            _ => return self.failed(&title, &why, errand),
         };
-        self.look_again(ctx);
         let (originals, part) = errand.sources();
         let swap = Swap { made: made.clone(), originals, part };
         if errand.replaces() && swapped.is_empty() && !made.unchanged {
@@ -1091,7 +1095,7 @@ impl Player {
             Then::Replace | Then::Exchange => {
                 let (gone, size) = swapped.iter().fold((0, 0), |(gone, size), (swap, _)| (gone + swap.originals.len(), size + swap.made.size));
                 let title = how_many(gone, gone + kept.len());
-                let says = kept.first().map_or_else(|| recoder::human_size(size), |(file, why)| format!("{}: {why}", crate::folder::name(file)));
+                let says = kept.first().map_or_else(|| recoder::human_size(size), |(file, why)| whose(file, why));
                 let mut buttons: Vec<_> = (!left.is_empty()).then(|| ("Retry", Do::Replace(left))).into_iter().collect();
                 if errand.steps.iter().any(|step| matches!(step, Step::Fit { .. })) {
                     buttons.push(("Copy", Do::Copy(made.file.clone(), Heard::default())));
@@ -1608,6 +1612,7 @@ fn drag_file(ui: &mut Ui, name: &str, center: Pos2) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dialogs::in_place;
     use super::*;
     use recoder::CodecKey;
     use std::sync::mpsc::channel;
@@ -1617,8 +1622,9 @@ mod tests {
     }
 
     fn recode(clip: &str, replace: bool) -> Errand {
-        let step = Step::Convert { codec: CodecKey::H264, quality: 50, hardware: false, heard: None, replace };
-        errand(Some(clip), step, if replace { Then::Replace } else { Then::Recode })
+        let step = Step::Convert { codec: CodecKey::H264, quality: 50, hardware: false };
+        let (steps, then) = in_place(replace, Path::new(clip), step, Then::Recode);
+        Errand { input: Some(clip.into()), steps, then, ticket: 0 }
     }
 
     fn part(clip: &str, range: Option<(f64, f64)>) -> Part {
@@ -1704,6 +1710,7 @@ mod tests {
         assert_eq!(replace_button(swap(&["a"])).0, panels::REPLACE);
         assert_eq!(replace_button(swap(&["a", "b"])).0, panels::REPLACE_ALL);
         assert_eq!(replace_button([swap(&["a"]), swap(&["b"])].concat()).0, panels::REPLACE_ALL);
+        assert_eq!([whose(Path::new("a.mp4"), "A.mp4 Not Found"), whose(Path::new("a.mp4"), "Access Denied")], ["A.mp4 Not Found", "a: Access Denied"]);
         assert_eq!([how_many(1, 1), how_many(3, 3), how_many(2, 3)], ["Original Replaced", "3 Originals Replaced", "2 Of 3 Originals Replaced"]);
     }
 

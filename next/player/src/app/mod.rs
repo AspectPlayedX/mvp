@@ -502,10 +502,7 @@ impl Player {
         self.keep_place();
         self.resumed = false;
         self.error = None;
-        if self.stopped.take().is_some() {
-            // what was heard of that one was to be heard of it again
-            self.hearing.forget();
-        }
+        self.stay_away();
         self.trim = None;
         self.naming = None;
         if self.clip.is_none() {
@@ -550,9 +547,18 @@ impl Player {
         }
     }
 
+    /// A clip that was closed for its file to be replaced isn't wanted back.
+    fn stay_away(&mut self) {
+        if self.stopped.take().is_some() {
+            // what was heard of that one was to be heard of it again
+            self.hearing.forget();
+        }
+    }
+
     /// Nothing is open any more.
     fn close(&mut self) {
         self.keep_place();
+        self.stay_away();
         self.error = None;
         self.trim = None;
         self.past.clear();

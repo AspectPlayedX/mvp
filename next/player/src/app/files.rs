@@ -651,7 +651,9 @@ impl Player {
                     self.open(ctx, &new);
                 }
             }
-            None => self.come_back(ctx, &open, None, false, false),
+            None if all.iter().any(|(old, _)| rebased(&open, old, old).is_some()) => self.come_back(ctx, &open, None, false, false),
+            // it may be closed for something else just now
+            None => self.look_again(ctx),
         }
         let count = all.len();
         self.undo_next &= !there.is_empty();
