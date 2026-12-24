@@ -1,13 +1,13 @@
-# Mvp: the full guide
+# MVP: the full guide
 
-What [Mvp](../README.md) does, and how to work on it. Installing it replaces the first version, and Mvp Next, as this one used to be called. It takes over the settings and list of uploads of either.
+What [MVP](../README.md) does, and how to work on it. Installing it replaces the first version, and Mvp Next, as this one used to be called. It takes over the settings and list of uploads of either.
 
 - `player/` – the window: libmpv for the picture, egui for everything on it
-- `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of Mvp's port of shujaly's Recoder
+- `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of MVP's port of shujaly's Recoder
 
 ## Running
 
-`libmpv-2.dll` goes next to the exe (see [Mvp](../README.md#build-from-source)). Cutting, sharing and the loudness in the seek bar need `ffmpeg.exe` and `ffprobe.exe`, next to the exe or on the PATH.
+`libmpv-2.dll` goes next to the exe (see [MVP](../README.md#build-from-source)). Cutting, sharing and the loudness in the seek bar need `ffmpeg.exe` and `ffprobe.exe`, next to the exe or on the PATH.
 
 ```powershell
 cd next
@@ -22,7 +22,7 @@ To install the release build, with its own entry in the Start menu and under Def
 
 `-Update` only replaces the files, `-Uninstall` takes everything back.
 
-`scripts/pack.ps1 -Ffmpeg <folder>` makes `Mvp-Setup.exe`: one file with the player, libmpv and ffmpeg in it. Its window is `installer/`, in the player's own look; what it does to Windows is done by the same `install.ps1`. A shared build of ffmpeg makes it much smaller.
+`scripts/pack.ps1 -Ffmpeg <folder>` makes `MVP-Setup.exe`: one file with the player, libmpv and ffmpeg in it. Its window is `installer/`, in the player's own look; what it does to Windows is done by the same `install.ps1`. A shared build of ffmpeg makes it much smaller.
 
 ## Linux
 
@@ -35,7 +35,7 @@ cargo build --release -p player
 ./scripts/install.sh
 ```
 
-It installs for the current user only, under `~/.local`; `--uninstall` takes everything back. `Set As Default` is in the settings.
+It installs for the current user only, under `~/.local`; `--uninstall` takes everything back. `Set As Default Player` is in the settings.
 
 What differs from Windows:
 
@@ -69,7 +69,9 @@ What differs from Windows:
 
 | Start screen | |
 |---|---|
-| Move | Arrows, WASD |
+| Move, the title bar included | Arrows, WASD |
+| A page up or down | Page Up, Page Down |
+| First or last | Home, End |
 | Play | Enter |
 | Select | Shift+Arrows, Ctrl+click, Shift+click |
 | Select all | Ctrl+A |
@@ -77,17 +79,19 @@ What differs from Windows:
 
 Frames go by as smoothly backwards as forwards: the pictures before the one that is shown are kept in the graphics card's memory.
 
-Right-click for everything else. The settings are at the end of that menu, and behind the icon at the top right of the start screen. They have the menu's size, and whether it grows and shrinks with the window. The arrow at the top left leads back to the start screen, the clip's name opens a list of the clips beside it. A right-click on a clip in that list, or on the start screen, opens the menu of that clip. The top strip moves the window, and a video, a folder or subtitles can be dropped on it.
+Right-click for everything else. The settings are at the end of that menu, and behind the icon at the top right of the start screen. They have the size of the start screen, whether the latest clips are larger than the others there, the size and the colour of its folders, the size of the menu, whether that grows and shrinks with the window, and whether it has icons. The arrow at the top left leads back to the start screen, the clip's name opens a list of the clips beside it. A right-click on a clip in that list, or on the start screen, opens the menu of that clip. The top strip moves the window, and a video, a folder or subtitles can be dropped on it. On Windows, the preview over the taskbar button has buttons for the previous clip, play or pause, and the next one.
 
 ## Start screen
 
-**Recent** shows the clips of all folders in use, those recorded or watched last first. **Directory** shows one directory, the Videos folder unless another one is chosen with `Select Directory`: its folders, which open with a click, and its clips. Backspace and the mouse's back button lead up. A search goes into the folders as well. The star shows all favourites, whichever folder they are in.
+It shows one directory under its own name, the Videos folder unless another one is chosen with `Select Directory`: its folders, which open with a click and show the newest clips in them, and its clips. Backspace and the mouse's back button lead up. **Recent** beside it, which can be turned off in the settings, shows the clips of all folders in use, those recorded or watched last first. The star shows all favourites, whichever folder they are in. With the glass look, the latest clip of the open folder lights the page; `Transparency` in the settings says how much, and how see-through menus and dialogs are.
+
+Clips are grouped by day. A recording is titled by its time, its file name shows when the pointer stays on it, and a search finds both, in the folders as well. Sorted by name, clips go by their file names, as they always do in the list of clips and in the title strip. Moving the pointer across a clip looks through it.
 
 Previous and next go by when clips were made, so that the one after a clip is the one recorded after it. A series goes by its names, and so does everything while the directory is sorted by name. After a clip was recycled, the one before it plays; the recycled one is no favourite any more, unless it is brought back.
 
 Clips can be dragged onto a folder, which moves them there, or out of the window, which copies them: into a chat, an editor or onto the desktop. A name that is taken is never overwritten, and Ctrl+Z brings a moved clip back.
 
-A right-click on a folder hides it, with its clips, in this player only. A right-click beside the folders creates a new one, or shows the hidden ones: dimmed, with a crossed-out icon.
+A right-click on a folder hides it, with its clips, in this player only. A right-click beside the folders creates a new one, or shows the hidden ones: dimmed and closed.
 
 ## Merge, vertical crop and track volume
 
@@ -97,21 +101,23 @@ A right-click on a folder hides it, with its clips, in this player only. A right
 
 ## Watching
 
-- A clip that was left paused goes on from there. One that was left playing, or watched to its end, begins anew.
+- A film (five minutes or longer) goes on from where it was left, playing or paused. The place is saved every two seconds while it is open.
+- A shorter clip that was left paused goes on from there. One that was left playing begins anew, and so does anything watched to its end.
 - A film opens with the audio track of its original language, if the file says which that is.
-- An audio track or subtitles chosen by hand are remembered for that film or clip, a subtitle file that was dropped on it included. The next film goes by the last choice: the same language for both, subtitles in another language where that is missing, and none once they were turned off.
-- **Visual Options**, under Subtitles, sets how subtitles look: font, size, colours, outline, shadow, background, position and spacing. Subtitles that are pictures (Blu-ray, DVD) keep their look.
+- Subtitle files that lie beside a film under its name are shown with it. Others are added with **Add File**, under Subtitles, or by dropping them on the player, also together with the film: SRT, ASS, SSA, VTT, SUB, IDX, SUP, SMI, LRC, SCC and MKS.
+- An audio track or subtitles chosen by hand are remembered for that film or clip, a subtitle file that was added to it included. The next film goes by the last choice: the same language for both, subtitles in another language where that is missing, and none once they were turned off.
+- **Visual Options**, under Subtitles, sets how subtitles look: font, size, colours, outline, shadow, background, position and spacing. The film stands still meanwhile, with what is being said in that moment. Subtitles that are pictures (Blu-ray, DVD) keep their look.
 
 ## Blur and CTT upscale
 
 Both are in the right-click menu, next to Fit For Discord, Share and Re-encode. While trimming, the entries with a yellow outline work on the selection only.
 
-- **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\Mvp\blur`, readable by Blur itself.
+- **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. When it is done, `Replace Original` puts the result in the clip's place. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\MVP\blur`, readable by Blur itself.
 - **CTT Upscale** does what the upscaler of [Couleur Tweak Tips](https://ctt.cx/video/ffmpeg/upscaling/) does, for a higher bitrate on YouTube. FSRCNNX needs a shader, which the dialog downloads from [its GitHub page](https://github.com/igv/FSRCNN-TensorFlow).
 
 ## Leaving things out
 
-The setup program asks how much of Mvp is wanted: **Everything**; **Choose**, to leave out Fit For Discord, Blur, CTT Upscale, Vertical Crop, Share, Re-encode, Merge or Track Volume; or **Player Only**, which has none of them but Track Volume, no trimming and no Copy Frame, and comes without ffmpeg, some 200 MB less.
+The setup program asks how much of MVP is wanted: **Everything**; **Choose**, to leave out Fit For Discord, Blur, CTT Upscale, Vertical Crop, Share, Re-encode, Merge or Track Volume; or **Player Only**, which has none of them but Track Volume, no trimming and no Copy Frame, and comes without ffmpeg, some 200 MB less.
 
 What is left out is in no menu and has no key. The same list is under `Features` in the settings, so any of it can be brought back; from Player Only it takes the setup program, for ffmpeg. The choice is the line `without=` in `settings.txt`, and `mvp.exe --without blur,fit` writes it down.
 

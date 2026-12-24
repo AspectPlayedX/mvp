@@ -2,6 +2,7 @@
 //! Lines in tracks.txt in the player's own folder, the last one first: the audio, the subtitles and the clip's path, with
 //! tabs between them. The habit has no path.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::library::rebased;
@@ -34,6 +35,12 @@ struct Choice {
     /// empty when nothing was chosen
     audio: Vec<Mark>,
     subtitles: Option<Subtitles>,
+}
+
+/// What was chosen before a file was added.
+pub struct Before {
+    habit: Option<Subtitles>,
+    clip: Option<Subtitles>,
 }
 
 /// What is to become of the subtitles as a file is opened.
@@ -71,7 +78,7 @@ fn same_language(a: &str, b: &str) -> bool {
     !a.is_empty() && language(a).eq_ignore_ascii_case(language(b))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     let whole = |path: &Path| folder::spelled(&std::path::absolute(path).unwrap_or(path.to_path_buf()));
     whole(a) == whole(b)
 }
@@ -220,7 +227,9 @@ impl Chosen {
         let marks = self.of(clip).map(|choice| &choice.audio[..]).unwrap_or_default();
         let again: Option<Vec<i64>> = marks.iter().map(|mark| mark.again(tracks)).collect();
         let habit = || self.habit.audio.first().filter(|_| film)?.like(tracks, usual).map(|id| vec![id]);
-        again.filter(|ids| !ids.is_empty()).or_else(habit)
+        // two that are one now: the file was made anew, with its sound in fewer tracks
+        let apart = |ids: &Vec<i64>| ids.iter().enumerate().all(|(i, id)| !ids[..i].contains(id));
+        again.filter(|ids| !ids.is_empty() && apart(ids)).or_else(habit)
     }
 
     /// These subtitles are to be seen, or none.
@@ -243,13 +252,24 @@ impl Chosen {
     }
 
     /// This file with subtitles was added to the clip.
-    pub fn add(&mut self, clip: &Path, file: &Path) {
+    pub fn add(&mut self, clip: &Path, file: &Path) -> Before {
+        let habit = self.habit.subtitles.clone();
         if !matches!(self.habit.subtitles, Some(Subtitles::Of(_))) {
             // on, in whatever language
             self.habit.subtitles = Some(Subtitles::Of(Mark::default()));
         }
-        self.choice(clip).subtitles = Some(Subtitles::File(file.to_path_buf()));
+        let clip = self.choice(clip).subtitles.replace(Subtitles::File(file.to_path_buf()));
         self.save();
+        Before { habit, clip }
+    }
+
+    /// The file that was added to the clip can't be read: everything is as if it had never been.
+    pub fn leave_out(&mut self, clip: &Path, file: &Path, before: Before) {
+        if self.file_for(clip) == Some(file) {
+            self.habit.subtitles = before.habit;
+            self.choice(clip).subtitles = before.clip;
+            self.save();
+        }
     }
 
     /// A file that the clip is seen with.
@@ -278,6 +298,11 @@ impl Chosen {
             }
             None => {}
         }
+        self.usual(tracks)
+    }
+
+    /// What is to be seen of a clip that nothing was chosen for, or nothing that is there.
+    pub fn usual(&self, tracks: &[&Track]) -> Shown {
         match &self.habit.subtitles {
             Some(Subtitles::Off) => Shown::Off,
             Some(Subtitles::Of(mark)) => {
@@ -289,7 +314,7 @@ impl Chosen {
         }
     }
 
-    /// A file or a folder is somewhere else now.
+    /// A file or a folder is somewhere else now. Where it has taken the place of another one, the last choice counts.
     pub fn moved(&mut self, old: &Path, new: &Path) {
         let before = self.clips.clone();
         for (path, choice) in &mut self.clips {
@@ -299,6 +324,8 @@ impl Chosen {
             }
         }
         if self.clips != before {
+            let mut known = HashSet::new();
+            self.clips.retain(|(path, _)| known.insert(folder::spelled(path)));
             self.save();
         }
     }
@@ -347,6 +374,20 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_whose_tracks_became_one_is_heard_as_it_is() {
+        let (clip, made) = (film("Clip.mp4"), film("Clip - Vertical.mp4"));
+        let (two, one) = (tracks(&[("", ""), ("", "")]), tracks(&[("", "")]));
+        let (two, one): (Vec<&Track>, Vec<&Track>) = (two.iter().collect(), one.iter().collect());
+        let mut chosen = Chosen::default();
+        chosen.hear(&clip, &two, &[1, 2], false);
+        assert_eq!((chosen.heard(&clip, &two, false, None), chosen.heard(&clip, &one, false, None)), (Some(vec![1, 2]), None));
+        // what took its place had a choice of its own, made later
+        chosen.hear(&made, &two, &[2], false);
+        chosen.moved(&made, &clip);
+        assert_eq!((chosen.clips.len(), chosen.heard(&clip, &two, false, None)), (1, Some(vec![2])));
+    }
+
+    #[test]
     fn the_next_film_goes_by_the_last_choice() {
         let mut chosen = Chosen::default();
         let first = tracks(&[("eng", ""), ("nl", "")]);
@@ -384,6 +425,23 @@ mod tests {
         assert_eq!(chosen.shown(&clip, &found.iter().collect::<Vec<_>>()), Shown::Track(1));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(chosen.shown(&clip, &[]), Shown::Usual, "it is gone");
+        // one that can't be read leaves everything as it was, and only as long as it is still the one that is chosen
+        let mut found = tracks(&[("eng", ""), ("ger", "")]);
+        found[1].file = "good.srt".into();
+        let found: Vec<_> = found.iter().collect();
+        for (id, was) in [(None, Shown::Off), (Some(1), Shown::Track(1)), (Some(2), Shown::Track(2))] {
+            let mut chosen = Chosen::default();
+            chosen.show(&clip, &found, id);
+            let habit = chosen.habit.clone();
+            let before = chosen.add(&clip, Path::new("bad.srt"));
+            assert_eq!(chosen.file_for(&clip), Some(Path::new("bad.srt")));
+            chosen.leave_out(&clip, Path::new("bad.srt"), before);
+            assert_eq!((chosen.shown(&clip, &found), &chosen.habit), (was, &habit));
+            let before = chosen.add(&clip, Path::new("bad.srt"));
+            chosen.show(&clip, &found, Some(1));
+            chosen.leave_out(&clip, Path::new("bad.srt"), before);
+            assert_eq!(chosen.shown(&clip, &found), Shown::Track(1));
+        }
         // both go along when their folder gets another name
         let there = film("there");
         chosen.moved(&dir, &there);

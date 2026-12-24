@@ -77,7 +77,7 @@ new=$(mktemp)
 cat > "$new" <<END
 [Desktop Entry]
 Type=Application
-Name=Mvp
+Name=MVP
 GenericName=Video Player
 Exec=$run %f
 Icon=mvp
@@ -95,5 +95,5 @@ fi
 rm -f "$HOME/.local/bin/mvp-next" "$data/icons/hicolor/scalable/apps/mvp-next.svg" "$data/applications/mvp-next.desktop"
 refresh
 
-echo 'Installed: Mvp is in the applications menu'
+echo 'Installed: MVP is in the applications menu'
 if ! has ffmpeg || ! has ffprobe; then echo "ffmpeg is missing, needed for cutting and sharing. $(how)"; fi

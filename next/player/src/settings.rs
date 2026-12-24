@@ -1,4 +1,4 @@
-//! What the player remembers between runs: `key=value` lines in settings.txt in %APPDATA%\Mvp, or on Linux in
+//! What the player remembers between runs: `key=value` lines in settings.txt in %APPDATA%\MVP, or on Linux in
 //! ~/.config/mvp, to be read and mended by hand. The first run starts from the original player's settings and uploads, whose
 //! files are only ever read.
 
@@ -14,7 +14,7 @@ use recoder::{CodecKey, Container, Scaler};
 
 use crate::features::Features;
 use crate::folder::Sort;
-use crate::subtitles::Look;
+use crate::subtitles::{rgba, Look};
 use crate::upload::{self, Expiry, Host, Shared};
 
 /// The sizes Fit for Discord aims under, in MB.
@@ -25,6 +25,10 @@ pub const UPSCALE_LINES: [u32; 4] = [1440, 2160, 2880, 4320];
 
 /// How large the right-click menus can be, in percent.
 pub const MENU_SIZES: RangeInclusive<f64> = 50.0..=200.0;
+pub const START_SIZES: RangeInclusive<f64> = 50.0..=150.0;
+pub const FOLDER_SIZES: RangeInclusive<f64> = 50.0..=200.0;
+/// How see-through glass can be, in percent: from not at all to hardly tinted.
+pub const TRANSPARENCIES: RangeInclusive<f64> = 0.0..=100.0;
 
 /// Not `Debug`: the userhash has no business in a log.
 #[derive(Clone, PartialEq)]
@@ -84,9 +88,20 @@ pub struct Settings {
 
     /// see-through menus and dialogs, or solid ones
     pub glass: bool,
+    /// one of `TRANSPARENCIES`: how much shows through glass, and how much light the latest clip gives the start screen
+    pub transparency: f64,
     /// one of `MENU_SIZES`, and whether it grows and shrinks with the window as well
     pub menu_size: f64,
     pub menu_follows: bool,
+    /// its rows have their icons in front
+    pub menu_icons: bool,
+    /// one of `START_SIZES`: how large the clips on the start screen are, and all that goes with them
+    pub start_size: f64,
+    /// the first row there, when it holds the latest clips, is larger than the others
+    pub large_latest: bool,
+    /// one of `FOLDER_SIZES`: how large the folders there are, and in what colour. None for that of the player
+    pub folder_size: f64,
+    pub folder_color: Option<[u8; 3]>,
     /// light from the picture on the black bars
     pub ambient: bool,
     pub movable_dialogs: bool,
@@ -142,8 +157,14 @@ impl Default for Settings {
             window: String::new(),
             last_folder: String::new(),
             glass: true,
+            transparency: 50.0,
             menu_size: 100.0,
+            menu_icons: true,
             menu_follows: true,
+            start_size: 100.0,
+            large_latest: true,
+            folder_size: 100.0,
+            folder_color: None,
             ambient: true,
             movable_dialogs: false,
             recent: true,
@@ -183,6 +204,12 @@ fn host(name: &str) -> Option<Host> {
         return Some(Host::Catbox);
     }
     name.strip_prefix("litterbox:").and_then(Expiry::from_code).map(Host::Litterbox)
+}
+
+/// A size in percent, or the nearest there is.
+fn percent(value: &str, sizes: RangeInclusive<f64>) -> Option<f64> {
+    let size = value.trim_end_matches('%').trim_end().parse().ok().filter(|v: &f64| v.is_finite())?;
+    Some(size.round().clamp(*sizes.start(), *sizes.end()))
 }
 
 impl Settings {
@@ -226,11 +253,14 @@ impl Settings {
                 "window" => s.window = value.into(),
                 "last_folder" => s.last_folder = value.into(),
                 "glass" => s.glass = flag(s.glass),
-                "menu_size" => {
-                    let size = value.trim_end_matches('%').trim_end().parse().ok().filter(|v: &f64| v.is_finite());
-                    s.menu_size = size.map_or(s.menu_size, |v| v.round().clamp(*MENU_SIZES.start(), *MENU_SIZES.end()));
-                }
+                "transparency" => s.transparency = percent(value, TRANSPARENCIES).unwrap_or(s.transparency),
+                "menu_size" => s.menu_size = percent(value, MENU_SIZES).unwrap_or(s.menu_size),
+                "start_size" => s.start_size = percent(value, START_SIZES).unwrap_or(s.start_size),
+                "large_latest" => s.large_latest = flag(s.large_latest),
+                "folder_size" => s.folder_size = percent(value, FOLDER_SIZES).unwrap_or(s.folder_size),
+                "folder_color" => s.folder_color = rgba(&format!("{value}FF")).map(|[r, g, b, _]| [r, g, b]),
                 "menu_follows" => s.menu_follows = flag(s.menu_follows),
+                "menu_icons" => s.menu_icons = flag(s.menu_icons),
                 "ambient" => s.ambient = flag(s.ambient),
                 "movable_dialogs" => s.movable_dialogs = flag(s.movable_dialogs),
                 "recent" => s.recent = flag(s.recent),
@@ -293,8 +323,14 @@ impl Settings {
             format!("window={}", self.window.replace(['\r', '\n'], " ")),
             format!("last_folder={}", self.last_folder),
             format!("glass={}", self.glass),
+            format!("transparency={}", self.transparency),
             format!("menu_size={}", self.menu_size),
             format!("menu_follows={}", self.menu_follows),
+            format!("menu_icons={}", self.menu_icons),
+            format!("start_size={}", self.start_size),
+            format!("large_latest={}", self.large_latest),
+            format!("folder_size={}", self.folder_size),
+            format!("folder_color={}", self.folder_color.map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).unwrap_or_default()),
             format!("ambient={}", self.ambient),
             format!("movable_dialogs={}", self.movable_dialogs),
             format!("recent={}", self.recent),
@@ -371,7 +407,7 @@ fn data() -> Option<PathBuf> {
     crate::shell::own_folder("XDG_CONFIG_HOME", ".config")
 }
 
-const OWN: &str = if cfg!(windows) { "Mvp" } else { "mvp" };
+const OWN: &str = if cfg!(windows) { "MVP" } else { "mvp" };
 /// What that folder was called while the player was "Mvp Next".
 const BEFORE: &str = if cfg!(windows) { "Mvp Next" } else { "mvp-next" };
 const SETTINGS: &str = "settings.txt";
@@ -629,8 +665,14 @@ mod tests {
             window: "2640 120 960 540 max".into(),
             last_folder: "D:\\Clips".into(),
             glass: false,
+            transparency: 85.0,
             menu_size: 65.0,
+            menu_icons: false,
             menu_follows: false,
+            start_size: 80.0,
+            large_latest: false,
+            folder_size: 160.0,
+            folder_color: Some([202, 160, 68]),
             ambient: false,
             movable_dialogs: true,
             recent: false,
@@ -658,7 +700,7 @@ mod tests {
     #[test]
     fn nonsense_is_left_at_its_default() {
         let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\n\
-            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \nmenu_size=big\nmenu_follows=1\nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
+            share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \ntransparency=NaN\nmenu_size=big\nmenu_follows=1\nmenu_icons=none\nstart_size=small\nlarge_latest=\nfolder_size=?\nfolder_color=grey\nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
             upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\nblur_tied=?\nblur_card=one\nsub_size=big\nsub_color=#12\n";
         assert!(Settings::parse(odd) == Settings::default());
         let s = Settings::parse("glass = False\nloop=TRUE\n");
@@ -673,7 +715,12 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_stays_large_enough_to_be_found_again() {
+    fn a_size_stays_within_reason() {
+        for (written, read) in [("start_size=75", 75.0), ("start_size=10", 50.0), ("start_size=400", 150.0)] {
+            assert_eq!(Settings::parse(written).start_size, read, "{written}");
+        }
+        assert_eq!([10.0, 120.0, 900.0].map(|size| Settings::parse(&format!("folder_size={size}")).folder_size), [50.0, 120.0, 200.0]);
+        assert_eq!(["-5", "0", "72 %", "300"].map(|clear| Settings::parse(&format!("transparency={clear}")).transparency), [0.0, 0.0, 72.0, 100.0]);
         for (written, read) in [("menu_size=75", 75.0), ("menu_size=75 %", 75.0), ("menu_size=5", 50.0), ("menu_size=900", 200.0), ("menu_size=NaN", 100.0)] {
             assert_eq!(Settings::parse(written).menu_size, read, "{written}");
         }

@@ -190,7 +190,7 @@ impl Look {
     }
 }
 
-fn rgba(text: &str) -> Option<Rgba> {
+pub fn rgba(text: &str) -> Option<Rgba> {
     let digits = text.strip_prefix('#').filter(|d| d.len() == 8 && d.is_ascii())?;
     let mut color = [0; 4];
     for (i, part) in color.iter_mut().enumerate() {

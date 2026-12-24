@@ -8,21 +8,23 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::RectShape;
 use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, Ui};
-use recoder::{BlurConfig, Canceller, CutOptions};
+use recoder::{BlurConfig, Canceller, CutOptions, Part};
 
 use super::picked::clips;
 use super::sound::Heard;
 use super::{files, Facts, Player};
+use crate::chosen::same_file;
 use crate::clock::{clock, length, Detail};
 use crate::features::Feature;
 use crate::input::GROUND;
+use crate::library::rebased;
 use crate::native::{self, Progress};
 use crate::panels::Render;
 use crate::theme::{self, Fill, Pane, T1, T2};
 use crate::transport::Now;
 use crate::trim::Trim;
 use crate::upload::Shared;
-use crate::work::{self, Made, Msg, Step};
+use crate::work::{self, Made, Msg, Step, Swap};
 use crate::{icons, motion, panels, shell};
 
 /// Where everything here hangs, from the top of the window.
@@ -36,12 +38,16 @@ const FRESH: Duration = Duration::from_secs(5);
 /// What offers something waits for whoever is in another window, but not for ever: its time runs so many times slower.
 const PATIENT: u32 = 8;
 
+/// What offers to replace a file may come up where another button was a moment ago, and doesn't take a click meant for that.
+const LANDED: Duration = Duration::from_millis(500);
+
 /// The picture in the strip is a small one, and changes this seldom.
 const GLANCE: Duration = Duration::from_millis(250);
 
 const SHOW_IN_FOLDER: &str = "Show In Folder";
 const CUT_FAILED: &str = "Cut Failed";
 const FIT_FAILED: &str = "Fit Failed";
+const LATER: &str = "Original Still Needed · Replaced Later";
 
 /// What the player does once a job is over.
 #[derive(Clone)]
@@ -57,8 +63,10 @@ pub enum Then {
     Upscale,
     Merge,
     Vertical,
-    /// What came out has taken the place of this file, and is opened if that one was.
-    Replace(PathBuf),
+    /// What came out has taken the place of the clip it was made of, and is opened if that one was.
+    Replace,
+    /// The same with what was made before.
+    Exchange,
 }
 
 /// Something to be done, once it is its turn.
@@ -94,15 +102,114 @@ impl Errand {
         }
     }
 
+    /// The clips something is made of, each of them once, and whether it begins somewhere else than the first one does.
+    fn sources(&self) -> (Vec<PathBuf>, bool) {
+        let from = |part: &Part| part.range.is_some();
+        match self.steps.first() {
+            Some(Step::Cut(cut)) => (vec![cut.source.clone()], true),
+            Some(Step::Vertical { part, .. }) => (vec![part.source.clone()], from(part)),
+            Some(Step::Merge { parts, .. }) => {
+                let mut clips: Vec<PathBuf> = Vec::new();
+                for part in parts {
+                    if !clips.iter().any(|clip| same_file(clip, &part.source)) {
+                        clips.push(part.source.clone());
+                    }
+                }
+                (clips, parts.first().is_some_and(from))
+            }
+            _ => (self.input.iter().cloned().collect(), false),
+        }
+    }
+
     /// Whether a cut is what was asked for, and not just the first step of something else.
     fn is_cut(&self) -> bool {
-        matches!(self.then, Then::Cut { .. } | Then::Replace(_)) && matches!(self.steps.first(), Some(Step::Cut(_)))
+        matches!(self.then, Then::Cut { .. } | Then::Replace) && matches!(self.steps.first(), Some(Step::Cut(_)))
+    }
+
+    /// Whether files only change places.
+    fn is_exchange(&self) -> bool {
+        matches!(self.then, Then::Exchange)
+    }
+
+    /// What is to change places.
+    fn swaps(&self) -> &[Swap] {
+        let swaps = |step| if let &Step::Exchange(ref swaps) = step { Some(&swaps[..]) } else { None };
+        self.steps.iter().find_map(swaps).unwrap_or_default()
+    }
+
+    /// Whether what it makes takes the place of a clip in the end.
+    fn replaces(&self) -> bool {
+        self.steps.iter().any(|step| matches!(step, Step::Convert { replace: true, .. } | Step::Replace { .. }))
+    }
+
+    /// Whether it needs this file as it is.
+    fn reads(&self, file: &Path) -> bool {
+        let is = |source: &Path| same_file(source, file);
+        self.input.as_deref().is_some_and(is)
+            || self.steps.iter().any(|step| match step {
+                Step::Cut(cut) => is(&cut.source),
+                Step::Merge { parts, .. } => parts.iter().any(|part| is(&part.source)),
+                Step::Vertical { part, .. } => is(&part.source),
+                _ => false,
+            })
+    }
+
+    /// The files that aren't there any more, or are something else, once it is over.
+    fn moves(&self) -> Vec<&Path> {
+        let of = |step| match step {
+            &Step::Convert { replace: true, .. } => self.input.iter().map(PathBuf::as_path).collect(),
+            Step::Replace { original, .. } => vec![original.as_path()],
+            Step::Exchange(swaps) => swaps.iter().flat_map(|swap| swap.originals.iter().chain([&swap.made.file])).map(PathBuf::as_path).collect(),
+            _ => Vec::new(),
+        };
+        self.steps.iter().flat_map(of).collect()
+    }
+
+    /// Whether this is one of those.
+    fn takes(&self, file: &Path) -> bool {
+        self.moves().iter().any(|moved| same_file(moved, file))
+    }
+
+    /// Whether one of the two takes a file away that the other has to do with.
+    fn disturbs(&self, other: &Errand) -> bool {
+        self.moves().iter().any(|file| other.reads(file) || other.takes(file)) || other.moves().iter().any(|file| self.reads(file))
+    }
+
+    fn parts(&mut self) -> impl Iterator<Item = &mut Part> {
+        self.steps.iter_mut().flat_map(|step| match step {
+            Step::Merge { parts, .. } => &mut parts[..],
+            Step::Vertical { part, .. } => std::slice::from_mut(part),
+            _ => &mut [],
+        })
+    }
+
+    /// Every file it is about.
+    fn files(&mut self) -> Vec<&mut PathBuf> {
+        let mut files: Vec<&mut PathBuf> = self.input.iter_mut().collect();
+        for step in &mut self.steps {
+            match step {
+                Step::Cut(cut) => files.push(&mut cut.source),
+                Step::Merge { parts, .. } => files.extend(parts.iter_mut().map(|part| &mut part.source)),
+                Step::Vertical { part, .. } => files.push(&mut part.source),
+                Step::Replace { original, .. } => files.push(original),
+                Step::Exchange(swaps) => files.extend(swaps.iter_mut().flat_map(files_of)),
+                _ => {}
+            }
+        }
+        if let Then::Cut { source, .. } = &mut self.then {
+            files.push(source);
+        }
+        files
     }
 
     /// Whether it encodes, which can take minutes.
     fn is_long(&self) -> bool {
-        !self.is_cut() || self.steps.iter().any(|step| matches!(step, Step::Fit { .. }))
+        !self.is_cut() && !self.is_exchange() || self.steps.iter().any(|step| matches!(step, Step::Fit { .. }))
     }
+}
+
+fn files_of(swap: &mut Swap) -> impl Iterator<Item = &mut PathBuf> {
+    swap.originals.iter_mut().chain([&mut swap.made.file])
 }
 
 struct Job {
@@ -127,17 +234,30 @@ struct Job {
     uploaded: Option<Shared>,
     /// it wants to replace this file, and waits until nobody has it open
     let_go: Option<(PathBuf, Sender<()>)>,
+    /// that was granted: whoever comes now has to wait until it is over
+    moving: bool,
+    /// what has its place, what that was called before, and whether the player has heard of it yet
+    replaced: Vec<(Swap, PathBuf)>,
+    settled: usize,
+    /// originals that had to stay, and why
+    kept: Vec<(PathBuf, String)>,
     over: bool,
 }
 
 impl Job {
+    fn new(rx: Receiver<Msg>, cancel: Canceller, errand: Errand) -> Job {
+        let (title, now) = (String::new(), Instant::now());
+        let (replaced, kept) = (Vec::new(), Vec::new());
+        Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, watched: false, doubted: false, error: None, made: None, uploaded: None, let_go: None, moving: false, replaced, settled: 0, kept, over: false }
+    }
+
     /// Take in what the worker has said. No `ctx`: nobody is looking any more.
     fn poll(&mut self, ctx: Option<&Context>) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Stage { title, file } => {
                     // putting the file in its place is no work of its own, and begins where the bar is full
-                    self.share = self.share.filter(|_| matches!(self.errand.then, Then::Replace(_))).map(|_| 1.0);
+                    self.share = self.share.filter(|_| self.errand.replaces()).map(|_| 1.0);
                     (self.title, self.file, self.since) = (title, file, Instant::now());
                 }
                 Msg::Progress(share) => self.share = Some(share),
@@ -152,6 +272,8 @@ impl Job {
                 Msg::Failed(why) => self.error = Some(why),
                 Msg::Uploaded(shared) => self.uploaded = Some(shared),
                 Msg::LetGo { file, closed } => self.let_go = Some((file, closed)),
+                Msg::Replaced { swap, was } => self.replaced.push((swap, was)),
+                Msg::Kept { file, why } => self.kept.push((file, why)),
                 Msg::Finished => self.over = true,
             }
         }
@@ -179,6 +301,8 @@ pub enum Do {
     Show(PathBuf),
     /// everything else that can be done with a cut
     Finish { source: PathBuf, cut: PathBuf },
+    /// each takes the place of what it was made of
+    Replace(Vec<Swap>),
     Retry(Errand),
     Undo,
     /// show this folder again
@@ -199,6 +323,7 @@ pub struct LastCut {
 
 /// Where the open clip was when it had to be closed, because its file was about to be replaced.
 pub struct Stopped {
+    file: PathBuf,
     at: f64,
     playing: bool,
     trim: Option<Trim>,
@@ -208,7 +333,8 @@ pub struct Stopped {
 struct Done {
     title: String,
     facts: String,
-    button: Option<(&'static str, Do)>,
+    /// the first one is what is most likely wanted
+    buttons: Vec<(&'static str, Do)>,
     /// can be dragged out of the window, into a chat for example
     file: Option<PathBuf>,
     failed: bool,
@@ -217,16 +343,95 @@ struct Done {
     since: Instant,
 }
 
+/// Whether that puts a file in the place of another one.
+fn replaces(what: &Do) -> bool {
+    matches!(what, Do::Replace(_))
+}
+
+/// Whether one of them does.
+fn can_replace(buttons: &[(&'static str, Do)]) -> bool {
+    buttons.iter().any(|(_, what)| replaces(what))
+}
+
+/// Whether there is more to do with the files after that, and so the buttons stay.
+fn leaves_more(buttons: &[(&'static str, Do)], what: &Do) -> bool {
+    matches!(what, Do::Copy(..)) || matches!(what, Do::CopyAll(_) | Do::Show(_)) && can_replace(buttons)
+}
+
+/// Whoever plays what was made is likely to want it in the original's place after that: only Play has done its work then.
+fn play_first(buttons: &mut Vec<(&'static str, Do)>, what: &Do) -> bool {
+    let more = matches!(what, Do::Play(_)) && can_replace(buttons);
+    if more {
+        buttons.retain(|(_, what)| !matches!(what, Do::Play(_)));
+    }
+    more
+}
+
+/// The button that puts all of these in their places.
+fn replace_button(swaps: Vec<Swap>) -> (&'static str, Do) {
+    let clips: usize = swaps.iter().map(|swap| swap.originals.len()).sum();
+    (if clips > 1 { panels::REPLACE_ALL } else { panels::REPLACE }, Do::Replace(swaps))
+}
+
+/// "Original Replaced", or "2 Of 3 Originals Replaced".
+fn how_many(count: usize, of: usize) -> String {
+    match (count, of) {
+        (_, 1) => "Original Replaced".into(),
+        _ if count == of => format!("{of} Originals Replaced"),
+        _ => format!("{count} Of {of} Originals Replaced"),
+    }
+}
+
+/// Several clips that were asked for together.
+#[derive(Default)]
+struct Batch {
+    of: usize,
+    made: Vec<Made>,
+    /// those of them that could still take the place of their clip
+    swaps: Vec<Swap>,
+    /// how many have done so, and how many didn't have to be made
+    replaced: usize,
+    unchanged: usize,
+}
+
+impl Batch {
+    /// Whether this is about one of them.
+    fn has(&self, swap: &Swap) -> bool {
+        self.made.iter().any(|made| made.file == swap.made.file)
+    }
+
+    /// What there is to say about them now that all are done, but for those that wait among these to be put in their places.
+    fn says<'a>(&self, jobs: impl Iterator<Item = &'a Errand>) -> (String, String) {
+        let late = jobs.flat_map(Errand::swaps).filter(|swap| self.has(swap)).count();
+        let (of, count) = (self.of, self.made.len());
+        let mut facts = recoder::human_size(self.made.iter().map(|made| made.size).sum());
+        let title = match self.replaced {
+            0 if count == of => format!("{} Fitted", clips(of)),
+            0 => format!("{count} Of {of} Clips Fitted"),
+            replaced => {
+                if self.unchanged > 0 {
+                    facts += &format!(" · {} Already {}", self.unchanged, if self.unchanged == 1 { "Fits" } else { "Fit" });
+                }
+                how_many(replaced, of - self.unchanged - late)
+            }
+        };
+        if late > 0 {
+            facts += &format!(" · {late} Replaced Later");
+        }
+        (title, facts)
+    }
+}
+
 impl Done {
     /// Whether its button plays what came out of it.
     fn plays(&self) -> bool {
-        matches!(self.button, Some((_, Do::Play(_))))
+        matches!(self.buttons.first(), Some((_, Do::Play(_))))
     }
 }
 
 #[derive(Default)]
 pub struct Jobs {
-    /// Cuts take no turns: they are quick, and something else may take minutes.
+    /// Cuts take no turns, nor do files that change places: they are quick, and something else may take minutes.
     cut: Option<Job>,
     long: Option<Job>,
     waiting: VecDeque<Errand>,
@@ -234,9 +439,14 @@ pub struct Jobs {
     ticket: u64,
     /// the ticket of the one that has just ended, and how that went; None: it was called off
     ended: Option<(u64, Option<Result<String, String>>)>,
-    /// of several that were asked for together, those that are done, and how many were asked for
-    batch: (Vec<Made>, usize),
+    /// what puts the last blur in the place of its clip, that one's ticket, and what there is to say about it
+    exchange: Option<(u64, String, Do)>,
+    batch: Batch,
     done: Option<Done>,
+    /// what is to be said once the word that is up has gone, the last of them first
+    aside: Vec<(String, Vec<(&'static str, Do)>)>,
+    /// the last one came to nothing, wherever that has been said
+    failed: bool,
     /// how much of the strip is to be seen, 0-1
     alpha: f32,
 }
@@ -249,7 +459,11 @@ impl Jobs {
     /// What a cut is doing and how far it is, once it has taken long enough to say so.
     pub fn cutting(&self) -> Option<(&'static str, f32)> {
         let job = self.cut.as_ref().filter(|job| job.began.elapsed() > QUIET)?;
-        let does = if job.title == "Fitting" { "Fitting" } else { "Cutting" };
+        let does = match job.title.as_str() {
+            "Fitting" => "Fitting",
+            _ if job.errand.is_exchange() => "Replacing",
+            _ => "Cutting",
+        };
         Some((does, job.share.unwrap_or(0.0) as f32))
     }
 
@@ -262,17 +476,44 @@ impl Jobs {
         if self.waiting.iter().any(|errand| errand.ticket == ticket) {
             return Some(Render::Waiting);
         }
-        let (_, went) = self.ended.as_ref().filter(|(ended, _)| *ended == ticket)?;
+        let Some((_, went)) = self.ended.as_ref().filter(|(ended, _)| *ended == ticket) else {
+            // something else has ended since
+            return self.exchange.as_ref().filter(|(of, ..)| *of == ticket).map(|(_, facts, _)| Render::Done(facts));
+        };
         Some(match went.as_ref()? {
             Ok(facts) => Render::Done(facts),
             Err(why) => Render::Failed(why),
         })
     }
 
+    /// What a finished blur can still be used for.
+    pub fn exchange_of(&self, ticket: u64) -> Option<Do> {
+        self.exchange.as_ref().filter(|(of, ..)| *of == ticket).map(|(.., what)| what.clone())
+    }
+
     /// The render of this file, or of that part of it, that is under way or waits for its turn.
     pub fn blurring(&self, file: &Path, part: Option<&CutOptions>) -> Option<(u64, BlurConfig)> {
         let all = self.long.iter().map(|job| &job.errand).chain(&self.waiting);
         all.filter_map(|errand| Some((errand.ticket, errand.blurs(file, part)?.clone()))).next()
+    }
+
+    /// What only reads a clip was asked for while that was as it is now, and has its turn before whatever replaces it. Files
+    /// change places as soon as nobody needs them any more.
+    fn queue(&mut self, errand: Errand) {
+        let place = if errand.is_exchange() {
+            self.waiting.iter().rposition(|other| errand.disturbs(other)).map_or(0, |last| last + 1)
+        } else {
+            let first = self.waiting.iter().position(|other| errand.moves().is_empty() && errand.disturbs(other));
+            first.unwrap_or(self.waiting.len())
+        };
+        self.waiting.insert(place, errand);
+    }
+
+    /// The next one, if it can begin.
+    fn next(&mut self) -> Option<Errand> {
+        let moving = self.cut.as_ref().filter(|job| job.moving || job.errand.is_exchange() || self.waiting.front().is_some_and(Errand::is_exchange));
+        let waits = moving.is_some_and(|job| self.waiting.front().is_some_and(|next| job.errand.disturbs(next)));
+        if self.long.is_some() || waits { None } else { self.waiting.pop_front() }
     }
 
     pub fn stop(&mut self, ticket: u64) {
@@ -303,7 +544,7 @@ impl Jobs {
 
     /// The last one came to a good end, as far as anything has been said about it.
     pub fn went_well(&self) -> bool {
-        self.done.as_ref().is_none_or(|done| !done.failed)
+        !self.failed
     }
 
     /// The window is in use: whatever is over has been seen, and is from now on.
@@ -342,6 +583,8 @@ pub struct Toast {
     /// how long it stays; stands still while the pointer is on it
     left: Duration,
     seen: Instant,
+    /// since when its buttons are where they are
+    landed: Instant,
 }
 
 /// The answer to a key: what has changed, for a moment.
@@ -377,6 +620,30 @@ fn change(size: u64, was: u64) -> String {
         n @ 1.. => format!("{text} · {n}% Larger"),
         n => format!("{text} · {}% Smaller", -n),
     }
+}
+
+/// What didn't work. `step` is what it was at.
+fn failure(errand: &Errand, step: &str) -> &'static str {
+    match (&errand.then, step) {
+        (Then::Share, _) => "Upload Failed",
+        (_, "Cutting") => CUT_FAILED,
+        (_, "Fitting") => FIT_FAILED,
+        (_, "Re-encoding") => "Re-encode Failed",
+        (_, "Blurring") => "Blur Failed",
+        (_, "Upscaling") => "Upscale Failed",
+        (_, "Merging") => "Merge Failed",
+        (_, "Cropping") => "Crop Failed",
+        _ => "Replace Failed",
+    }
+}
+
+/// As many of the facts in it as there is room for: rather one fewer than half of one.
+fn what_fits(text: &str, room: f32, wide: impl Fn(&str) -> f32) -> &str {
+    let mut text = text;
+    while let Some((less, _)) = text.rsplit_once(" · ").filter(|_| wide(text) > room) {
+        text = less;
+    }
+    text
 }
 
 /// Whoever says why may do so in lower case. The names of programs stay as they are.
@@ -420,7 +687,14 @@ impl Player {
         let since = self.toast.as_ref().filter(|t| t.text == text).map_or(now, |t| t.since);
         // longer for somebody who has asked Windows for more time to read
         let patience = f64::from(self.native.preferences().message / 5.0).clamp(1.0, 60.0);
-        self.toast = Some(Toast { text, actions, since, left: Duration::from_secs_f64(seconds * patience), seen: now });
+        let before = self.toast.replace(Toast { text, actions, since, left: Duration::from_secs_f64(seconds * patience), seen: now, landed: now });
+        // what offers to replace a file isn't lost to a word about something else
+        self.jobs.aside.extend(before.filter(|toast| can_replace(&toast.actions)).map(|toast| (toast.text, toast.actions)));
+    }
+
+    /// What was said last has been answered. An offer to replace a file hasn't.
+    pub(super) fn hush(&mut self) {
+        self.toast.take_if(|toast| !can_replace(&toast.actions));
     }
 
     /// Whether there is anything here to point at.
@@ -434,13 +708,14 @@ impl Player {
     }
 
     /// The same kind of thing for several clips, one after the other. They are told of together.
-    pub(super) fn run_all(&mut self, ctx: &Context, all: Vec<(PathBuf, Step)>) {
+    pub(super) fn run_all(&mut self, ctx: &Context, all: Vec<(PathBuf, Step)>, replace: bool) {
         if !self.is_batch_running() {
-            self.jobs.batch = (Vec::new(), 0);
+            self.jobs.batch = Batch::default();
         }
-        self.jobs.batch.1 += all.len();
+        self.jobs.batch.of += all.len();
         for (file, step) in all {
-            self.run(ctx, Some(file), vec![step], Then::FitAll);
+            let place = replace.then(|| Step::Replace { original: file.clone(), part: false });
+            self.run(ctx, Some(file), [step].into_iter().chain(place).collect(), Then::FitAll);
         }
     }
 
@@ -458,27 +733,41 @@ impl Player {
     }
 
     fn take_on(&mut self, ctx: &Context, errand: Errand) {
-        if errand.is_cut() && self.jobs.cut.is_none() {
+        self.jobs.failed = false;
+        let all = self.jobs.long.iter().map(|job| &job.errand).chain(&self.jobs.waiting);
+        let needed = errand.is_exchange() && all.into_iter().any(|other| errand.disturbs(other));
+        if (errand.is_cut() || errand.is_exchange()) && self.jobs.cut.is_none() && !needed {
             // a second try
-            self.jobs.done.take_if(|done| done.button.is_none() && [CUT_FAILED, FIT_FAILED].contains(&done.title.as_str()));
+            self.jobs.done.take_if(|done| done.buttons.is_empty() && [CUT_FAILED, FIT_FAILED].contains(&done.title.as_str()));
             self.jobs.cut = self.start_job(ctx, errand);
-        } else if self.jobs.long.is_some() {
-            self.jobs.waiting.push_back(errand);
-        } else {
+            return;
+        }
+        if needed {
+            self.tell(LATER);
+        }
+        self.jobs.queue(errand);
+        if self.jobs.long.is_none() {
             self.jobs.done = None;
+            self.start_next(ctx);
+        }
+    }
+
+    fn start_next(&mut self, ctx: &Context) {
+        if let Some(errand) = self.jobs.next() {
             self.jobs.long = self.start_job(ctx, errand);
         }
     }
 
-    fn start_job(&mut self, ctx: &Context, errand: Errand) -> Option<Job> {
+    fn start_job(&mut self, ctx: &Context, mut errand: Errand) -> Option<Job> {
         let tools = self.tools.get()?;
         let cancel = Canceller::default();
+        // as loud as they are by now: what has replaced a clip meanwhile was made that way
+        errand.parts().for_each(|part| part.levels = self.hearing.levels(&part.source));
         let cut = errand.steps.first().and_then(|step| if let Step::Cut(cut) = step { Some(&cut.source) } else { None });
         let levels = errand.input.as_ref().or(cut).map(|clip| self.hearing.levels(clip)).unwrap_or_default();
         let input = work::Input { file: errand.input.clone(), levels };
         let rx = work::spawn(ctx, tools, &self.encoders, input, errand.steps.clone(), &cancel);
-        let (title, now) = (String::new(), Instant::now());
-        Some(Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, watched: false, doubted: false, error: None, made: None, uploaded: None, let_go: None, over: false })
+        Some(Job::new(rx, cancel, errand))
     }
 
     // What the keys, the buttons and the dialogs ask for
@@ -519,6 +808,16 @@ impl Player {
             Do::Fit(path, heard) => self.open_fit_for(ctx, path, heard),
             Do::Show(path) => shell::show_in_folder(&path),
             Do::Finish { source, cut } => self.open_after(ctx, source, cut),
+            Do::Replace(swaps) => {
+                // whatever offers the same: by now it has been done
+                let ours = |other: &Swap| swaps.iter().any(|swap| swap.made.file == other.made.file);
+                let same = |what: &Do| matches!(what, Do::Replace(others) if others.iter().any(ours));
+                self.jobs.done.take_if(|done| done.buttons.iter().any(|(_, what)| same(what)));
+                self.jobs.exchange.take_if(|(.., what)| same(what));
+                self.toast.take_if(|toast| toast.actions.iter().any(|(_, what)| same(what)));
+                self.jobs.aside.retain(|(_, actions)| !actions.iter().any(|(_, what)| same(what)));
+                self.run(ctx, None, vec![Step::Exchange(swaps)], Then::Exchange);
+            }
             Do::Retry(errand) => self.take_on(ctx, errand),
             Do::Undo => self.undo(ctx),
             Do::Unhide(dir) => self.hide(ctx, &dir, false),
@@ -538,10 +837,15 @@ impl Player {
             let slot = if cut { &mut self.jobs.cut } else { &mut self.jobs.long };
             let Some(job) = slot else { continue };
             job.poll(Some(ctx));
-            if let Some((file, closed)) = job.let_go.take() {
-                self.let_go(file, closed);
+            let (asked, new) = (job.let_go.take().filter(|_| !job.over), job.replaced[job.settled..].to_vec());
+            job.settled = job.replaced.len();
+            new.into_iter().for_each(|(swap, was)| self.follow(ctx, &swap, &was));
+            if let Some((file, closed)) = asked {
+                self.make_way(cut, file, closed);
                 continue;
             }
+            let slot = if cut { &mut self.jobs.cut } else { &mut self.jobs.long };
+            let Some(job) = slot else { continue };
             if !job.over {
                 continue;
             }
@@ -557,22 +861,87 @@ impl Player {
                 self.jobs.waiting.retain(|errand| !matches!(errand.then, Then::FitAll));
             }
             // the next one first: what there is to say about this one goes by whether the strip is taken
-            if let Some(errand) = (!cut).then(|| self.jobs.waiting.pop_front()).flatten() {
-                self.jobs.long = self.start_job(ctx, errand);
-            }
+            self.start_next(ctx);
             self.finish(ctx, job);
+        }
+    }
+
+    /// A job is about to replace this file. Whoever needs it as it is comes first: a cut is over in a moment, and after whatever
+    /// takes longer there is another turn.
+    fn make_way(&mut self, cut: bool, file: PathBuf, closed: Sender<()>) {
+        let jobs = &mut self.jobs;
+        let (job, other) = if cut { (&mut jobs.cut, &jobs.long) } else { (&mut jobs.long, &jobs.cut) };
+        let Some(job) = job else { return };
+        let read = other.as_ref().is_some_and(|other| other.errand.reads(&file));
+        if read && !cut {
+            job.let_go = Some((file, closed));
+            return;
+        }
+        let next = |errand: &Errand| errand.reads(&file) && !errand.takes(&file);
+        if !job.errand.is_exchange() && (read || jobs.waiting.iter().any(next)) {
+            let _ = closed.send(());
+            return;
+        }
+        job.moving = true;
+        self.let_go(file, closed);
+    }
+
+    /// Something has taken the place of its originals, and is the first of them to whoever knows that one. `was`: what it was
+    /// called itself.
+    fn follow(&mut self, ctx: &Context, swap: &Swap, was: &Path) {
+        self.settle(swap, was);
+        self.read_again(ctx, swap);
+        let Some(stopped) = self.stopped.as_ref().map(|stopped| stopped.file.clone()) else { return };
+        let from_start = match swap.originals.iter().position(|original| *original == stopped) {
+            Some(place) => place > 0 || swap.part,
+            None if stopped == was => false,
+            None => return,
+        };
+        self.come_back(ctx, &stopped, Some(&swap.made.file), true, from_start);
+    }
+
+    fn settle(&mut self, swap: &Swap, was: &Path) {
+        let Some((original, others)) = swap.originals.split_first() else { return };
+        let there = &swap.made.file;
+        // of several nobody can tell whose tracks those are now
+        self.hearing.replaced(original, was, if others.is_empty() { &swap.made.levels } else { &[] });
+        self.panel.take_if(|panel| panel.ends_with(original, swap.part));
+        if swap.part {
+            self.watched.leave(original, 0.0);
+        }
+        for gone in others.iter().map(PathBuf::as_path).chain([was]).filter(|gone| gone != there) {
+            self.start.gone(gone);
+            self.clips.gone(gone);
+        }
+        // in another format it has another ending, and is the same clip to whoever knows it. So is what it was until now
+        for old in [original, was].into_iter().filter(|old| old != there) {
+            self.relocated(old, there);
+        }
+        let starred: Vec<_> = others.iter().filter(|file| self.library.is_starred(file)).collect();
+        if !starred.is_empty() {
+            starred.into_iter().for_each(|file| self.library.star(file, false));
+            self.library.star(there, true);
+            self.keep_library();
+        }
+        // there is another picture under the same name now
+        for file in [original, there] {
+            self.start.forget(file);
+            self.clips.forget(file);
         }
     }
 
     /// `file` is about to go to the Recycle Bin, and something else to take its name: nobody here may have it open then.
     pub(super) fn let_go(&mut self, file: PathBuf, closed: Sender<()>) {
         let now = self.transport.now();
-        if now.loaded && self.clip.as_ref().is_some_and(|c| c.path == file) {
-            self.stopped = Some(Stopped { at: now.position, playing: !now.paused && !now.ended, trim: self.trim });
+        // one that is only being opened as well: it would have another name by the time it is
+        let opening = self.transport.is_opening();
+        if (now.loaded || opening) && self.clip.as_ref().is_some_and(|c| same_file(&c.path, &file)) {
+            let at = if opening { self.transport.began() } else { now.position };
+            self.stopped = Some(Stopped { file: file.clone(), at, playing: !now.paused && !now.ended, trim: self.trim });
             self.keep_sound();
             self.transport.close();
         }
-        if let Some(clip) = self.clip.as_mut().filter(|c| c.path == file) {
+        if let Some(clip) = self.clip.as_mut().filter(|c| same_file(&c.path, &file)) {
             clip.let_go();
         }
         self.peek.let_go();
@@ -586,8 +955,15 @@ impl Player {
 
     /// The clip had to be closed for its file to be replaced. On with what is there now.
     pub(super) fn come_back(&mut self, ctx: &Context, original: &Path, made: Option<&Path>, replaced: bool, from_start: bool) {
+        if replaced {
+            // there is another picture under the same name now
+            self.start.forget(original);
+            self.clips.forget(original);
+        }
         let Some(was) = self.stopped.take() else { return self.look_again(ctx) };
-        let old = Some(original).filter(|path| !replaced && path.exists());
+        // what has only got the original's name is still the same
+        let from_start = from_start && was.file == original;
+        let old = Some(was.file.as_path()).filter(|path| !replaced && path.exists());
         match old.or(made.filter(|path| path.exists())) {
             Some(path) => {
                 self.load(ctx, path, if replaced && from_start { 0.0 } else { was.at }, was.playing);
@@ -610,7 +986,7 @@ impl Player {
     }
 
     fn finish(&mut self, ctx: &Context, job: Job) {
-        let Job { errand, cancel, title, error, made, uploaded, .. } = job;
+        let Job { errand, cancel, title, error, made, uploaded, replaced: swapped, kept, .. } = job;
         let went = match (&made, &error) {
             (_, Some(_)) if cancel.is_cancelled() => None,
             (Some(made), None) => Some(Ok(facts(made))),
@@ -620,15 +996,14 @@ impl Player {
         // a link that has come back counts, even when Cancel was pressed in the same moment
         if let Some(shared) = uploaded {
             ctx.copy_text(shared.url.clone());
-            self.done("Link Copied", shared.url.clone(), Some(("Open", Do::OpenLink(shared.url.clone()))), None);
+            self.done("Link Copied", shared.url.clone(), vec![("Open", Do::OpenLink(shared.url.clone()))], None);
             return self.keep_upload(shared);
         }
-        if let Then::Replace(original) = &errand.then {
-            if error.is_none() {
-                // it is as loud as it was to be by itself now
-                self.hearing.set_levels(original, Vec::new());
-            }
-            self.come_back(ctx, original, made.as_ref().map(|m| m.file.as_path()), error.is_none(), errand.is_cut());
+        // one of several that had to wait for its turn, while others of them are still being made
+        let late = errand.swaps().iter().any(|swap| self.jobs.batch.has(swap));
+        if let Some(stopped) = self.stopped.as_ref().map(|stopped| stopped.file.clone()).filter(|file| errand.takes(file)) {
+            // nothing has taken its place
+            self.come_back(ctx, &stopped, made.as_ref().map(|made| made.file.as_path()), false, false);
         }
         let batch = matches!(errand.then, Then::FitAll);
         if error.is_some() && cancel.is_cancelled() {
@@ -640,12 +1015,25 @@ impl Player {
             (Some(made), None) => made,
             (_, why) if batch => {
                 let name = errand.input.as_deref().map(crate::folder::name).unwrap_or_default();
-                self.regret(&format!("{FIT_FAILED} · {name}"), &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())));
+                self.regret(&format!("{} · {name}", failure(&errand, &title)), &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())));
                 return self.batch_over();
             }
             (_, why) => return self.failed(&title, &sentence(&why.unwrap_or_else(|| "Unexpected Error".into())), errand),
         };
         self.look_again(ctx);
+        let (originals, part) = errand.sources();
+        let swap = Swap { made: made.clone(), originals, part };
+        if errand.replaces() && swapped.is_empty() && !made.unchanged {
+            // something else needs the original first
+            self.act(ctx, Do::Replace(vec![swap]));
+            if batch {
+                self.jobs.batch.made.push(made);
+                self.batch_over();
+            }
+            return;
+        }
+        let has_gone = |swap: &&Swap| swapped.iter().any(|(done, _)| done.made.file == swap.made.file);
+        let left: Vec<_> = errand.swaps().iter().filter(|swap| !has_gone(swap)).cloned().collect();
         let was = errand.input.and_then(|input| std::fs::metadata(input).ok()).map_or(0, |m| m.len());
         match errand.then {
             Then::Cut { source, trim, copy, heard } => {
@@ -667,25 +1055,53 @@ impl Player {
                 actions.push(("Finish", Do::Finish { source, cut: made.file }));
                 self.offer(text, actions);
             }
-            Then::Fit => {
+            Then::Fit | Then::Replace if made.unchanged => {
                 let copy = Do::Copy(made.file.clone(), Heard::default());
-                self.done(if made.unchanged { "Already Fits" } else { "Fitted" }, facts(&made), Some(("Copy", copy)), Some(made.file));
+                self.done("Already Fits", facts(&made), vec![("Copy", copy)], Some(made.file));
             }
             Then::FitAll => {
-                self.jobs.batch.0.push(made);
+                let batch = &mut self.jobs.batch;
+                batch.unchanged += usize::from(made.unchanged);
+                batch.replaced += swapped.len();
+                if swapped.is_empty() && !made.unchanged {
+                    batch.swaps.push(swap);
+                }
+                batch.made.push(made);
                 self.batch_over();
             }
-            Then::Recode => self.done("Re-encoded", change(made.size, was), Some((SHOW_IN_FOLDER, Do::Show(made.file.clone()))), Some(made.file)),
-            then @ (Then::Blur | Then::Upscale | Then::Merge | Then::Vertical) => {
-                let title = match then {
-                    Then::Blur => "Blurred",
-                    Then::Upscale => "Upscaled",
-                    Then::Merge => "Merged",
-                    _ => "Cropped",
+            then @ (Then::Fit | Then::Recode | Then::Blur | Then::Upscale | Then::Merge | Then::Vertical) => {
+                let play = ("Play", Do::Play(made.file.clone()));
+                let (title, first) = match then {
+                    Then::Fit => ("Fitted", ("Copy", Do::Copy(made.file.clone(), Heard::default()))),
+                    Then::Recode => ("Re-encoded", (SHOW_IN_FOLDER, Do::Show(made.file.clone()))),
+                    Then::Blur => ("Blurred", play),
+                    Then::Upscale => ("Upscaled", play),
+                    Then::Merge => ("Merged", play),
+                    _ => ("Cropped", play),
                 };
-                self.done(title, facts(&made), Some(("Play", Do::Play(made.file.clone()))), Some(made.file));
+                let says = if matches!(then, Then::Recode) { change(made.size, was) } else { facts(&made) };
+                let replace = replace_button(vec![swap]);
+                if matches!(then, Then::Blur) {
+                    self.jobs.exchange = Some((errand.ticket, says.clone(), replace.1.clone()));
+                }
+                self.done(title, says, vec![first, replace], Some(made.file));
             }
-            Then::Replace(_) => self.done("Original Replaced", recoder::human_size(made.size), None, None),
+            // told of together with the others
+            Then::Exchange if late => self.jobs.batch.replaced += swapped.len(),
+            Then::Replace | Then::Exchange => {
+                let (gone, size) = swapped.iter().fold((0, 0), |(gone, size), (swap, _)| (gone + swap.originals.len(), size + swap.made.size));
+                let title = how_many(gone, gone + kept.len());
+                let says = kept.first().map_or_else(|| recoder::human_size(size), |(file, why)| format!("{}: {why}", crate::folder::name(file)));
+                let mut buttons: Vec<_> = (!left.is_empty()).then(|| ("Retry", Do::Replace(left))).into_iter().collect();
+                if errand.steps.iter().any(|step| matches!(step, Step::Fit { .. })) {
+                    buttons.push(("Copy", Do::Copy(made.file.clone(), Heard::default())));
+                }
+                if self.jobs.done.as_ref().is_some_and(|done| can_replace(&done.buttons)) {
+                    // something else waits there for the same
+                    return self.offer(format!("{title} · {says}"), buttons);
+                }
+                self.done(&title, says, buttons, None);
+            }
             // it would have ended with a link
             Then::Share => {}
         }
@@ -696,44 +1112,69 @@ impl Player {
         if self.is_batch_running() {
             return;
         }
-        let (made, of) = std::mem::take(&mut self.jobs.batch);
-        if made.is_empty() {
+        let batch = std::mem::take(&mut self.jobs.batch);
+        if batch.made.is_empty() {
             return;
         }
-        let title = if made.len() == of { format!("{} Fitted", clips(of)) } else { format!("{} Of {of} Clips Fitted", made.len()) };
-        let size = recoder::human_size(made.iter().map(|made| made.size).sum());
-        self.done(&title, size, Some(("Copy", Do::CopyAll(made.into_iter().map(|made| made.file).collect()))), None);
+        let running = [&self.jobs.cut, &self.jobs.long].into_iter().flatten().map(|job| &job.errand);
+        let (title, facts) = batch.says(running.chain(&self.jobs.waiting));
+        let Batch { made, swaps, .. } = batch;
+        let copy = ("Copy", Do::CopyAll(made.into_iter().map(|made| made.file).collect()));
+        self.done(&title, facts, [copy].into_iter().chain((!swaps.is_empty()).then(|| replace_button(swaps))).collect(), None);
     }
 
-    fn done(&mut self, title: &str, facts: String, button: Option<(&'static str, Do)>, file: Option<PathBuf>) {
+    fn done(&mut self, title: &str, facts: String, buttons: Vec<(&'static str, Do)>, file: Option<PathBuf>) {
+        self.jobs.failed = false;
         if self.jobs.long.is_some() {
             // the strip belongs to the next one already
-            return self.offer(format!("{title} · {facts}"), button.into_iter().collect());
+            let text = format!("{title} · {facts}");
+            if buttons.is_empty() && self.toast.as_ref().is_some_and(|toast| can_replace(&toast.actions)) {
+                return self.jobs.aside.push((text, buttons));
+            }
+            return self.offer(text, buttons);
         }
-        self.jobs.done = Some(Done { title: title.into(), facts, button, file, failed: false, seen: false, since: Instant::now() });
+        self.jobs.done = Some(Done { title: title.into(), facts, buttons, file, failed: false, seen: false, since: Instant::now() });
+    }
+
+    /// A file has another name now, and what is offered is still about it.
+    pub(super) fn offers_follow(&mut self, old: &Path, new: &Path) {
+        let done = self.jobs.done.iter_mut().flat_map(|done| done.buttons.iter_mut().map(|(_, what)| what));
+        let toasts = self.toast.iter_mut().map(|toast| &mut toast.actions).chain(self.jobs.aside.iter_mut().map(|(_, actions)| actions));
+        let toasts = toasts.flatten().map(|(_, what)| what).chain(self.jobs.exchange.iter_mut().map(|(.., what)| what));
+        let offered = done.chain(toasts).flat_map(|what| match what {
+            Do::Replace(swaps) => swaps.iter_mut().flat_map(files_of).collect(),
+            Do::Play(file) | Do::Show(file) | Do::Copy(file, _) | Do::Fit(file, _) => vec![file],
+            Do::Finish { source, cut } => vec![source, cut],
+            Do::CopyAll(files) => files.iter_mut().collect(),
+            Do::Retry(errand) => errand.files(),
+            _ => Vec::new(),
+        });
+        // so is what waits for its turn, or is told of once there is more of it
+        let running = [&mut self.jobs.long, &mut self.jobs.cut].into_iter().flatten().map(|job| &mut job.errand);
+        let asked = running.chain(&mut self.jobs.waiting).flat_map(Errand::files);
+        let batch = self.jobs.batch.made.iter_mut().map(|made| &mut made.file).chain(self.jobs.batch.swaps.iter_mut().flat_map(files_of));
+        for file in offered.chain(asked).chain(batch) {
+            rebased(file, old, new).into_iter().for_each(|there| *file = there);
+        }
+        if let Some(file) = self.jobs.done.as_mut().and_then(|done| done.file.as_mut()) {
+            rebased(file, old, new).into_iter().for_each(|there| *file = there);
+        }
     }
 
     /// `step` is what it was at.
     fn failed(&mut self, step: &str, why: &str, errand: Errand) {
-        let title = match (&errand.then, step) {
-            (Then::Share, _) => "Upload Failed",
-            (_, "Cutting") => CUT_FAILED,
-            (_, "Fitting") => FIT_FAILED,
-            (_, "Re-encoding") => "Re-encode Failed",
-            (_, "Blurring") => "Blur Failed",
-            (_, "Upscaling") => "Upscale Failed",
-            (_, "Merging") => "Merge Failed",
-            (_, "Cropping") => "Crop Failed",
-            _ => "Replace Failed",
-        };
+        let title = failure(&errand, step);
         // a cut is still marked, and one key away; whatever was to be replaced is to be looked at first
-        let again = !errand.is_cut() && !matches!(errand.then, Then::Replace(_));
-        let retry = again.then_some(("Retry", Do::Retry(errand)));
-        // said where the longer jobs say it, until it is closed, unless one of those is there now
-        if self.jobs.long.is_some() {
-            return self.offer(format!("{title}: {why}"), retry.into_iter().collect());
+        let again = !errand.is_cut() && !matches!(errand.then, Then::Replace) && !why.starts_with(work::RECYCLED);
+        let retry: Vec<_> = again.then_some(("Retry", Do::Retry(errand))).into_iter().collect();
+        // said where the longer jobs say it, until it is closed, unless one of those is there now or something waits there
+        let kept = self.jobs.done.as_ref().is_some_and(|done| can_replace(&done.buttons));
+        self.jobs.failed = true;
+        if self.jobs.long.is_some() || kept {
+            return self.offer(format!("{title}: {why}"), retry);
         }
         self.done(title, why.to_owned(), retry, None);
+        self.jobs.failed = true;
         self.jobs.done.iter_mut().for_each(|done| done.failed = true);
     }
 
@@ -764,6 +1205,11 @@ impl Player {
         while running(&mut cut, 120) | running(&mut long, 3) | self.is_waiting(began) {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // what took the place of a clip under another name is that clip the next time too
+        for (swap, was) in [&cut, &long].into_iter().flatten().flat_map(|job| &job.replaced[job.settled..]) {
+            self.settle(swap, was);
+        }
+        self.watched.save();
         let copied = cut.filter(|job| job.error.is_none() && matches!(job.errand.then, Then::Cut { copy: true, .. })).and_then(|job| job.made);
         if let Some(made) = copied {
             let _ = files::clipboard(|| shell::copy_files(&[made.file]));
@@ -786,10 +1232,12 @@ impl Player {
     // On screen, from the top down
 
     pub(super) fn notices(&mut self, ctx: &Context, f: &Facts, title: f32) {
-        let mut top = f.window.top() + TOP;
-        self.strip_of_jobs(ctx, f, title, &mut top);
-        self.draw_toast(ctx, f, &mut top);
-        self.draw_pill(ctx, f, top);
+        // the start screen has its folders up there, and nothing at its foot
+        let up = self.clip.is_none();
+        let mut pile = Pile { edge: if up { f.window.bottom() - 16.0 } else { f.window.top() + TOP }, up };
+        self.strip_of_jobs(ctx, f, title, &mut pile);
+        self.draw_toast(ctx, f, &mut pile);
+        self.draw_pill(ctx, f, &mut pile);
     }
 
     /// Over a dialog, which some of it answers, but under the menu: that one needs its place for as long as it is open.
@@ -797,7 +1245,7 @@ impl Player {
         if f.menu && self.panel.is_none() { Order::Middle } else { Order::Tooltip }
     }
 
-    fn strip_of_jobs(&mut self, ctx: &Context, f: &Facts, title: f32, top: &mut f32) {
+    fn strip_of_jobs(&mut self, ctx: &Context, f: &Facts, title: f32, pile: &mut Pile) {
         let fresh = |since: Instant| FRESH.checked_sub(since.elapsed());
         let running = self.jobs.on_strip(self.trim.is_some()).map(|job| if job.doubted { Some(FRESH) } else { fresh(job.began) });
         // what is over counts from the moment somebody can see it
@@ -818,9 +1266,8 @@ impl Player {
         }
         let blurs = self.jobs.on_strip(self.trim.is_some()).is_some_and(|job| matches!(job.errand.then, Then::Blur));
         let wide = if blurs { 384.0 } else if running.is_some() { 320.0 } else { self.done_width(ctx) };
-        let size = vec2(wide.min(f.window.width() - 32.0), if running.is_some() { 64.0 } else { 48.0 });
-        let rect = Rect::from_min_size(pos2((f.window.center().x - size.x / 2.0).round(), *top), size);
-        *top = rect.bottom() + 8.0;
+        let size = vec2(wide.min(f.window.width() - 32.0), 48.0);
+        let rect = Rect::from_min_size(pos2((f.window.center().x - size.x / 2.0).round(), pile.add(size.y)), size);
         let glass = self.glass();
         let layer = float(ctx, self.order(f), "strip", rect, alpha, glass, 10, |ui| {
             if running.is_some() {
@@ -835,9 +1282,9 @@ impl Player {
     fn draw_running(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(job) = self.jobs.on_strip(self.trim.is_some()) else { return };
         let (stopping, blurred) = (job.cancel.is_cancelled(), job.errand.blurred());
-        let (mut right, mut left) = (rect.right() - 14.0, rect.left() + 14.0);
+        let (mut right, mut left) = (rect.right() - 10.0, rect.left() + 14.0);
         let mut place = |wide: f32| {
-            let at = Rect::from_min_max(pos2(right - wide, rect.top() + 13.0), pos2(right, rect.top() + 41.0));
+            let at = Rect::from_min_max(pos2(right - wide, rect.top() + 10.0), pos2(right, rect.top() + 38.0));
             right = at.left() - 8.0;
             at
         };
@@ -865,23 +1312,24 @@ impl Player {
         }
         if let Some((look, _)) = &job.look {
             // what comes out of it, while it does
-            let place = Rect::from_min_size(rect.min + vec2(10.0, 9.0), vec2(64.0, 36.0));
+            let place = Rect::from_min_size(rect.min + vec2(10.0, 6.0), vec2(64.0, 36.0));
             ui.painter().add(RectShape::filled(place, 4.0, Color32::WHITE).with_texture(look.id(), theme::crop(look.resolution_vec2(), place.size())));
             left = place.right() + 10.0;
         }
         let line = |y: f32| Rect::from_min_max(pos2(left, rect.top() + y), pos2(right - 2.0, rect.top() + y + 18.0));
         let title = if stopping { "Cancelling" } else if job.doubted { "Stop Blur?" } else { job.title.as_str() };
-        theme::fading_text(ui.painter(), line(9.0), title, theme::strong(13.0), T1);
+        theme::fading_text(ui.painter(), line(6.0), title, theme::strong(13.0), T1);
         let facts = job.progress() + &self.jobs.behind();
-        theme::figures(ui.painter(), pos2(line(28.0).left(), line(28.0).center().y), &facts, &theme::text(12.0), T2);
+        theme::figures(ui.painter(), pos2(line(24.0).left(), line(24.0).center().y), &facts, &theme::text(12.0), T2);
         if !job.file.is_empty() {
-            theme::tip(ui.interact(line(9.0).union(line(28.0)), Id::unique("job-file"), Sense::hover()), &job.file, "");
+            theme::tip(ui.interact(line(6.0).union(line(24.0)), Id::unique("job-file"), Sense::hover()), &job.file, "");
         }
-        let track = Rect::from_min_max(pos2(rect.left() + 14.0, rect.bottom() - 11.0), pos2(rect.right() - 14.0, rect.bottom() - 8.0));
-        ui.painter().rect_filled(track, 1.5, theme::veil(16.0));
+        // along the pane's lower edge, from corner to corner
+        let track = Rect::from_min_max(pos2(rect.left() + 11.0, rect.bottom() - 3.0), pos2(rect.right() - 11.0, rect.bottom() - 1.0));
+        ui.painter().rect_filled(track, 1.0, theme::veil(16.0));
         let share = job.share.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
         if share > 0.0 {
-            ui.painter().rect_filled(track.with_max_x(track.left() + track.width() * share), 1.5, T1);
+            ui.painter().rect_filled(track.with_max_x(track.left() + track.width() * share), 1.0, T1);
         }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         let ctx = ui.ctx().clone();
@@ -905,7 +1353,7 @@ impl Player {
         let p = ctx.layer_painter(LayerId::background());
         let wide = |text: &str, font| p.layout_no_wrap(text.to_owned(), font, T1).size().x;
         let words = wide(&done.title, theme::strong(13.0)).max(wide(&done.facts, theme::text(12.0)));
-        let button = done.button.as_ref().map_or(0.0, |(name, _)| (wide(name, theme::strong(13.0)) + 28.0).max(56.0).ceil() + 4.0);
+        let button: f32 = done.buttons.iter().map(|(name, _)| (wide(name, theme::strong(13.0)) + 28.0).max(56.0).ceil() + 4.0).sum();
         let icons = if done.plays() || self.playable(done).is_some() { 64.0 } else { 32.0 };
         (14.0 + if done.file.is_some() { 28.0 } else { 0.0 } + words.min(240.0) + 6.0 + button + icons + 8.0).ceil().max(320.0)
     }
@@ -920,29 +1368,36 @@ impl Player {
             at
         };
         let close = place(28.0, 4.0);
-        let next = done.button.as_ref().map(|(name, what)| (place(theme::button_width(ui, name, 56.0), 4.0), *name, what));
+        // with several buttons and little room, what it says comes before the rest
+        let tight = done.buttons.len() > 1 && rect.width() < self.done_width(ui.ctx());
+        let small = |what: &Do| tight && matches!(what, Do::Show(_));
+        let wide = |name, what| if small(what) { 28.0 } else { theme::button_width(ui, name, 56.0) };
+        let mut next: Vec<_> = done.buttons.iter().map(|(name, what)| (place(wide(name, what), 4.0), *name, what)).collect();
         // beside Play, the way to where the file is
         let shows = done.plays();
-        let play = done.file.as_deref().filter(|_| shows).or(self.playable(done)).map(|file| (place(28.0, 4.0), file));
+        let play = done.file.as_deref().filter(|_| shows).or(self.playable(done)).filter(|_| !tight).map(|file| (place(28.0, 4.0), file));
         right -= 6.0;
         let (mut over, mut chosen) = (false, None);
+        let folder = |ui: &mut Ui, at| theme::tip(theme::icon_button(ui, at, Id::unique("job-folder"), SHOW_IN_FOLDER, icons::folder), SHOW_IN_FOLDER, "").clicked();
         if let Some((at, file)) = play {
             if shows {
-                if theme::tip(theme::icon_button(ui, at, Id::unique("job-folder"), SHOW_IN_FOLDER, icons::folder), SHOW_IN_FOLDER, "").clicked() {
+                if folder(ui, at) {
                     chosen = Some(Do::Show(file.to_owned()));
                 }
             } else if theme::tip(theme::icon_button(ui, at, Id::unique("job-play"), "Play", icons::play), "Play", "").clicked() {
                 chosen = Some(Do::Play(file.to_owned()));
             }
         }
-        if let Some((at, name, what)) = next {
-            if theme::button_at(ui, at, Id::unique("job-next"), name, Fill::Light, true).clicked() {
+        while let Some((at, name, what)) = next.pop() {
+            let fill = if next.is_empty() { Fill::Light } else { Fill::Quiet };
+            let clicked = if small(what) { folder(ui, at) } else { theme::button_at(ui, at, Id::unique(("job-next", name)), name, fill, true).clicked() };
+            if clicked && !(replaces(what) && done.since.elapsed() < LANDED) {
                 chosen = Some(what.clone());
             }
         }
         over |= theme::icon_button(ui, close, Id::unique("job-close"), "Close", icons::close).clicked();
         let mut left = rect.left() + 14.0;
-        if let Some(file) = done.file.as_ref().filter(|_| native::DRAGS_OUT) {
+        if let Some(file) = done.file.as_ref().filter(|_| native::DRAGS_OUT && !tight) {
             if drag_file(ui, "job-file-out", pos2(left + 9.0, rect.center().y)) {
                 self.native.drag_out(std::slice::from_ref(file));
             }
@@ -950,13 +1405,22 @@ impl Player {
         }
         let line = |y: f32| Rect::from_min_max(pos2(left, rect.top() + y), pos2(right, rect.top() + y + 18.0));
         theme::fading_text(ui.painter(), line(6.0), &done.title, theme::strong(13.0), T1);
-        theme::fading_text(ui.painter(), line(24.0), &done.facts, theme::text(12.0), T2);
+        let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), theme::text(12.0), T2).size().x;
+        theme::fading_text(ui.painter(), line(24.0), what_fits(&done.facts, right - left, wide), theme::text(12.0), T2);
         let words = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
         if !done.facts.is_empty() {
             theme::tip(ui.interact(words, Id::unique("job-facts"), Sense::hover()), &done.facts, "");
         }
         if let Some(what) = chosen {
-            over |= !matches!(what, Do::Copy(..) | Do::Show(_));
+            let mut stays = false;
+            if let Some(done) = self.jobs.done.as_mut() {
+                stays = leaves_more(&done.buttons, &what);
+                if play_first(&mut done.buttons, &what) {
+                    // the other button is where Play was
+                    (stays, done.since) = (true, Instant::now());
+                }
+            }
+            over |= !stays;
             let ctx = ui.ctx().clone();
             self.act(&ctx, what);
         }
@@ -965,7 +1429,10 @@ impl Player {
         }
     }
 
-    fn draw_toast(&mut self, ctx: &Context, f: &Facts, top: &mut f32) {
+    fn draw_toast(&mut self, ctx: &Context, f: &Facts, pile: &mut Pile) {
+        if let Some((text, actions)) = self.jobs.aside.pop_if(|_| self.toast.is_none()) {
+            self.offer(text, actions);
+        }
         let (ghost, glass, order) = (Id::unique("toast-ghost"), self.glass(), self.order(f));
         let Some(toast) = &mut self.toast else { return motion::ghost(ctx, ghost, None, 0.11) };
         // a window at rest draws once a second: whatever came between was no time to read in
@@ -975,19 +1442,18 @@ impl Player {
         // measured first: it hangs from its middle
         let font = theme::text(13.0);
         let p = ctx.layer_painter(LayerId::background());
-        let words = p.layout_no_wrap(toast.text.clone(), font.clone(), T1).size().x;
+        let wide = |text: &str| p.layout_no_wrap(text.to_owned(), font.clone(), T1).size().x;
         let actions: Vec<f32> = toast.actions.iter().map(|(name, what)| p.layout_no_wrap((*name).to_owned(), word_font(what), T1).size().x + 16.0).collect();
         let file = toast.actions.iter().find_map(|(_, what)| if let Do::Copy(path, _) = what { Some(path.clone()) } else { None }).filter(|_| native::DRAGS_OUT);
         let before = if file.is_some() { 26.0 } else { 0.0 };
         let after: f32 = if actions.is_empty() { 14.0 } else { actions.iter().sum::<f32>() + 22.0 };
-        let width = (14.0 + before + words + after).min(f.window.width() - 32.0).ceil();
-        let mut rect = Rect::from_min_size(pos2((f.window.center().x - width / 2.0).round(), *top), vec2(width, 36.0));
-        if self.panel.is_some() {
-            // it answers something done in the dialog, and so mustn't lie on it
-            rect = rect.translate(vec2(0.0, f.window.bottom() - 44.0 - rect.top()));
-        } else {
-            *top = rect.bottom() + 8.0;
-        }
+        let most = f.window.width() - 32.0;
+        let text = if actions.is_empty() { toast.text.as_str() } else { what_fits(&toast.text, most - 14.0 - before - after, wide) };
+        let words = wide(text);
+        let width = (14.0 + before + words + after).min(most).ceil();
+        // it may answer something done in a dialog, and so mustn't lie on that
+        let top = if self.panel.is_some() { f.window.bottom() - 44.0 } else { pile.add(36.0) };
+        let rect = Rect::from_min_size(pos2((f.window.center().x - width / 2.0).round(), top), vec2(width, 36.0));
         let hovered = f.pointer.is_some_and(|at| rect.contains(at));
         if !hovered {
             let slower = if f.active || toast.actions.is_empty() { 1 } else { PATIENT };
@@ -995,13 +1461,16 @@ impl Player {
         }
         if toast.left.is_zero() {
             self.toast = None;
+            if !self.jobs.aside.is_empty() {
+                ctx.request_repaint();
+            }
             return motion::ghost(ctx, ghost, None, 0.11);
         }
         ctx.request_repaint_after(toast.left.min(Duration::from_secs(1)));
 
         let come = (toast.since.elapsed().as_secs_f32() / 0.16).min(1.0);
         let come = 1.0 - (1.0 - come).powi(3);
-        let drop = if motion::reduced(ctx) { 0.0 } else { 6.0 * (come - 1.0) };
+        let drop = if motion::reduced(ctx) { 0.0 } else { 6.0 * if pile.up { 1.0 - come } else { come - 1.0 } };
         if come < 1.0 {
             ctx.request_repaint();
         }
@@ -1017,15 +1486,15 @@ impl Player {
                 left += before;
             }
             let room = Rect::from_min_max(pos2(left, rect.top()), pos2(rect.right() - after, rect.bottom()));
-            let shown = theme::fading_text(ui.painter(), room.expand2(vec2(0.5, 0.0)), &toast.text, font, T1);
-            if shown < words {
+            let shown = theme::fading_text(ui.painter(), room.expand2(vec2(0.5, 0.0)), text, font, T1);
+            if shown < words || text.len() < toast.text.len() {
                 theme::tip(ui.interact(room, Id::unique("toast-text"), Sense::hover()), &toast.text, "");
             }
             let mut x = rect.right() - after + 12.0;
             for (i, ((name, what), width)) in toast.actions.iter().zip(&actions).enumerate() {
                 let button = Rect::from_min_size(pos2(x + 2.0, rect.top() + 4.0), vec2(width - 1.0, 28.0));
                 x += width;
-                if word_button(ui, button, name, what, i == 0) {
+                if word_button(ui, button, name, what, i == 0) && !(replaces(what) && toast.landed.elapsed() < LANDED) {
                     chosen = Some(what.clone());
                 }
             }
@@ -1033,14 +1502,20 @@ impl Player {
         motion::ghost(ctx, ghost, Some(layer), 0.11);
         if let Some(what) = chosen {
             // it has done its work, unless there is more to do with the file
-            if !matches!(what, Do::Copy(..)) {
-                self.toast = None;
+            if let Some(mut toast) = self.toast.take() {
+                if leaves_more(&toast.actions, &what) {
+                    self.toast = Some(toast);
+                } else if play_first(&mut toast.actions, &what) {
+                    // for as long as it was up at first, but without coming in once more
+                    self.offer(toast.text, toast.actions);
+                    self.toast.iter_mut().for_each(|new| new.since = toast.since);
+                }
             }
             self.act(ctx, what);
         }
     }
 
-    fn draw_pill(&mut self, ctx: &Context, f: &Facts, top: f32) {
+    fn draw_pill(&mut self, ctx: &Context, f: &Facts, pile: &mut Pile) {
         let ghost = Id::unique("pill-ghost");
         let opened = self.clip.as_ref().filter(|_| self.transport.is_opening()).map(|c| c.asked);
         let opening = opened.is_some_and(|since| since.elapsed() > files::SOON);
@@ -1066,7 +1541,7 @@ impl Player {
         let font = theme::text(13.0);
         let width = theme::figures_width(&ctx.layer_painter(LayerId::background()), &text, &font);
         let size = vec2((width + 28.0).ceil().min(f.window.width() - 32.0), 30.0);
-        let rect = Rect::from_min_size(pos2((f.window.center().x - size.x / 2.0).round(), top), size);
+        let rect = Rect::from_min_size(pos2((f.window.center().x - size.x / 2.0).round(), pile.add(size.y)), size);
         let layer = float(ctx, self.order(f), "pill", rect, 1.0, self.glass(), 15, |ui| {
             if width + 28.0 <= rect.width() + 1.0 {
                 theme::figures(ui.painter(), pos2(rect.center().x - width / 2.0, rect.center().y), &text, &font, T1);
@@ -1075,6 +1550,21 @@ impl Player {
             }
         });
         motion::ghost(ctx, ghost, Some(layer), 0.20);
+    }
+}
+
+/// What floats in the middle, one below the other from under the title, or one over the other from the foot of the window.
+struct Pile {
+    edge: f32,
+    up: bool,
+}
+
+impl Pile {
+    /// The upper side of the next one.
+    fn add(&mut self, tall: f32) -> f32 {
+        let top = if self.up { self.edge - tall } else { self.edge };
+        self.edge = if self.up { top - 8.0 } else { top + tall + 8.0 };
+        top
     }
 }
 
@@ -1114,4 +1604,141 @@ fn drag_file(ui: &mut Ui, name: &str, center: Pos2) -> bool {
     let color = if response.hovered() { T1 } else { T2 };
     icons::file(ui.painter(), center, color);
     theme::tip(response, "Drag File", "").drag_started()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recoder::CodecKey;
+    use std::sync::mpsc::channel;
+
+    fn errand(clip: Option<&str>, step: Step, then: Then) -> Errand {
+        Errand { input: clip.map(PathBuf::from), steps: vec![step], then, ticket: 0 }
+    }
+
+    fn recode(clip: &str, replace: bool) -> Errand {
+        let step = Step::Convert { codec: CodecKey::H264, quality: 50, hardware: false, heard: None, replace };
+        errand(Some(clip), step, if replace { Then::Replace } else { Then::Recode })
+    }
+
+    fn part(clip: &str, range: Option<(f64, f64)>) -> Part {
+        Part { source: clip.into(), range, heard: vec![0], levels: Vec::new() }
+    }
+
+    fn merge(parts: Vec<Part>) -> Errand {
+        errand(None, Step::Merge { parts, target: "merged.mp4".into(), hardware: false }, Then::Merge)
+    }
+
+    /// `made` for these.
+    fn exchange(originals: &[&str], made: &str) -> Errand {
+        let made = Made { file: made.into(), ..Made::default() };
+        errand(None, Step::Exchange(vec![Swap { made, originals: originals.iter().map(PathBuf::from).collect(), part: false }]), Then::Exchange)
+    }
+
+    fn job(errand: Errand) -> Option<Job> {
+        Some(Job::new(channel().1, Canceller::default(), errand))
+    }
+
+    /// In a few letters what waits, in its order.
+    fn waiting(jobs: &Jobs) -> Vec<String> {
+        let says = |errand: &Errand| {
+            let file = errand.input.clone().or(errand.moves().last().map(PathBuf::from)).unwrap_or_default();
+            format!("{}{}", if errand.moves().is_empty() { "" } else { "!" }, file.display())
+        };
+        jobs.waiting.iter().map(says).collect()
+    }
+
+    #[test]
+    fn a_fact_is_left_out_before_it_is_cut() {
+        let fits = |room: f32| what_fits("Re-encoded · 294 kB · 34% Smaller", room, |text| text.chars().count() as f32);
+        assert_eq!([fits(33.0), fits(32.0), fits(19.0), fits(5.0)], ["Re-encoded · 294 kB · 34% Smaller", "Re-encoded · 294 kB", "Re-encoded · 294 kB", "Re-encoded"]);
+    }
+
+    #[test]
+    fn a_clip_is_only_replaced_once_nobody_needs_it_any_more() {
+        let mut jobs = Jobs::default();
+        [recode("a", true), recode("b", false), recode("a", true)].into_iter().for_each(|errand| jobs.queue(errand));
+        // asked for while it was still the one it is now
+        jobs.queue(recode("a", false));
+        assert_eq!(waiting(&jobs), ["a", "!a", "b", "!a"]);
+        // two files that change places wait for whoever has to do with either
+        jobs.queue(exchange(&["b"], "b - Blur"));
+        jobs.queue(exchange(&["c"], "c - Blur"));
+        assert_eq!(waiting(&jobs), ["!c - Blur", "a", "!a", "b", "!b - Blur", "!a"]);
+        jobs.queue(exchange(&["d"], "a"));
+        assert_eq!(waiting(&jobs).last().unwrap(), "!a", "what was made is a clip as well");
+        assert!(merge(vec![part("x", None), part("b", None)]).disturbs(&exchange(&["b"], "b - Blur")));
+        assert!(!recode("a", false).disturbs(&recode("a", false)), "any number can read it");
+    }
+
+    #[test]
+    fn what_comes_next_waits_for_files_that_are_changing_places() {
+        let mut jobs = Jobs { cut: job(exchange(&["a"], "a - Blur")), ..Jobs::default() };
+        jobs.queue(recode("a", false));
+        assert!(jobs.next().is_none());
+        jobs.cut = job(exchange(&["b"], "b - Blur"));
+        assert!(jobs.next().is_some() && jobs.waiting.is_empty());
+        // one that hasn't come to that yet is made to wait itself
+        let cut = Step::Cut(panels::quick_cut(Path::new("a"), 1.0, 2.0, &crate::settings::Settings::default()));
+        let steps = vec![cut, Step::Replace { original: "a".into(), part: true }];
+        jobs.cut = job(Errand { input: None, steps, then: Then::Replace, ticket: 0 });
+        jobs.queue(recode("a", false));
+        jobs.cut.iter_mut().for_each(|job| job.moving = true);
+        assert!(jobs.next().is_none());
+        jobs.cut.iter_mut().for_each(|job| job.moving = false);
+        assert!(jobs.next().is_some());
+        // while something is under way nothing else begins
+        jobs.long = job(recode("c", false));
+        jobs.queue(recode("d", false));
+        assert!(jobs.next().is_none());
+    }
+
+    #[test]
+    fn what_was_made_goes_by_the_clips_it_is_made_of() {
+        let named = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(recode("a", false).sources(), (named(&["a"]), false));
+        let twice = vec![part("a", None), part("b", Some((1.0, 2.0))), part("a", Some((0.0, 1.0)))];
+        assert_eq!(merge(twice).sources(), (named(&["a", "b"]), false));
+        assert_eq!(merge(vec![part("b", Some((1.0, 2.0))), part("b", None)]).sources(), (named(&["b"]), true));
+        let swap = |originals: &[&str]| exchange(originals, "made").swaps().to_vec();
+        assert_eq!(replace_button(swap(&["a"])).0, panels::REPLACE);
+        assert_eq!(replace_button(swap(&["a", "b"])).0, panels::REPLACE_ALL);
+        assert_eq!(replace_button([swap(&["a"]), swap(&["b"])].concat()).0, panels::REPLACE_ALL);
+        assert_eq!([how_many(1, 1), how_many(3, 3), how_many(2, 3)], ["Original Replaced", "3 Originals Replaced", "2 Of 3 Originals Replaced"]);
+    }
+
+    #[test]
+    fn a_clip_is_the_same_in_other_letters_where_the_system_says_so() {
+        let twice = merge(vec![part("C:\\Clips\\a.mp4", None), part("c:\\clips\\A.mp4", None)]);
+        let swap = exchange(&["C:\\CLIPS\\a.mp4"], "b.mp4");
+        let known = (twice.sources().0.len(), twice.disturbs(&swap), swap.takes(Path::new("c:\\clips\\a.mp4")));
+        assert_eq!(known, if cfg!(windows) { (1, true, true) } else { (2, false, false) });
+    }
+
+    #[test]
+    fn several_clips_are_told_of_as_they_are_by_then() {
+        let made = |name: &str| Made { file: name.into(), size: 1 << 20, ..Made::default() };
+        let batch = |replaced, unchanged| Batch { of: 3, made: ["a", "b", "c"].map(made).to_vec(), replaced, unchanged, ..Batch::default() };
+        let says = |batch: Batch, late: &[&str]| {
+            let late: Vec<_> = late.iter().map(|name| exchange(&["clip"], name)).collect();
+            batch.says(late.iter())
+        };
+        let both = |title: &str, facts: &str| (title.to_owned(), facts.to_owned());
+        assert_eq!(says(batch(0, 0), &[]), both("3 Clips Fitted", "3.0 MB"));
+        assert_eq!(says(batch(3, 0), &["x"]), both("3 Originals Replaced", "3.0 MB"));
+        assert_eq!(says(batch(2, 0), &[]), both("2 Of 3 Originals Replaced", "3.0 MB"));
+        assert_eq!(says(batch(2, 0), &["b"]), both("2 Originals Replaced", "3.0 MB · 1 Replaced Later"));
+        assert_eq!(says(batch(1, 1), &["b"]), both("Original Replaced", "3.0 MB · 1 Already Fits · 1 Replaced Later"));
+        assert_eq!(says(batch(0, 0), &["a", "b", "c"]), both("3 Clips Fitted", "3.0 MB · 3 Replaced Later"));
+    }
+
+    #[test]
+    fn what_can_still_replace_a_clip_stays() {
+        let copy = || ("Copy", Do::CopyAll(vec!["a".into(), "b".into()]));
+        let replace = || replace_button(exchange(&["a"], "made").swaps().to_vec());
+        let show = Do::Show("made".into());
+        assert!(leaves_more(&[copy(), replace()], &copy().1) && leaves_more(&[replace()], &show));
+        assert!(!leaves_more(&[copy()], &copy().1) && !leaves_more(&[copy()], &show));
+        assert!(!leaves_more(&[copy(), replace()], &replace().1));
+    }
 }

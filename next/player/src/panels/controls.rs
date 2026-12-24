@@ -23,7 +23,7 @@ pub fn controls(ui: &mut Ui, cinema: &mut Cinema, frame: Option<Id>) {
             theme::slide(ui, "Timeline", &mut place, 0.0..=length.max(0.001), 0.001, leap, at.rest.width())
         });
         let timeline = timeline.inner;
-        press = chrome::volume(ui, &at, &now, false, 0.0, false).or(press);
+        press = chrome::volume(ui, &at, &now, None, 0.0).or(press);
         cinema.held = timeline.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
         let Some(player) = cinema.player() else { return };
         if timeline.changed() {

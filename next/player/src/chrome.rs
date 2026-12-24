@@ -11,11 +11,13 @@ use crate::clock::{clock, length, Detail};
 use crate::input::GROUND;
 use crate::panels::{select_all, RenameForm, LONGEST};
 use crate::theme::{self, tip, Fill, MARKER, T1, T2};
+use crate::told::Caption;
 use crate::transport::Now;
 use crate::trim::Trim;
 use crate::{icons, motion, timeline};
 
-pub const TITLE: f32 = 36.0;
+/// As high as the control row at the foot of the window.
+pub const TITLE: f32 = 48.0;
 pub const ROW: f32 = 48.0;
 /// Room for the filmstrip above the row, and its distance to the window's sides.
 const STRIP: f32 = 56.0;
@@ -194,13 +196,13 @@ fn play_button(ui: &mut Ui, rect: Rect, id: Id, now: &Now) -> Option<Press> {
     tip(button, name, "Space").clicked().then_some(Press::PlayPause)
 }
 
-/// The speaker and its ramp. `alone`: nothing else is up, so it has a pane of its own, with its number beside it.
-/// `changing`: show the number.
-pub fn volume(ui: &mut Ui, at: &Layout, now: &Now, alone: bool, changing: f32, glass: bool) -> Option<Press> {
+/// The speaker and its ramp. `pane`: nothing else is up, so it has one of its own, of glass or not, with its number beside
+/// it. `changing`: show the number.
+pub fn volume(ui: &mut Ui, at: &Layout, now: &Now, pane: Option<bool>, changing: f32) -> Option<Press> {
     let mut press = None;
     let level = if now.muted { 0.0 } else { (now.volume / 100.0).clamp(0.0, 1.0) as f32 };
     let text = if now.muted { "Muted".to_owned() } else { format!("{:.0}", now.volume) };
-    if alone {
+    if let Some(glass) = pane {
         // as wide as its widest number, so that it holds still while that changes
         let number = theme::figures_width(ui.painter(), if now.muted { "Muted" } else { "100" }, &theme::text(13.0));
         let right = at.ramp.map_or(at.speaker.right() + 4.0, |ramp| ramp.right() + 14.0);
@@ -241,10 +243,10 @@ pub fn volume(ui: &mut Ui, at: &Layout, now: &Now, alone: bool, changing: f32, g
         part(0.0, shown, T1);
     }
 
-    if changing > 0.0 || alone {
+    if changing > 0.0 || pane.is_some() {
         let font = theme::text(13.0);
         let mut p = ui.painter().clone();
-        if alone {
+        if pane.is_some() {
             let width = theme::figures_width(&p, &text, &font);
             theme::figures(&p, pos2(at.speaker.left() - 4.0 - width, at.speaker.center().y), &text, &font, T1);
         } else {
@@ -363,7 +365,13 @@ pub fn trim_row(ui: &mut Ui, window: Rect, now: &Now, marks: &Marks) -> Option<P
         left += width + 8.0;
         rect
     };
-    let button = |ui: &mut Ui, rect: Rect, name: &str, fill: Fill, enabled: bool| theme::button_at(ui, rect, Id::unique(("trim", name)), name, fill, enabled);
+    let button = |ui: &mut Ui, rect: Rect, name: &str, fill: Fill, enabled: bool| {
+        if fill == Fill::Quiet {
+            // its own ground is no more than a veil
+            ui.painter().rect_filled(rect, 6.0, theme::shade(30.0));
+        }
+        theme::button_at(ui, rect, Id::unique(("trim", name)), name, fill, enabled)
+    };
     let rect = place(widths[0]);
     let cancel = if cancel_word {
         button(ui, rect, "Cancel", Fill::Quiet, true)
@@ -401,7 +409,10 @@ fn progress_button(p: &Painter, rect: Rect, name: &str, share: f32) {
 }
 
 pub struct Title<'a> {
+    /// what the file is called
     pub name: &'a str,
+    /// the same, and what else there is to say
+    pub said: &'a Caption,
     /// which clip of its folder it is
     pub place: Option<(usize, usize)>,
     /// there is a clip, and a way back from it
@@ -485,14 +496,15 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title, naming: Option<&mut Naming
     let buttons = if title.buttons { 3.0 * CAPTION } else { 0.0 };
     let sense = if title.live { Sense::click() } else { Sense::hover() };
     let mut left = strip.left() + SIDE;
-    if title.open {
+    // a dialog that lies over it doesn't lead back to there
+    if title.open && title.until > strip.left() + 44.0 {
         // right over Play
-        let rect = Rect::from_center_size(pos2(strip.left() + 24.0, strip.center().y), vec2(32.0, 28.0));
+        let rect = Rect::from_center_size(pos2(strip.left() + 24.0, strip.center().y), Vec2::splat(32.0));
         let back = ui.interact(rect, Id::unique("back"), sense);
         back.widget_info(|| WidgetInfo::labeled(Role::Button, title.live, "Start Screen"));
         ui.painter().rect_filled(rect, 6.0, theme::veiled(ui, &back, 0.0, 12.0, 18.0));
         icons::back(ui.painter(), rect.center(), T1);
-        theme::focus_ring(ui, &back, rect.shrink(2.0), 4.0);
+        theme::focus_ring(ui, &back, rect, 6.0);
         if theme::tip(back, "Start Screen", "").clicked() {
             press = Some(Press::Back);
         }
@@ -501,28 +513,36 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title, naming: Option<&mut Naming
     let room = Rect::from_min_max(pos2(left, strip.top()), pos2(title.until.min(strip.right() - buttons) - 12.0 - NAME_PAD, strip.bottom()));
     if let Some(naming) = naming {
         naming.field(ui, room);
-    } else if !title.name.is_empty() && room.width() > 24.0 {
+    } else if !title.said.title.is_empty() && room.width() > 24.0 {
         let place = title.place.map(|(n, of)| format!("{n} / {of}"));
         let small = theme::text(12.0);
-        let taken = place.as_ref().map_or(0.0, |s| theme::figures_width(ui.painter(), s, &small) + 10.0);
+        let taken = place.as_ref().map_or(0.0, |s| theme::wide(ui.painter(), s, &small) + 10.0);
         let place = place.filter(|_| room.width() > taken + 120.0);
         let taken = if place.is_some() { taken } else { 0.0 };
         let name = room.with_max_x(room.right() - taken);
-        let wide = ui.painter().layout_no_wrap(title.name.to_owned(), theme::text(13.0), T1).size().x.min(name.width());
+        let measure = |text: &str, font| ui.painter().layout_no_wrap(text.to_owned(), font, T1).size().x;
+        let full = measure(&title.said.title, theme::strong(13.0));
+        let known = full.min(name.width());
+        let beside = name.with_min_x(name.left() + known + 8.0);
+        let more = title.said.fitting(|more| measure(more, theme::text(13.0)) <= beside.width());
+        let wide = known + if more.is_empty() { 0.0 } else { 8.0 + measure(more, theme::text(13.0)) };
         let whole = Rect::from_min_max(pos2(left - NAME_PAD, strip.center().y - 14.0), pos2(left + wide + taken + NAME_PAD, strip.center().y + 14.0));
         let button = ui.interact(whole, Id::unique("clip-name"), sense);
         button.widget_info(|| WidgetInfo::selected(Role::Button, title.live, title.listing, format!("Clips, {}", title.name)));
         let rest = if title.listing { 14.0 } else { 0.0 };
         ui.painter().rect_filled(whole, 6.0, theme::veiled(ui, &button, rest, rest + 10.0, rest + 14.0));
-        // a hair of shadow, for a name that has to stand on snow; not dimmed with the window's buttons, for the same reason
-        theme::fading_text(ui.painter(), name.translate(vec2(0.0, 1.0)), title.name, theme::text(13.0), theme::shade(35.0));
-        theme::fading_text(ui.painter(), name, title.name, theme::text(13.0), T1);
+        // not dimmed with the window's buttons: it has to stand on snow
+        theme::fading_text(ui.painter(), name, &title.said.title, theme::strong(13.0), T1);
+        if !more.is_empty() {
+            theme::fading_text(ui.painter(), beside, more, theme::text(13.0), T1);
+        }
         if let Some(place) = place {
-            theme::figures(ui.painter(), pos2(left + wide + 10.0, theme::beside(ui.painter(), strip.center().y)), &place, &small, T1);
+            ui.painter().text(pos2(left + wide + 10.0, theme::beside(ui.painter(), strip.center().y)), Align2::LEFT_CENTER, place, small, T1);
         }
         theme::focus_ring(ui, &button, whole.shrink(2.0), 4.0);
         // the list itself says what it is
-        let button = if title.listing { button } else { theme::tip(button, "Clips", "Double-Click To Rename") };
+        let says = if full <= name.width() { "Clips" } else { title.name };
+        let button = if title.listing { button } else { theme::tip(button, says, "Double-Click To Rename") };
         if button.clicked() {
             press = Some(Press::Clips);
         }

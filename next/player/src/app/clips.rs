@@ -1,19 +1,22 @@
 //! The list of clips. It slides out on the left when the clip's name is clicked, and stays while one clip after another
 //! is looked at.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Context, Id, Rect, Role, ScrollArea, Sense, Stroke, StrokeKind, TextureOptions, Ui, UiBuilder, WidgetInfo};
 
 use super::picked::How;
-use super::start::{age, done, picked_mark, star, thumbnail, Does, Look, Thumbnail, MOMENT, STAR};
+use super::start::{done, length_plate, picked_mark, star, thumbnail, Does, Look, Thumbnail, AGAIN, MOMENT, STAR};
 use super::{Facts, Player};
+use crate::clock::Day;
 use crate::folder::{self, Entry, Folder};
 use crate::later::Later;
+use crate::library::rebased;
 use crate::peek::{For, Picture};
 use crate::theme::{self, T1, T2};
+use crate::told::{by_file, Caption};
 use crate::{chrome, input, motion};
 
 const EDGE: f32 = 8.0;
@@ -41,14 +44,21 @@ pub struct Clips {
     /// wherever clips are likely to be, newest first
     found: Later<Vec<Entry>>,
     all: Vec<Entry>,
+    /// the favourites, and as far as they were known before
     stars: Later<Vec<Entry>>,
+    starred: Vec<Entry>,
     /// the row that the keyboard is at, once it has been used here
     pub cursor: Option<PathBuf>,
     /// so many rows on, with the next frame, and whether the selection goes along
     pub step: Option<(isize, bool)>,
     pictures: HashMap<PathBuf, Thumbnail>,
-    /// what pictures were last asked for
+    /// what pictures were last asked for, and the clips that none could be made of
     asked: Vec<PathBuf>,
+    broken: HashSet<PathBuf>,
+    /// one of those was still being written: when they are tried again
+    again: Option<f64>,
+    /// those that are being tried again: they look as before until there is an answer
+    retried: HashSet<PathBuf>,
     /// the clip that was last made sure to be in view
     shown: Option<PathBuf>,
     /// how far it is scrolled, and how much is in view
@@ -74,6 +84,8 @@ impl Clips {
     /// Whoever makes the pictures was told to stop: the ones that are missing have to be asked for again.
     pub fn ask_again(&mut self) {
         self.asked.clear();
+        self.broken.clear();
+        self.retried.clear();
     }
 
     pub fn toggle(&mut self) {
@@ -98,7 +110,7 @@ impl Clips {
             Of::Folder if folder.is_by_name() => folder.entries().to_vec(),
             // the newest first, as everywhere
             Of::Folder => folder.entries().iter().rev().cloned().collect(),
-            Of::Starred => self.stars.get().into_iter().flatten().filter(stays).cloned().collect(),
+            Of::Starred => self.starred.iter().filter(stays).cloned().collect(),
         }
     }
 
@@ -107,19 +119,43 @@ impl Clips {
         (self.found, self.stars) = (Later::default(), Later::default());
     }
 
+    /// It is in the Recycle Bin.
+    pub fn gone(&mut self, path: &Path) {
+        self.all.retain(|e| e.path != path);
+        self.starred.retain(|e| e.path != path);
+        self.pictures.remove(path);
+    }
+
+    /// Another file has its name now.
+    pub fn forget(&mut self, path: &Path) {
+        self.pictures.remove(path);
+    }
+
+    /// Whether the favourites are listed, and one that is no longer one of them leaves.
+    pub fn lists_favourites(&self) -> bool {
+        self.open && self.of == Of::Starred
+    }
+
     pub fn renamed(&mut self, old: &Path, new: &Path) {
-        self.all.iter_mut().filter(|e| e.path == old).for_each(|e| e.path = new.to_path_buf());
+        self.all.iter_mut().chain(&mut self.starred).for_each(|e| rebased(&e.path, old, new).into_iter().for_each(|there| e.path = there));
         self.cursor.iter_mut().filter(|at| *at == old).for_each(|at| *at = new.to_path_buf());
         self.pictures.remove(old).into_iter().for_each(|picture| drop(self.pictures.insert(new.to_path_buf(), picture)));
     }
 
     pub fn take(&mut self, ctx: &Context, picture: Picture) {
+        if picture.is_none() {
+            if picture.unfinished {
+                self.again = Some(ctx.input(|i| i.time) + AGAIN);
+            }
+            self.broken.insert(picture.path);
+            return;
+        }
         let landed = ctx.input(|i| i.time);
         let texture = ctx.load_texture("clip", picture.image, TextureOptions::LINEAR);
         if self.pictures.len() >= MOST {
             self.pictures.retain(|path, _| self.asked.contains(path));
         }
-        self.pictures.insert(picture.path, Thumbnail { texture, landed, duration: picture.duration });
+        self.pictures.insert(picture.path, Thumbnail { texture, landed, seen: landed, duration: picture.duration, wide: picture.wide });
     }
 }
 
@@ -170,7 +206,9 @@ impl Player {
             self.clips.all = self.clips.found.get().cloned().unwrap_or_default();
         }
         self.clips.stars.ask(&ctx, move || folder::of(&files));
-        self.clips.stars.poll();
+        if self.clips.stars.poll() {
+            self.clips.starred = self.clips.stars.get().cloned().unwrap_or_default();
+        }
 
         let head = rect.with_max_y(rect.top() + HEAD).shrink2(vec2(EDGE, 8.0));
         let mut of = self.clips.of;
@@ -182,6 +220,8 @@ impl Player {
 
         let current = self.clip.as_ref().map(|c| c.path.clone());
         let entries = self.clips.listed(&self.folder);
+        // what has left the list is no longer selected
+        self.picked.keep(entries.iter().map(|e| e.path.as_path()));
         let body = rect.with_min_y(rect.top() + HEAD);
         self.picked.listed(entries.iter().map(|e| e.path.as_path()));
         let step = self.clips.step.take();
@@ -226,7 +266,7 @@ impl Player {
                 scroll = scroll.vertical_scroll_offset(to);
             }
         }
-        let (mut chosen, now) = (None, SystemTime::now());
+        let (mut chosen, today) = (None, Day::of(SystemTime::now()));
         let (mut in_view, mut did) = (Vec::new(), None);
         let output = ui
             .scope_builder(UiBuilder::new().max_rect(body), |ui| {
@@ -239,7 +279,9 @@ impl Player {
                         let picture = self.clips.pictures.get(&entry.path);
                         let path = &entry.path;
                         let look = Look { first: self.clips.cursor.as_ref() == Some(path), lit: self.about.is(path), picked: self.picked.has(path), starred: self.library.is_starred(path) };
-                        let does = clip_row(ui, row, entry, picture, current.as_ref() == Some(path), look, of != Of::Folder, now);
+                        let said = by_file(path, entry.made, today);
+                        let row = Row { place: row, entry, said, picture, broken: self.clips.broken.contains(path) || self.clips.retried.contains(path), current: current.as_ref() == Some(path), with_folder: of != Of::Folder };
+                        let does = clip_row(ui, row, look);
                         if does.chosen.is_some() || does.menu.is_some() || does.starred || does.pulled {
                             did = Some((path.clone(), does));
                         }
@@ -274,20 +316,43 @@ impl Player {
                 None => {}
             }
         }
-        // while a file is being replaced nobody may open it
-        if self.clips.asked != in_view && self.stopped.is_none() {
-            let missing: Vec<_> = in_view.iter().filter(|path| !self.clips.pictures.contains_key(*path)).map(|path| (path.clone(), MOMENT, false)).collect();
-            let px = PICTURE * ctx.pixels_per_point();
-            self.peek.row(For::Clips, missing, [px.x.ceil() as u32, px.y.ceil() as u32]);
+        if let Some(at) = self.clips.again {
+            let left = at - ctx.input(|i| i.time);
+            if left > 0.0 {
+                ctx.request_repaint_after(Duration::from_secs_f64(left + 0.001));
+            } else {
+                self.clips.again = None;
+                self.clips.asked.clear();
+                let broken = std::mem::take(&mut self.clips.broken);
+                self.clips.retried.extend(broken);
+            }
+        }
+        // while a file is being replaced nobody may open it, and on its way out the list has nothing to ask for
+        if self.clips.open && self.clips.asked != in_view && self.stopped.is_none() {
+            let missing: Vec<_> = in_view.iter().filter(|path| !self.clips.pictures.contains_key(*path) && !self.clips.broken.contains(*path)).map(|path| (path.clone(), MOMENT, false)).collect();
+            let wide = (PICTURE.x * ctx.pixels_per_point()).ceil() as u32;
+            self.peek.row(For::Clips, missing, [wide, wide * 2]);
             self.clips.asked = in_view;
         }
         chosen.filter(|path| current.as_ref() != Some(path))
     }
 }
 
-/// It is the `current` one if that is what plays. `look.first`: the keyboard is at it.
-#[allow(clippy::too_many_arguments)]
-fn clip_row(ui: &mut Ui, row: Rect, entry: &Entry, picture: Option<&Thumbnail>, current: bool, look: Look, with_folder: bool, now: SystemTime) -> Does {
+struct Row<'a> {
+    place: Rect,
+    entry: &'a Entry,
+    said: Caption,
+    picture: Option<&'a Thumbnail>,
+    broken: bool,
+    /// it is what plays
+    current: bool,
+    /// which folder it is in isn't known without saying
+    with_folder: bool,
+}
+
+/// `look.first`: the keyboard is at it.
+fn clip_row(ui: &mut Ui, row: Row, look: Look) -> Does {
+    let Row { place: row, entry, said, picture, broken, current, with_folder } = row;
     let Look { first: at_it, lit, picked, starred } = look;
     let name = folder::name(&entry.path);
     let response = ui.interact(row, Id::unique(("clip", &entry.path)), Sense::click_and_drag());
@@ -296,7 +361,8 @@ fn clip_row(ui: &mut Ui, row: Rect, entry: &Entry, picture: Option<&Thumbnail>, 
     let rest = if current { 14.0 } else { 0.0 } + if lit || picked { 8.0 } else { 0.0 };
     ui.painter().rect_filled(ground, 8.0, theme::veiled(ui, &response, rest, rest + 8.0, rest + 12.0));
     let at = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - PICTURE.y / 2.0), PICTURE);
-    thumbnail(ui, at, picture, &response, lit);
+    thumbnail(ui, at, picture, broken, &response, lit);
+    picture.filter(|picture| picture.duration > 0.0).into_iter().for_each(|picture| length_plate(ui.painter(), at, picture.duration));
     if picked {
         picked_mark(ui, at);
     }
@@ -304,14 +370,15 @@ fn clip_row(ui: &mut Ui, row: Rect, entry: &Entry, picture: Option<&Thumbnail>, 
     let place = Rect::from_center_size(pos2(row.right() - 10.0 - STAR / 2.0, row.center().y), egui::Vec2::splat(STAR));
     let words = Rect::from_min_max(pos2(at.right() + 10.0, row.top()), pos2(if near || starred { place.left() - 6.0 } else { row.right() - 14.0 }, row.bottom()));
     let line = |y: f32| Rect::from_min_size(pos2(words.left(), row.center().y + y), vec2(words.width(), 16.0));
-    theme::name_text(ui.painter(), line(-17.0), &name, if current { theme::strong(13.0) } else { theme::text(13.0) }, T1);
-    let folder = entry.path.parent().and_then(Path::file_name).filter(|_| with_folder).map(|name| format!(" · {}", name.to_string_lossy()));
-    theme::fading_text(ui.painter(), line(2.0), &format!("{}{}", age(entry.made, now), folder.unwrap_or_default()), theme::text(12.0), T2);
+    theme::name_text(ui.painter(), line(-17.0), &said.title, if current { theme::strong(13.0) } else { theme::text(13.0) }, T1);
+    let folder = entry.path.parent().and_then(Path::file_name).filter(|_| with_folder).map(|name| name.to_string_lossy().into_owned());
+    let more: Vec<String> = [Some(said.more).filter(|more| !more.is_empty()), folder].into_iter().flatten().collect();
+    theme::fading_text(ui.painter(), line(2.0), &more.join(" · "), theme::text(12.0), T2);
     theme::focus_ring(ui, &response, ground.shrink(2.0), 6.0);
     if at_it {
         ui.painter().rect_stroke(ground.shrink(1.0), 8.0, Stroke::new(1.5, T1), StrokeKind::Inside);
     }
-    let pressed = star(ui, place, &entry.path, starred, near, false);
+    let pressed = star(ui, place, &entry.path, starred, near);
     done(ui, &response, at, pressed, false)
 }
 

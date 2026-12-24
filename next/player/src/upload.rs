@@ -91,7 +91,7 @@ fn agent(in_all: Option<Duration>) -> Agent {
         // Windows' own TLS: nothing extra to ship, and it trusts what the system trusts
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
         .http_status_as_error(false)
-        .user_agent("Mvp")
+        .user_agent("MVP")
         .timeout_global(in_all)
         .timeout_resolve(seconds(20))
         .timeout_connect(seconds(20))

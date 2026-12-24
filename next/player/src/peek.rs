@@ -1,11 +1,11 @@
 //! Small pictures of any moment of any clip: above the pointer on the timeline, along the filmstrip while trimming, on the
-//! start screen and in the list of clips. They come from a second, silent libmpv on a thread of its own. It starts with the first question and
-//! closes when nobody has asked for a while, so someone who only watches never pays for it.
+//! start screen and in the list of clips. They come from a second, silent libmpv on a thread of its own. It starts with the
+//! first question and closes when nobody has asked for a while, so someone who only watches never pays for it.
 //!
 //! A replay's keyframes are seconds apart, but mpv jumps to one in some 15 ms, and takes 50 to 150 ms to decode on to the
 //! very frame. So a question is answered twice: at once with the keyframe before, then with the exact frame.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -28,6 +28,10 @@ const REST: Duration = Duration::from_millis(60);
 const SLOW: [Duration; 2] = [Duration::from_millis(60), Duration::from_millis(200)];
 /// A file or a jump that takes longer than this is given up on.
 const PATIENCE: Duration = Duration::from_secs(4);
+/// How often a clip that took longer than that is tried again: the PC may only be busy, with a game for example.
+const TRIES: u32 = 3;
+/// A clip that was written to so lately may not be finished yet.
+const FRESH: Duration = Duration::from_secs(20);
 
 /// What a picture is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +39,7 @@ pub enum For {
     Pointer,
     Film,
     Clips,
+    Folders,
 }
 
 /// One small picture.
@@ -47,7 +52,18 @@ pub struct Picture {
     pub what: For,
     /// how long the clip is, 0 when unknown
     pub duration: f64,
+    /// without a pixel where none could be made of a clip or a folder
     pub image: ColorImage,
+    /// none could be made, but somebody was writing the file just now, or it only took too long: it is worth another try
+    pub unfinished: bool,
+    /// how wide it was asked for, in pixels
+    pub wide: u32,
+}
+
+impl Picture {
+    pub fn is_none(&self) -> bool {
+        self.image.resolution() == [0, 0]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,9 +82,10 @@ struct Asked {
     hover_since: Option<Instant>,
     /// the one before, if its very frame is up: a pointer that rests asks again with every frame of the window
     answered: Option<Question>,
-    /// everything else, in order: the filmstrip's, then those of clips
+    /// everything else, in order: the filmstrip's, then those of clips, then the small ones of folders
     film: VecDeque<Question>,
     clips: VecDeque<Question>,
+    folders: VecDeque<Question>,
     /// the worker must drop its file now, because it is about to be moved, replaced or deleted
     let_go: bool,
     /// the worker thread is alive and will look at this again
@@ -78,11 +95,19 @@ struct Asked {
 
 impl Asked {
     fn queue(&mut self, what: For) -> &mut VecDeque<Question> {
-        if what == For::Film { &mut self.film } else { &mut self.clips }
+        match what {
+            For::Film => &mut self.film,
+            For::Folders => &mut self.folders,
+            _ => &mut self.clips,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.hover.is_none() && self.film.is_empty() && self.clips.is_empty() && self.folders.is_empty()
     }
 
     fn next_in_row(&mut self) -> Option<(Question, For)> {
-        [For::Film, For::Clips].into_iter().find_map(|what| Some((self.queue(what).pop_front()?, what)))
+        [For::Film, For::Clips, For::Folders].into_iter().find_map(|what| Some((self.queue(what).pop_front()?, what)))
     }
 }
 
@@ -146,6 +171,7 @@ impl Peek {
         (asked.hover, asked.hover_since, asked.answered) = (None, None, None);
         asked.film.clear();
         asked.clips.clear();
+        asked.folders.clear();
         asked.let_go = true;
         self.desk.changed.notify_all();
     }
@@ -157,8 +183,8 @@ impl Peek {
 
     fn ask(&self, change: impl FnOnce(&mut Asked)) {
         let mut asked = self.desk.lock();
+        // a file that has to be let go of still is, before this is answered
         change(&mut asked);
-        asked.let_go = false;
         if !asked.running {
             asked.running = true;
             let (desk, tx, ctx) = (Arc::clone(&self.desk), self.tx.clone(), self.ctx.clone());
@@ -221,6 +247,7 @@ fn next_task(desk: &Desk, half_done: &Option<Question>) -> Task {
 fn work(desk: &Desk, tx: &Sender<Picture>, ctx: &Context) {
     let mut camera: Option<Camera> = None;
     let mut half_done = None;
+    let mut late: HashMap<PathBuf, u32> = HashMap::new();
     loop {
         match next_task(desk, &half_done) {
             Task::Answer { question, exact, what } => {
@@ -228,10 +255,21 @@ fn work(desk: &Desk, tx: &Sender<Picture>, ctx: &Context) {
                     camera = Camera::new();
                 }
                 if let Some(camera) = &mut camera {
-                    if let Some(Shot { at, duration, image }) = camera.shoot(&question, exact) {
+                    let shot = camera.shoot(&question, exact, matches!(what, For::Pointer | For::Film));
+                    // of the others it is said as well that there won't be one
+                    let none = || Shot { at: question.at, duration: 0.0, image: ColorImage::default() };
+                    if let Some(Shot { at, duration, image }) = shot.or_else(|| matches!(what, For::Clips | For::Folders).then(none)) {
                         // a jump to a keyframe can land right on the frame asked for
                         let exact = exact || (at - question.at).abs() < 0.01;
-                        let _ = tx.send(Picture { path: question.path.clone(), asked: question.at, exact, what, duration, image });
+                        let written = || question.path.metadata().and_then(|m| m.modified()).is_ok_and(|then| then.elapsed().is_ok_and(|ago| ago < FRESH));
+                        let nothing = image.resolution() == [0, 0];
+                        let again = nothing && camera.late && {
+                            let times = late.entry(question.path.clone()).or_default();
+                            *times += 1;
+                            *times <= TRIES
+                        };
+                        let unfinished = nothing && (again || written());
+                        let _ = tx.send(Picture { path: question.path.clone(), asked: question.at, exact, what, duration, image, unfinished, wide: question.fit[0] });
                         ctx.request_repaint();
                     }
                 }
@@ -249,7 +287,7 @@ fn work(desk: &Desk, tx: &Sender<Picture>, ctx: &Context) {
                 drop(camera.take());
                 let mut asked = desk.lock();
                 // a question may have come in while mpv was shutting down
-                if asked.quit || (asked.hover.is_none() && asked.film.is_empty() && asked.clips.is_empty()) {
+                if asked.quit || asked.is_empty() {
                     asked.running = false;
                     return;
                 }
@@ -271,6 +309,8 @@ struct Camera {
     handle: *mut Handle,
     render: *mut RenderContext,
     open: Option<PathBuf>,
+    /// several threads decode it
+    many: bool,
     /// the graphics card decodes the open file, or is to from the next picture on
     card: bool,
     slow: bool,
@@ -279,6 +319,8 @@ struct Camera {
     pixels: Vec<u32>,
     /// the size `pixels` was last drawn at
     drawn: [usize; 2],
+    /// the last picture didn't come in time
+    late: bool,
 }
 
 /// mpv has something to draw. Called from its threads, where only this is allowed.
@@ -292,7 +334,7 @@ impl Camera {
         if handle.is_null() {
             return None;
         }
-        let mut camera = Camera { handle, render: ptr::null_mut(), open: None, card: false, slow: false, shape: 16.0 / 9.0, pixels: Vec::new(), drawn: [0, 0] };
+        let mut camera = Camera { handle, render: ptr::null_mut(), open: None, many: false, card: false, slow: false, shape: 16.0 / 9.0, pixels: Vec::new(), drawn: [0, 0], late: false };
         for (name, value) in [
             ("vo", "libmpv"),
             ("audio", "no"),
@@ -303,7 +345,6 @@ impl Camera {
             ("keep-open", "always"),
             ("idle", "yes"),
             // small and quick rather than perfect: nobody sees the difference at this size
-            ("vd-lavc-threads", "4"),
             ("vd-lavc-skiploopfilter", "all"),
             ("vd-lavc-fast", "yes"),
             ("sws-fast", "yes"),
@@ -341,23 +382,25 @@ impl Camera {
         }
     }
 
-    fn shoot(&mut self, question: &Question, exact: bool) -> Option<Shot> {
+    /// `more`: there will be more pictures of the same file. For a single one, threads only cost time and memory.
+    fn shoot(&mut self, question: &Question, exact: bool, more: bool) -> Option<Shot> {
         // mpv has no frame past the last one; a hair before the end there always is one
         let at = question.at.max(0.0);
         let began = Instant::now();
-        let another = self.open.as_deref() != Some(&question.path);
+        let another = self.open.as_deref() != Some(&question.path) || (more && !self.many);
         let fresh = another || self.slow && !self.card;
         if fresh {
             self.open = Some(question.path.clone());
-            (self.card, self.slow) = (!another, false);
+            (self.card, self.slow, self.many) = (!another, false, more);
             let (seek, decoder) = (if exact { "yes" } else { "no" }, if self.card { "auto-copy-safe" } else { "no" });
-            let options = format!("start={at:.3},hr-seek={seek},hwdec={decoder}");
+            let options = format!("start={at:.3},hr-seek={seek},hwdec={decoder},vd-lavc-threads={}", if more { 4 } else { 1 });
             ffi::load(&question.path.to_string_lossy(), &options, |args| unsafe { ffi::mpv_command_async(self.handle, 0, args) });
         } else {
             self.command(&["seek", &format!("{at:.3}"), if exact { "absolute+exact" } else { "absolute+keyframes" }]);
         }
         if !self.wait(fresh, question.fit) {
-            self.open = None;
+            // mpv may stay at a file that it can't show anything of
+            self.close_file();
             return None;
         }
         // opening the file is slow either way
@@ -384,7 +427,7 @@ impl Camera {
     fn wait(&mut self, fresh: bool, fit: [u32; 2]) -> bool {
         let began = Instant::now();
         let mut loaded = !fresh;
-        self.drawn = [0, 0];
+        (self.drawn, self.late) = ([0, 0], false);
         while began.elapsed() < PATIENCE {
             let event = unsafe { &*ffi::mpv_wait_event(self.handle, 0.25) };
             let id = event.event_id;
@@ -409,6 +452,7 @@ impl Camera {
                 return self.drawn != [0, 0];
             }
         }
+        self.late = true;
         false
     }
 
@@ -511,5 +555,15 @@ mod tests {
         peek.stop_hover();
         ask(6.0);
         assert!(peek.desk.lock().hover.is_some());
+    }
+
+    #[test]
+    fn a_file_is_let_go_of_whatever_is_asked_next() {
+        let peek = Peek::new(&Context::default());
+        peek.desk.lock().running = true;
+        peek.let_go();
+        peek.hover(Path::new("b.mp4"), 5.0, [256, 144]);
+        assert!(matches!(next_task(&peek.desk, &None), Task::LetGo));
+        assert!(matches!(next_task(&peek.desk, &None), Task::Answer { exact: false, .. }));
     }
 }

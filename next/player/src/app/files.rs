@@ -24,6 +24,7 @@ use crate::{folder, motion, mpv, upload};
 /// What Windows' own dialog was opened for.
 pub enum Purpose {
     Open,
+    Subtitles,
     Directory,
     ClipFolder,
 }
@@ -44,6 +45,8 @@ pub enum Answer {
     /// where each was, and where it is now
     Shifted(Instant, Shift, Vec<(PathBuf, Result<PathBuf, String>)>),
     Made(PathBuf, Result<(), String>),
+    /// the file that has the subtitles for this clip
+    Subtitles(PathBuf, PathBuf),
     PresetGone(Result<(), String>),
     /// the player was to be the one that videos open with
     #[cfg(not(windows))]
@@ -117,25 +120,37 @@ pub const SOON: Duration = Duration::from_millis(300);
 
 /// Wait until the file can be moved: until everybody who had it open lets that happen. That may be mpv still closing it,
 /// or an ffmpeg that was reading its sound.
-#[cfg(windows)]
 pub fn wait_until_free(file: &Path) {
-    use std::os::windows::fs::OpenOptionsExt;
-    const DELETE: u32 = 0x1_0000;
-    const IN_USE: i32 = 32;
     let until = Instant::now() + Duration::from_secs(3);
-    let in_use = || std::fs::OpenOptions::new().access_mode(DELETE).open(file).is_err_and(|e| e.raw_os_error() == Some(IN_USE));
-    while in_use() && Instant::now() < until {
+    while !shell::is_free(file) && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Here it can be moved at any time: whoever has it open keeps it.
-#[cfg(not(windows))]
-pub fn wait_until_free(_file: &Path) {}
-
 /// The clipboard belongs to whoever sits at the computer: a player under test leaves it alone.
 pub fn clipboard(fill: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     if cfg!(feature = "robot") { Ok(()) } else { fill() }
+}
+
+/// Said of subtitles that have nothing to go with.
+const EARLY: &str = "Open A Video First";
+
+/// What several files are about: a film or a folder rather than subtitles, and those rather than whatever came with them.
+fn chief(files: &[PathBuf]) -> Option<&PathBuf> {
+    let first = |is: fn(&Path) -> bool| files.iter().find(|file| is(file));
+    first(folder::can_play).or_else(|| first(|file| !mpv::are_subtitles(file) && file.is_dir())).or_else(|| first(mpv::are_subtitles)).or(files.first())
+}
+
+/// Subtitles as DVDs have them come in two files, and mpv wants the one that says when each picture is to be seen.
+fn is_half(subtitles: &Path) -> bool {
+    subtitles.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sub"))
+}
+
+/// The other one, if there is one. Asks the disk.
+fn whole(half: PathBuf) -> PathBuf {
+    // where capitals make a difference they are the same in both
+    let index = half.with_extension(if half.extension().is_some_and(|ext| ext == "SUB") { "IDX" } else { "idx" });
+    if index.is_file() { index } else { half }
 }
 
 impl Player {
@@ -147,7 +162,8 @@ impl Player {
     /// Take up what has been answered since the last frame. Also runs while the window is minimised.
     pub(super) fn answers(&mut self, ctx: &Context) {
         match self.picker.chosen() {
-            Some((Purpose::Open, path)) => self.open(ctx, &path),
+            Some((Purpose::Open, path)) => self.take_in(ctx, path),
+            Some((Purpose::Subtitles, path)) => self.bring_subtitles(ctx, path),
             Some((Purpose::Directory, path)) => self.browse(path),
             Some((Purpose::ClipFolder, path)) => self.settings.export_folder = Some(path),
             None => {}
@@ -197,6 +213,10 @@ impl Player {
             Answer::CopiedAll(_, Err(why)) => self.regret("Copy Failed", &why),
             Answer::Recycled(when, all) => {
                 all.iter().for_each(|(path, ..)| self.folder.has_left(path));
+                for (path, ..) in all.iter().filter(|(.., result)| result.is_ok()) {
+                    self.start.gone(path);
+                    self.clips.gone(path);
+                }
                 self.look_again(ctx);
                 let (count, mut binned, mut deleted, mut failed) = (all.len(), Vec::new(), 0, None);
                 let mut unstarred = false;
@@ -217,7 +237,7 @@ impl Player {
                 }
                 // there is nothing to bring back of what is still there, or gone for good
                 self.undo_next &= !binned.is_empty();
-                let some = |n: usize, does: &str| if count == 1 { does.to_owned() } else { format!("{} {}", clips(n), does.to_lowercase()) };
+                let some = |n: usize, does: &str| if count == 1 { does.to_owned() } else { format!("{} {does}", clips(n)) };
                 match (binned.len(), failed) {
                     (0, Some(why)) if why == "Cancelled" => self.tell(why),
                     (0, Some(why)) => self.regret(NOT_RECYCLED, &why),
@@ -250,7 +270,11 @@ impl Player {
                     self.keep_library();
                 }
                 match open {
-                    Some(file) => self.open(ctx, &file),
+                    Some(file) => {
+                        self.open(ctx, &file);
+                        // it is where it was, and "Restored" says enough
+                        self.resumed = false;
+                    }
                     None => self.look_again(ctx),
                 }
                 match failed {
@@ -269,6 +293,12 @@ impl Player {
                 self.look_again(ctx);
             }
             Answer::Made(_, Err(why)) => self.regret("Folder Not Created", &why),
+            Answer::Subtitles(clip, subtitles) => {
+                // it may still be on its way
+                if self.error.is_none() && self.clip.as_ref().is_some_and(|c| c.path == clip) {
+                    self.add_subtitles(&subtitles);
+                }
+            }
             Answer::PresetGone(Ok(())) => {}
             Answer::PresetGone(Err(why)) => self.regret("Preset Not Deleted", &why),
             #[cfg(not(windows))]
@@ -294,6 +324,15 @@ impl Player {
         self.picker.video(ctx, Purpose::Open, folder);
     }
 
+    /// They are likely to lie beside the film.
+    pub(super) fn pick_subtitles(&mut self, ctx: &Context) {
+        if cfg!(feature = "robot") {
+            return self.tell("Subtitles Dialog");
+        }
+        let folder = self.clip.as_ref().and_then(|c| c.path.parent()).filter(|f| !f.as_os_str().is_empty());
+        self.picker.subtitles(ctx, Purpose::Subtitles, folder);
+    }
+
     /// Which directory the start screen shows.
     pub(super) fn pick_directory(&mut self, ctx: &Context) {
         if cfg!(feature = "robot") {
@@ -313,22 +352,47 @@ impl Player {
 
     /// Something dropped on the window: a video, a folder of them, or subtitles for the one that is open.
     pub(super) fn take_drop(&mut self, ctx: &Context) {
-        if let Some(path) = self.native.dropped().and_then(|files| files.paths.into_iter().next()) {
-            self.dropped(ctx, path);
+        if let Some(files) = self.native.dropped() {
+            self.dropped(ctx, files.paths);
         }
     }
 
-    pub(super) fn dropped(&mut self, ctx: &Context, path: PathBuf) {
+    pub(super) fn dropped(&mut self, ctx: &Context, files: Vec<PathBuf>) {
+        let Some(path) = chief(&files).cloned() else { return };
         self.panel = None;
         match self.kind_of(&path) {
-            Dropped::Folder | Dropped::Clip => self.take_in(ctx, path),
-            Dropped::Subtitles => self.add_subtitles(&path),
+            Dropped::Clip => {
+                // a film together with its subtitles
+                let mut subtitles = files.into_iter().filter(|file| mpv::are_subtitles(file)).collect::<Vec<_>>();
+                subtitles.sort_by_key(|file| is_half(file));
+                let subtitles = subtitles.into_iter().next();
+                if self.is_open(&path) && subtitles.is_some() {
+                    return subtitles.into_iter().for_each(|subtitles| self.bring_subtitles(ctx, subtitles));
+                }
+                let (half, whole) = (subtitles.clone().filter(|file| is_half(file)), subtitles.filter(|file| !is_half(file)));
+                let mut before = whole.map(|subtitles| self.hearing.add(&path, &subtitles));
+                self.take_in(ctx, path);
+                self.clip.iter_mut().for_each(|clip| clip.added = before.take().map(|before| (None, before)));
+                half.into_iter().for_each(|half| self.bring_subtitles(ctx, half));
+            }
+            Dropped::Folder | Dropped::Subtitles | Dropped::Early => self.take_in(ctx, path),
             Dropped::Else => self.tell("Not A Video"),
         }
     }
 
-    /// A file, or a folder in the place of its first video.
+    /// Subtitles for the clip that is open, in one file or two.
+    fn bring_subtitles(&mut self, ctx: &Context, path: PathBuf) {
+        let Some(clip) = self.clip.as_ref().filter(|_| is_half(&path)).map(|clip| clip.path.clone()) else { return self.add_subtitles(&path) };
+        self.ask(ctx, "Adding Subtitles", move || Answer::Subtitles(clip, whole(path)));
+    }
+
+    /// A file, or a folder in the place of its first video. Subtitles go with what is open.
     pub(super) fn take_in(&mut self, ctx: &Context, path: PathBuf) {
+        match self.kind_of(&path) {
+            Dropped::Subtitles => return self.bring_subtitles(ctx, path),
+            Dropped::Early => return self.tell(EARLY),
+            _ => {}
+        }
         if !folder::can_play(&path) && path.is_dir() {
             self.ask(ctx, "Opening", move || Answer::First(folder::first_in(&path)));
         } else {
@@ -337,9 +401,8 @@ impl Player {
     }
 
     fn kind_of(&self, path: &Path) -> Dropped {
-        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if mpv::SUBTITLES.contains(&ext.as_str()) && self.transport.now().loaded {
-            Dropped::Subtitles
+        if mpv::are_subtitles(path) {
+            if self.clip.is_some() && self.error.is_none() { Dropped::Subtitles } else { Dropped::Early }
         } else if folder::can_play(path) {
             Dropped::Clip
         } else if path.is_dir() {
@@ -351,13 +414,13 @@ impl Player {
 
     /// A file is held over the window: the whole of it takes the drop, and says what will come of it.
     pub(super) fn drop_target(&mut self, ctx: &Context, f: &Facts) {
-        let held = self.native.held().and_then(|files| files.paths.into_iter().next());
+        let held = self.native.held().map(|files| files.paths).filter(|files| !files.is_empty());
         #[cfg(feature = "robot")]
-        let held = held.or_else(|| self.robot.as_ref()?.held.clone());
+        let held = held.or_else(|| Some(vec![self.robot.as_ref()?.held.clone()?]));
         let shown = motion::fade(ctx, Id::unique("drop"), held.is_some(), 0.12, 0.12);
-        if let Some(path) = held.filter(|path| self.held.as_ref().is_none_or(|(known, _)| known != path)) {
-            let kind = self.kind_of(&path);
-            self.held = Some((path, kind));
+        if let Some(files) = held.filter(|files| self.held.as_ref().is_none_or(|(known, _)| known != files)) {
+            let kind = chief(&files).map_or(Dropped::Else, |path| self.kind_of(path));
+            self.held = Some((files, kind));
         }
         if shown <= 0.0 {
             self.held = None;
@@ -367,6 +430,7 @@ impl Player {
         let (says, taken) = match kind {
             Dropped::Clip | Dropped::Folder => ("Drop To Play", true),
             Dropped::Subtitles => ("Drop To Add Subtitles", true),
+            Dropped::Early => (EARLY, false),
             Dropped::Else => ("Not A Video", false),
         };
         // the pictures on the start screen would be read before the words
@@ -456,7 +520,7 @@ impl Player {
     }
 
     /// These are about to leave the list. The keyboard goes on from the one that takes their place.
-    fn step_aside(&mut self, files: &[PathBuf]) {
+    pub(super) fn step_aside(&mut self, files: &[PathBuf]) {
         let (list, cursor) = if self.clip.is_none() { (self.start.listed(self.settings.browsing), &mut self.start.cursor) } else { (self.clips.listed(&self.folder), &mut self.clips.cursor) };
         if let Some(at) = cursor.as_ref().filter(|at| files.contains(at)) {
             *cursor = instead(&list, at, files).map(Path::to_path_buf);
@@ -502,7 +566,7 @@ impl Player {
             return;
         }
         let Some((when, deed)) = self.deeds.0.pop() else { return };
-        self.toast = None;
+        self.hush();
         match deed {
             Deed::Recycled(all) => self.ask(ctx, "Restoring", move || {
                 let restore = |binned: Binned| {
@@ -610,7 +674,7 @@ impl Player {
     }
 
     /// Whatever is known here about a file or a folder goes along with it.
-    fn relocated(&mut self, old: &Path, new: &Path) {
+    pub(super) fn relocated(&mut self, old: &Path, new: &Path) {
         for file in self.last_cut.iter_mut().flat_map(|cut| [&mut cut.file, &mut cut.source]) {
             rebased(file, old, new).into_iter().for_each(|there| *file = there);
         }
@@ -620,6 +684,7 @@ impl Player {
         if let Some(there) = rebased(Path::new(&self.settings.last_folder), old, new) {
             self.settings.last_folder = there.to_string_lossy().into_owned();
         }
+        self.picked.renamed(old, new);
         self.clips.renamed(old, new);
         self.start.renamed(old, new);
         self.hearing.moved(old, new);
@@ -627,6 +692,8 @@ impl Player {
             rebased(&piece.source, old, new).into_iter().for_each(|there| piece.source = there);
         }
         self.watched.moved(old, new);
+        self.dialog_follows(old, new);
+        self.offers_follow(old, new);
         if self.library.moved(old, new) {
             self.keep_library();
         }
@@ -679,6 +746,8 @@ pub enum Dropped {
     Clip,
     Folder,
     Subtitles,
+    /// subtitles too, but nothing is open that they could go with
+    Early,
     Else,
 }
 
@@ -694,6 +763,29 @@ mod tests {
         assert_eq!(instead(&list, Path::new("c"), &gone(&["c", "d"])), Some(Path::new("b")));
         assert_eq!(instead(&list, Path::new("a"), &gone(&["a", "b", "c", "d"])), None);
         assert_eq!(instead(&list, Path::new("x"), &gone(&["x"])), None);
+    }
+
+    #[test]
+    fn a_film_counts_more_than_what_came_with_it() {
+        let of = |names: &[&str]| chief(&names.iter().map(PathBuf::from).collect::<Vec<_>>()).map(|file| file.display().to_string()).unwrap_or_default();
+        assert_eq!(of(&["cover.jpg", "Film.srt", "Film.mkv"]), "Film.mkv");
+        assert_eq!(of(&["Film.nfo", "readme.txt", "Film.srt"]), "Film.srt");
+        assert_eq!((of(&["Folder", "readme.txt"]), of(&[])), ("Folder".into(), String::new()));
+        let folder = std::env::temp_dir().display().to_string();
+        assert_eq!((of(&["Film.srt", &folder]), of(&["Film.srt", &folder, "Film.mkv"])), (folder.clone(), "Film.mkv".into()));
+    }
+
+    #[test]
+    fn subtitles_in_two_files_are_known_by_the_one_that_has_the_times() {
+        let dir = std::env::temp_dir().join(format!("mvp-next-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, index) in [("a.sub", "a.idx"), ("B.SUB", "B.IDX")] {
+            assert_eq!(whole(dir.join(name)), dir.join(name), "alone");
+            std::fs::write(dir.join(index), "x").unwrap();
+            assert_eq!(whole(dir.join(name)), dir.join(index));
+            assert!(is_half(Path::new(name)) && !is_half(Path::new(index)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2,20 +2,24 @@
 //! drawn by `panels`.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand};
-use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Part, Tools, MOST_PARTS};
+use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Part, MOST_PARTS};
 
 use super::jobs::{Do, Then};
+use super::menu::SAMPLED;
 use super::sound::{self, Heard};
 use super::start::MOMENT;
 use super::{Clip, Facts, Player};
+use crate::chosen::same_file;
 use crate::cinema::Show;
 use crate::features::Feature;
 use crate::folder::Entry;
 use crate::input::fresh;
 use crate::later::Later;
+use crate::library::rebased;
 use crate::panels::{
     self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, LookForm, MergeAction, MergeForm, Piece, RecodeAction,
     RecodeForm, RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
@@ -24,7 +28,7 @@ use crate::panels::{
 use crate::presets::Presets;
 use crate::transport::Now;
 use crate::trim::Trim;
-use crate::work::{self, Step};
+use crate::work::{self, Step, Swap};
 use crate::{motion, shader, shell, theme, upload};
 
 /// The part of a dialog it can be moved by, if that is wanted: down to below its title.
@@ -100,16 +104,55 @@ impl Panel {
         }
     }
 
+    /// A file, or the folder it lies in, is called something else now, and is still what this is about.
+    pub(super) fn renamed(&mut self, old: &Path, new: &Path) {
+        fn all<'a>(source: &'a mut PathBuf, file: &'a mut PathBuf, part: &'a mut Option<CutOptions>) -> Vec<&'a mut PathBuf> {
+            [source, file].into_iter().chain(part.as_mut().map(|cut| &mut cut.source)).collect()
+        }
+        let files = match self {
+            Panel::Export(form, file) => vec![&mut form.source, file],
+            Panel::After(form) => vec![&mut form.source, &mut form.exported],
+            Panel::Recode(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::Fit(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::FitAll(_, files) => files.iter_mut().collect(),
+            Panel::Share(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::Blur(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::Upscale(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::Vertical(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::Merge(form) => form.sources().collect(),
+            Panel::Volume(form, file) => vec![&mut form.source, file],
+            Panel::Look(form) => vec![&mut form.source],
+            Panel::Rename(form, Some(file)) => {
+                form.renamed(old, new);
+                vec![file]
+            }
+            _ => Vec::new(),
+        };
+        for file in files {
+            rebased(file, old, new).into_iter().for_each(|there| *file = there);
+        }
+    }
+
+    /// Whether another file in the place of this clip leaves it with nothing to be about: the tracks are others now, and so is what
+    /// lies between the marks if that file is only a `part` of it.
+    pub(super) fn ends_with(&self, clip: &Path, part: bool) -> bool {
+        match self {
+            Panel::Volume(_, file) => same_file(file, clip),
+            Panel::Export(_, file) => part && same_file(file, clip),
+            _ => part && self.part().is_some_and(|cut| same_file(&cut.source, clip)),
+        }
+    }
+
     /// What is to be watched in it: from where on, and which of the audio tracks are heard, if that isn't up to the window.
-    fn watched(&self) -> Option<(Show, f64, Option<&[usize]>)> {
+    pub(super) fn watched(&self) -> Option<(Show, f64, Option<&[usize]>)> {
         match self {
             Panel::Vertical(form, file) => {
                 let part = form.part.as_ref().map(|cut| (cut.start, cut.end));
                 // from the second mark there would be nothing to see
                 let from = part.filter(|(_, end)| form.moment > end - 0.5).map_or(form.moment, |(start, _)| start);
-                Some((Show { file: file.clone(), part, sample: false }, from, Some(&form.tracks)))
+                Some((Show { file: file.clone(), part, words: None }, from, Some(&form.tracks)))
             }
-            Panel::Look(form) => Some((Show { file: form.source.clone(), part: None, sample: true }, form.moment, None)),
+            Panel::Look(form) => Some((Show { file: form.source.clone(), part: None, words: Some(form.words.clone()) }, form.moment, None)),
             _ => None,
         }
     }
@@ -118,7 +161,7 @@ impl Panel {
         match self {
             Panel::Uploads | Panel::Shortcuts | Panel::Merge(_) => Width::Wide,
             Panel::Blur(..) | Panel::Look(_) => Width::Broad,
-            Panel::Vertical(..) => Width::Picture,
+            Panel::Vertical(form, _) => form.width(),
             _ => Width::Usual,
         }
     }
@@ -169,12 +212,39 @@ impl Player {
         if let Some(tools) = self.tools.get() {
             work::warm_up(ctx, tools, &self.encoders);
             if self.clip.as_ref().is_none_or(|c| c.path != file) {
-                let (tools, path): (Tools, PathBuf) = (tools.clone(), file.to_path_buf());
-                self.other = Other { file: path.clone(), facts: Later::default(), unheard: false };
-                self.other.facts.ask(ctx, move || panels::Facts::read(&tools, &path, &Canceller::default()));
+                self.read_other(ctx, file.to_path_buf());
             }
         }
         self.panel = Some(panel);
+    }
+
+    fn read_other(&mut self, ctx: &Context, file: PathBuf) {
+        let Some(tools) = self.tools.get().cloned() else { return };
+        self.other = Other { file: file.clone(), facts: Later::default(), unheard: false };
+        self.other.facts.ask(ctx, move || panels::Facts::read(&tools, &file, &Canceller::default()));
+    }
+
+    /// Another file has the place of a clip now, and the dialog that is open knows the one before.
+    pub(super) fn read_again(&mut self, ctx: &Context, swap: &Swap) {
+        if self.panel.is_none() {
+            return;
+        }
+        let is = |file: &Path| swap.originals.iter().chain([&swap.made.file]).any(|known| same_file(known, file));
+        if is(&self.other.file) {
+            self.read_other(ctx, self.other.file.clone());
+            self.other.unheard = true;
+        }
+        if self.others.files.iter().any(|file| is(file)) {
+            self.read_all(ctx, &self.others.files.clone());
+        }
+    }
+
+    /// What is known about a file, or is being found out, goes with it to its new name.
+    pub(super) fn dialog_follows(&mut self, old: &Path, new: &Path) {
+        self.panel.iter_mut().for_each(|panel| panel.renamed(old, new));
+        for file in [&mut self.other.file].into_iter().chain(&mut self.others.files).chain(&mut self.halted) {
+            rebased(file, old, new).into_iter().for_each(|there| *file = there);
+        }
     }
 
     /// The same for a dialog about several.
@@ -337,7 +407,7 @@ impl Player {
 
     pub(super) fn show_look(&mut self) {
         if let Some(path) = self.current().map(Path::to_path_buf) {
-            self.panel = Some(Panel::Look(LookForm::new(path, self.transport.now().position)));
+            self.panel = Some(Panel::Look(LookForm::new(path, self.transport.now().position, self.transport.mpv.words())));
         }
     }
 
@@ -373,7 +443,7 @@ impl Player {
         if fresh {
             self.cinema.set_volume(now.volume, now.muted);
         }
-        let goes_on = self.halted.as_deref() == Some(&show.file) && !show.sample;
+        let goes_on = self.halted.as_deref() == Some(&show.file) && show.words.is_none();
         self.cinema.show(Some(&show), at, goes_on, &self.settings.subtitles);
         self.cinema.listen();
     }
@@ -433,17 +503,17 @@ impl Player {
         }
         self.read_all(ctx, &files);
         // it has said how many there are, and offered this
-        self.toast = None;
+        self.hush();
         self.panel = Some(Panel::Merge(MergeForm::new(pieces, collected)));
     }
 
-    /// For the recoder: with the tracks that were heard, or would be, as loud as they are to be.
+    /// For the recoder: with the tracks that were heard, or would be. How loud they are to be is seen to as it begins.
     fn part_of(&self, piece: Piece) -> Part {
         let heard = piece.heard.or_else(|| match self.others.known(&piece.source) {
             Some(Ok(facts)) => Some(self.hearing.of(facts.info()).places),
             _ => None,
         });
-        Part { heard: heard.unwrap_or(Heard::default().places), levels: self.hearing.levels(&piece.source), range: piece.range, source: piece.source }
+        Part { heard: heard.unwrap_or(Heard::default().places), levels: Vec::new(), range: piece.range, source: piece.source }
     }
 
     pub(super) fn show_rename(&mut self, path: PathBuf) {
@@ -476,7 +546,18 @@ impl Player {
 
     /// The dark layer between a dialog and the picture. One for all dialogs, so it stays when one follows another.
     pub(super) fn dim(&mut self, ui: &mut Ui, f: &Facts) {
-        let dim = motion::fade(ui.ctx(), Id::unique("dim"), self.panel.is_some(), 0.16, 0.14);
+        // while its size, its light or the colour of its folders is being changed the start screen is there to be looked at
+        let here = self.clip.is_none() && matches!(self.panel, Some(Panel::Settings));
+        if here && f.down && f.now < self.sized {
+            self.sized = f.now + SAMPLED;
+        }
+        let looking = here && f.now < self.sized;
+        if looking {
+            // in time for it to go on while the slider is held still
+            let wait = if f.down { SAMPLED / 2.0 } else { self.sized - f.now + 0.001 };
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        let dim = motion::fade(ui.ctx(), Id::unique("dim"), self.panel.is_some() && !looking, 0.16, 0.14);
         if dim > 0.0 {
             ui.painter().rect_filled(f.window, 0.0, theme::shade(35.0 * dim));
         }
@@ -609,14 +690,15 @@ impl Player {
                 None => return false,
                 Some(FitChoice::Cancel) => {}
                 Some(FitChoice::CopyOriginal) => self.copy_file(ctx, file.clone(), Heard::default()),
-                Some(FitChoice::Fit { target_bytes, prefs }) => {
+                Some(FitChoice::Fit { target_bytes, prefs, replace }) => {
                     let fit = Step::Fit { target_bytes, prefs, heard: form.tracks.clone() };
-                    self.run_on(ctx, file.clone(), form.part.take(), vec![fit], Then::Fit);
+                    let (steps, then) = in_place(replace, file, fit, Then::Fit);
+                    self.run_on(ctx, file.clone(), form.part.take(), steps, then);
                 }
             },
             Panel::FitAll(form, files) => match panels::fit(ui, form, self.others.longest.as_ref(), &mut self.settings, encoders) {
                 None => return false,
-                Some(FitChoice::Fit { target_bytes, prefs }) => self.fit_all(ctx, std::mem::take(files), target_bytes, prefs),
+                Some(FitChoice::Fit { target_bytes, prefs, replace }) => self.fit_all(ctx, std::mem::take(files), target_bytes, prefs, replace),
                 Some(_) => {}
             },
             Panel::Share(form, file) => match panels::share(ui, form, known(&self.clip, &self.other, file), &mut self.settings) {
@@ -654,6 +736,11 @@ impl Player {
                         form.follow(ticket, form.config.clone());
                         return false;
                     }
+                    // the clip is closed for that, and opened again: the dialog has nothing more to say about it
+                    Some(BlurAction::Replace) => match form.ticket().and_then(|ticket| self.jobs.exchange_of(ticket)) {
+                        Some(what) => self.act(ctx, what),
+                        None => return false,
+                    },
                     Some(BlurAction::Stop) => {
                         form.ticket().into_iter().for_each(|ticket| self.jobs.stop(ticket));
                         return false;
@@ -663,7 +750,7 @@ impl Player {
             Panel::Upscale(form, file) => match panels::upscale(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders) {
                 None => return false,
                 Some(UpscaleAction::Cancel) => {}
-                Some(UpscaleAction::Upscale) => {
+                Some(UpscaleAction::Upscale { replace }) => {
                     let s = &self.settings;
                     let step = Step::Upscale {
                         scaler: s.upscale_filter,
@@ -672,21 +759,19 @@ impl Player {
                         hardware: s.upscale_gpu,
                         shader: shader::file(),
                     };
-                    self.run_on(ctx, file.clone(), form.part.take(), vec![step], Then::Upscale);
+                    let (steps, then) = in_place(replace, file, step, Then::Upscale);
+                    self.run_on(ctx, file.clone(), form.part.take(), steps, then);
                 }
             },
             Panel::Vertical(form, file) => match panels::vertical(ui, form, known(&self.clip, &self.other, file), &mut self.settings, encoders, &mut self.cinema) {
                 None => return false,
                 Some(VerticalAction::Cancel) => {}
-                Some(VerticalAction::Crop) => {
-                    let part = Part {
-                        source: file.clone(),
-                        range: form.part.as_ref().map(|cut| (cut.start, cut.end)),
-                        heard: form.tracks.clone(),
-                        levels: self.hearing.levels(file),
-                    };
+                Some(VerticalAction::Crop { replace }) => {
+                    let range = form.part.as_ref().map(|cut| (cut.start, cut.end));
+                    let part = Part { source: file.clone(), range, heard: form.tracks.clone(), levels: Vec::new() };
                     let step = Step::Vertical { part, at: form.at, target: form.target(), hardware: self.settings.hardware };
-                    self.run(ctx, None, vec![step], Then::Vertical);
+                    let (steps, then) = in_place(replace, file, step, Then::Vertical);
+                    self.run(ctx, None, steps, then);
                 }
             },
             Panel::Merge(form) => match panels::merge(ui, form, |file| self.others.known(file), &mut self.settings, encoders) {
@@ -757,10 +842,17 @@ impl Player {
             Panel::Settings => {
                 let missing = self.settings.features.has(Feature::Trim) && self.tools.get().is_some_and(|t| t.ffmpeg.is_none() || t.ffprobe.is_none());
                 let together = self.settings.hear_all;
-                let menu = (self.settings.menu_size, self.settings.menu_follows);
-                let chosen = panels::settings(ui, &mut self.settings, missing);
-                if (self.settings.menu_size, self.settings.menu_follows) != menu {
-                    self.sampled = ui.input(|i| i.time) + super::menu::SAMPLED;
+                let menu = (self.settings.menu_size, self.settings.menu_follows, self.settings.menu_icons);
+                let looks = |s: &crate::settings::Settings| (s.start_size, s.large_latest, s.folder_size, s.folder_color, s.transparency);
+                let start = looks(&self.settings);
+                let plain = self.native.preferences().high_contrast;
+                let chosen = panels::settings(ui, &mut self.settings, missing, plain);
+                if (self.settings.menu_size, self.settings.menu_follows, self.settings.menu_icons) != menu {
+                    (self.sampled, self.sized) = (ui.input(|i| i.time) + SAMPLED, 0.0);
+                    ctx.request_repaint();
+                }
+                if looks(&self.settings) != start {
+                    (self.sized, self.sampled) = (ui.input(|i| i.time) + SAMPLED, 0.0);
                     ctx.request_repaint();
                 }
                 if self.settings.hear_all != together {
@@ -820,8 +912,7 @@ impl Player {
         let source = cut.source.clone();
         cut.keyframes = self.keyframes_of(&source);
         if replace {
-            let steps = vec![Step::Cut(cut), Step::Replace { original: source.clone() }];
-            self.run(ctx, None, steps, Then::Replace(source));
+            self.run(ctx, None, vec![Step::Cut(cut), Step::Replace { original: source, part: true }], Then::Replace);
         } else {
             let heard = self.heard_now();
             self.run(ctx, None, vec![Step::Cut(cut)], Then::Cut { source, trim, copy: false, heard });
@@ -837,19 +928,24 @@ impl Player {
     }
 
     /// One after the other, each with the tracks that would be heard of it.
-    fn fit_all(&mut self, ctx: &Context, files: Vec<PathBuf>, target_bytes: u64, prefs: recoder::FitPrefs) {
+    fn fit_all(&mut self, ctx: &Context, files: Vec<PathBuf>, target_bytes: u64, prefs: recoder::FitPrefs, replace: bool) {
         let facts = self.others.facts.get().cloned().unwrap_or_default();
         let heard = |i: usize| facts.get(i).and_then(|f| f.as_ref().ok()).map_or(Heard::default().places, |f| self.hearing.of(f.info()).places);
         let steps: Vec<_> = (0..files.len()).map(|i| Step::Fit { target_bytes, prefs, heard: heard(i) }).collect();
-        self.run_all(ctx, files.into_iter().zip(steps).collect());
+        self.run_all(ctx, files.into_iter().zip(steps).collect(), replace);
     }
 
     fn recode(&mut self, ctx: &Context, file: PathBuf, replace: bool) {
         let s = &self.settings;
         let step = Step::Convert { codec: s.codec, quality: s.quality, hardware: s.hardware, heard: None, replace };
-        let then = if replace { Then::Replace(file.clone()) } else { Then::Recode };
+        let then = if replace { Then::Replace } else { Then::Recode };
         self.run(ctx, Some(file), vec![step], then);
     }
+}
+
+/// What makes a file of a clip, and what is said of it. `replace`: it goes on to take the clip's place.
+fn in_place(replace: bool, clip: &Path, step: Step, then: Then) -> (Vec<Step>, Then) {
+    if replace { (vec![step, Step::Replace { original: clip.to_path_buf(), part: false }], Then::Replace) } else { (vec![step], then) }
 }
 
 /// How far the dialog has just been pulled by its title. Asked before the rest of it is drawn, so whatever lies on it comes first.
@@ -861,4 +957,45 @@ fn handle(ui: &mut Ui, id: Id) -> Vec2 {
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
     response.drag_delta()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::native_path;
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_dialog_stays_with_its_clip() {
+        let [old, new, other] = ["C:\\Clips\\Ace.mkv", "C:\\Clips\\Ace.mp4", "C:\\Clips\\Other.mkv"].map(native_path);
+        let part = Some(panels::quick_cut(&old, 1.0, 2.0, &Settings::default()));
+        let mut panel = Panel::Fit(FitForm::new(old.clone(), None).of(part), old.clone());
+        panel.renamed(&other, &new);
+        assert!(matches!(&panel, Panel::Fit(form, file) if *file == old && form.source == old));
+        panel.renamed(&old, &new);
+        assert!(matches!(&panel, Panel::Fit(form, file) if [file, &form.source, &form.part.as_ref().unwrap().source] == [&new; 3]));
+        let mut panel = Panel::Merge(MergeForm::new([&old, &other, &old].map(|file| file.clone().into()).to_vec(), true));
+        panel.renamed(&old, &new);
+        let Panel::Merge(form) = &panel else { unreachable!() };
+        assert_eq!(form.pieces().into_iter().map(|piece| piece.source).collect::<Vec<_>>(), [new.clone(), other, new.clone()]);
+        // the name that is being typed goes on, and the kind of file it is for is the new one's
+        let mut form = RenameForm::new(&old);
+        *form.name() = "Best".into();
+        let mut panel = Panel::Rename(form, Some(old.clone()));
+        panel.renamed(&old, &new);
+        assert!(matches!(&panel, Panel::Rename(form, Some(file)) if *file == new && form.target() == new.with_file_name("Best.mp4")));
+    }
+
+    #[test]
+    fn a_dialog_about_what_is_gone_goes_as_well() {
+        let (clip, other) = (Path::new("a.mp4"), Path::new("b.mp4"));
+        let part = || Some(panels::quick_cut(clip, 1.0, 2.0, &Settings::default()));
+        let all = Panel::Recode(RecodeForm::new(clip.into()), clip.into());
+        let some = Panel::Recode(RecodeForm::new(clip.into()).of(part()), clip.into());
+        assert!(!all.ends_with(clip, true) && !some.ends_with(clip, false) && !some.ends_with(other, true) && some.ends_with(clip, true));
+        let export = Panel::Export(ExportForm::new(clip.into(), 1.0, 2.0), clip.into());
+        assert!(export.ends_with(clip, true) && !export.ends_with(clip, false));
+        let volume = Panel::Volume(VolumeForm::new(clip.into(), Vec::new(), &[], &[]), clip.into());
+        assert!(volume.ends_with(clip, false) && !volume.ends_with(other, false));
+    }
 }

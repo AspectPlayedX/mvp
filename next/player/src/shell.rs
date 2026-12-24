@@ -106,10 +106,27 @@ pub fn move_into(file: &Path, dir: &Path) -> Result<PathBuf, String> {
     move_to(file, &to).map(|()| to)
 }
 
+/// Whether everybody who has this file open lets it be moved.
+pub fn is_free(file: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x1_0000;
+    const IN_USE: i32 = 32;
+    !std::fs::OpenOptions::new().access_mode(DELETE).open(file).is_err_and(|e| e.raw_os_error() == Some(IN_USE))
+}
+
 /// Never over another file. On another disk it is whole before it gets its name, and only then does the original go.
 pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
+    if bring_to(from, to)? {
+        // both are there, which is better than neither
+        return std::fs::remove_file(from).map_err(|_| "Copied, Original In Use".into());
+    }
+    Ok(())
+}
+
+/// The same, but on another disk the original stays. Returns whether it did.
+pub fn bring_to(from: &Path, to: &Path) -> Result<bool, String> {
     let within = |from: &Path, to: &Path| unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVEFILE_WRITE_THROUGH) };
-    let Err(why) = within(from, to) else { return Ok(()) };
+    let Err(why) = within(from, to) else { return Ok(false) };
     if why.code() != ERROR_NOT_SAME_DEVICE.to_hresult() {
         return Err(reason(why.code()));
     }
@@ -126,8 +143,7 @@ pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&half);
         return Err(why);
     }
-    // both are there, which is better than neither
-    std::fs::remove_file(from).map_err(|_| "Copied, Original In Use".into())
+    Ok(true)
 }
 
 /// COM on this thread, for as long as it is held.

@@ -23,12 +23,16 @@ use crate::motion;
 const LOW: f32 = 14.0;
 pub const HIGH: f32 = 26.0;
 const FLOOR: f32 = 3.0;
+/// The shadow around it on the picture: how far out, and how dark.
+const LIFTED: [(f32, f32); 5] = [(1.0, 42.0), (2.0, 26.0), (3.0, 17.0), (4.5, 10.0), (6.0, 5.0)];
 /// A clip longer than `LONG` seconds shows `SPAN` of them while trimming, or a cut of ten seconds would be a sliver.
 /// A line below the strip then stands for the whole clip.
 pub const LONG: f64 = 180.0;
 const SPAN: f64 = 120.0;
 const HANDLE: f32 = 12.0;
 const RAIL: f32 = 3.0;
+/// How round the frame of the cut is on its inside.
+const INNER: f32 = 3.0;
 /// No more small pictures than this along the timeline, however wide the window is.
 const MOST_CELLS: usize = 40;
 
@@ -105,6 +109,14 @@ pub struct Timeline {
     was_trimming: bool,
     /// the last ridge drawn: from, to, how many columns
     drawn: Option<([f64; 2], usize, Vec<f32>)>,
+    /// and the shadow around it, for as long as that is the same
+    lifted: Option<Lifted>,
+}
+
+/// The shadow around the ridge, and what it was made for: where it lies, how tall and how dark it is, and the heights.
+struct Lifted {
+    by: ([f32; 5], Vec<f32>),
+    shapes: Vec<Shape>,
 }
 
 /// Between times and places.
@@ -389,6 +401,8 @@ impl Timeline {
                     self.drawn = Some((key.0, count, ridge.columns(scale.from, scale.to, count)));
                 }
                 let heights = &self.drawn.as_ref().expect("just made").2;
+                // over the pictures of the strip it has a dark ground already
+                lift_ridge(&mut self.lifted, p, scale.x, foot, heights, (tall - FLOOR) * rise, 1.0 - open);
                 paint_ridge(p, scale.x, foot, heights, (tall - FLOOR) * rise, head, [played, ahead], 7.0 * open);
                 foot - lerp(FLOOR..=tall, rise)
             }
@@ -399,6 +413,9 @@ impl Timeline {
                 // under the pictures it would say nothing
                 let mut p = p.clone();
                 p.multiply_opacity(1.0 - open);
+                for (out, dark) in LIFTED {
+                    p.rect_filled(line.expand(out), thick / 2.0 + out, theme::shade(dark));
+                }
                 p.rect_filled(line, thick / 2.0, ahead);
                 p.rect_filled(line.with_max_x(head.clamp(line.left(), line.right())), thick / 2.0, played);
                 if grown > 0.01 && open == 0.0 {
@@ -409,8 +426,8 @@ impl Timeline {
         };
 
         // where it was taken from, unless a long clip has moved on from there
-        if let Some(x) = self.held.map(|_| snapped(scale.x(self.origin))).filter(|x| scale.x.contains(*x)) {
-            p.rect_filled(Rect::from_x_y_ranges(x..=x + px, top..=foot), 0.0, theme::veil(50.0));
+        if let Some(x) = self.held.map(|_| snapped(scale.x(self.origin))).filter(|x| scale.x.contains(*x) && !on_playhead(view, place, scale, *x)) {
+            hair(p, x, Rangef::new(top, foot), px, 50.0);
         }
         if let Some(trim) = &view.trim {
             let mut faint = p.clone();
@@ -504,7 +521,9 @@ impl Timeline {
         let held = self.held.is_some();
         if !held {
             let tick = if on_line { Rangef::point(place.whole.center().y).expand(6.0) } else { Rangef::new(top, foot) };
-            p.rect_filled(Rect::from_x_y_ranges(x..=x + px, tick), 0.0, theme::veil(70.0));
+            if on_line || !on_playhead(view, place, scale, x) {
+                hair(p, x, tick, px, 70.0);
+            }
         }
 
         let window = ctx.content_rect();
@@ -587,6 +606,69 @@ fn paint_ridge(p: &Painter, x: Rangef, foot: f32, heights: &[f32], tall: f32, he
     p.add(Shape::Band(BandShape::filled((at - 1..heights.len()).map(point).collect(), ahead)));
 }
 
+/// A soft shadow close around the ridge, for it to stand out from any picture.
+fn lift_ridge(last: &mut Option<Lifted>, p: &Painter, x: Rangef, foot: f32, heights: &[f32], tall: f32, alpha: f32) {
+    if heights.len() < 4 || alpha <= 0.0 {
+        return;
+    }
+    let by = [x.min, x.max, foot, tall, alpha];
+    if last.as_ref().is_none_or(|last| last.by.0 != by || last.by.1 != heights) {
+        *last = Some(Lifted { by: (by, heights.to_vec()), shapes: around_ridge(x, foot, heights, tall, alpha) });
+    }
+    p.extend(last.iter().flat_map(|last| last.shapes.iter().cloned()));
+}
+
+fn around_ridge(x: Rangef, foot: f32, heights: &[f32], tall: f32, alpha: f32) -> Vec<Shape> {
+    let step = x.span() / heights.len() as f32;
+    LIFTED.into_iter().map(|(out, dark)| {
+        // round every point of it, and so round the peaks as well
+        let near = (out / step) as usize;
+        let around: Vec<f32> = (0..=near).map(|k| (out * out - (k as f32 * step).powi(2)).max(0.0).sqrt()).collect();
+        let top = |i: usize| {
+            let nearby = i.saturating_sub(near)..(i + near + 1).min(heights.len());
+            nearby.map(|j| heights[j] * tall + around[i.abs_diff(j)]).fold(0.0, f32::max)
+        };
+        let mut points: Vec<Pos2> = (0..heights.len()).map(|i| pos2(x.min + (i as f32 + 0.5) * step, foot - FLOOR - top(i))).collect();
+        points.insert(0, pos2(x.min - out, points[0].y));
+        points.push(pos2(x.max + out, points[points.len() - 1].y));
+        let points = fewer(&points).into_iter().map(|at| BandPoint::new(at.x, at.y..=foot + out)).collect();
+        Shape::Band(BandShape::filled(points, theme::shade(dark * alpha)))
+    }).collect()
+}
+
+/// Those of the points that a line needs to pass all of them by no more than a tenth of a point.
+fn fewer(points: &[Pos2]) -> Vec<Pos2> {
+    const OFF: f32 = 0.1;
+    let mut kept: Vec<Pos2> = points.first().into_iter().copied().collect();
+    // how steep it may be from the last one kept
+    let (mut least, mut most) = (f32::NEG_INFINITY, f32::INFINITY);
+    for pair in points.windows(2) {
+        let (before, at) = (pair[0], pair[1]);
+        let steep = |from: Pos2, off: f32| (at.y - from.y + off) / (at.x - from.x);
+        let from = kept[kept.len() - 1];
+        if (least..=most).contains(&steep(from, 0.0)) {
+            (least, most) = (least.max(steep(from, -OFF)), most.min(steep(from, OFF)));
+        } else {
+            kept.push(before);
+            (least, most) = (steep(before, -OFF), steep(before, OFF));
+        }
+    }
+    kept.extend(points.last().filter(|_| points.len() > 1));
+    kept
+}
+
+/// Whether a line there would lie on the playhead, or on the knob of a plain timeline.
+fn on_playhead(view: &View, place: &Place, scale: &Scale, x: f32) -> bool {
+    let reach = if view.ridge.is_some() || place.open > 0.0 { 2.0 } else { 7.0 };
+    (x - scale.x(view.now.position)).abs() <= reach
+}
+
+/// A line one pixel wide, with a dark one on either side for bright pictures.
+fn hair(p: &Painter, x: f32, y: Rangef, px: f32, strength: f32) {
+    p.rect_filled(Rect::from_x_y_ranges(x - px..=x + 2.0 * px, y), 0.0, theme::shade(45.0));
+    p.rect_filled(Rect::from_x_y_ranges(x..=x + px, y), 0.0, theme::veil(strength));
+}
+
 /// Everything outside the cut darker, and a yellow frame around it.
 fn paint_cut(p: &Painter, strip: Rect, scale: &Scale, trim: &Trim, lead_in: Option<f64>, px: f32) {
     let inside = strip.x_range();
@@ -632,15 +714,20 @@ fn paint_cut(p: &Painter, strip: Rect, scale: &Scale, trim: &Trim, lead_in: Opti
     let left = start - thick(far_left, open_left);
     let right = end + thick(far_right, open_right);
     let outline = Rect::from_x_y_ranges(left..=right, strip.top() - RAIL..=strip.bottom() + RAIL);
-    let round = |far: bool, open: bool| if far { 0 } else if open { 1 } else { 6 };
+    // the strip's own corners, and the rail around them
+    let round = |far: bool, open: bool| if far { 0 } else if open { 1 } else { 9 };
     let (l, r) = (round(far_left, open_left), round(far_right, open_right));
     let corners = CornerRadius { nw: l, sw: l, ne: r, se: r };
     p.rect_stroke(outline, corners, Stroke::new(px, theme::shade(50.0)), StrokeKind::Outside);
     if end - start >= 4.0 {
         // yellow on a bright picture has no edge of its own
-        p.rect_stroke(Rect::from_x_y_ranges(start..=end, strip.y_range()), 0.0, Stroke::new(px, theme::shade(60.0)), StrokeKind::Inside);
+        p.rect_stroke(Rect::from_x_y_ranges(start..=end, strip.y_range()), INNER, Stroke::new(px, theme::shade(60.0)), StrokeKind::Inside);
     }
-    rails(p, start, end, MARKER);
+    if far_left || far_right {
+        rails(p, start, end, MARKER);
+    } else {
+        p.rect_stroke(Rect::from_x_y_ranges(start..=end, strip.y_range()), INNER.min((end - start) / 2.0), Stroke::new(RAIL, MARKER), StrokeKind::Outside);
+    }
     let side = |from: f32, to: f32, corners: CornerRadius| {
         let rect = Rect::from_x_y_ranges(from..=to, outline.y_range());
         p.rect_filled(rect, corners, MARKER);
@@ -670,6 +757,9 @@ fn paint_whole(ui: &Ui, view: &View, place: &Place, whole: &Scale, [from, to]: [
         Rangef::new(middle - half, middle + half)
     };
     let thick = lerp(2.0..=4.0, grown);
+    for (out, dark) in LIFTED {
+        p.rect_filled(line(whole.x, thick).expand(out), thick / 2.0 + out, theme::shade(dark));
+    }
     p.rect_filled(line(whole.x, thick), thick / 2.0, theme::veil(24.0));
     if let Some(trim) = &view.trim {
         p.rect_filled(line(span(trim.start, trim.end, 2.0), thick), thick / 2.0, MARKER);
@@ -705,6 +795,47 @@ fn time_pill(p: &Painter, ctx: &Context, center: Pos2, time: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_fewer_points_looks_the_same() {
+        assert!(fewer(&[]).is_empty());
+        assert_eq!(fewer(&[Pos2::ZERO]), [Pos2::ZERO]);
+        // level, a steep rise, a round top and something jagged
+        let y = |i: usize| match i {
+            0..100 => 3.0,
+            100..104 => 3.0 + 5.0 * (i - 99) as f32,
+            104..300 => 23.0 - ((i as f32 - 200.0) / 30.0).powi(2),
+            _ => (i * 7919 % 23) as f32,
+        };
+        let points: Vec<Pos2> = (0..400).map(|i| pos2(i as f32, y(i))).collect();
+        let kept = fewer(&points);
+        assert_eq!((kept[0], kept[kept.len() - 1]), (points[0], points[399]));
+        assert!(kept.iter().filter(|at| at.x < 300.0).count() < 45, "{}", kept.len());
+        for at in &points {
+            let i = kept.partition_point(|kept| kept.x < at.x);
+            let (a, b) = (kept[i.max(1) - 1], kept[i.max(1)]);
+            let passes = lerp(a.y..=b.y, (at.x - a.x) / (b.x - a.x));
+            assert!((passes - at.y).abs() < 0.101, "{at:?}: {passes}");
+        }
+    }
+
+    #[test]
+    fn the_shadow_around_the_ridge_is_made_once() {
+        let (ctx, mut last) = (Context::default(), None);
+        ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+            let mut made = |tall: f32| {
+                lift_ridge(&mut last, ui.painter(), Rangef::new(10.0, 210.0), 90.0, &[0.2, 0.9, 0.1, 0.4, 0.4], tall, 1.0);
+                let Shape::Band(band) = &last.as_ref().unwrap().shapes[4] else { panic!("a band") };
+                (band.points.as_ptr(), band.points.iter().map(|at| at.y.min).fold(f32::MAX, f32::min))
+            };
+            let (first, again, taller) = (made(10.0), made(10.0), made(20.0));
+            assert_eq!(first, again);
+            // the highest column, and the shadow as far beyond it as it goes
+            assert!((first.1 - (90.0 - FLOOR - 9.0 - 6.0)).abs() < 0.2 && (taller.1 - (90.0 - FLOOR - 18.0 - 6.0)).abs() < 0.2, "{first:?} {taller:?}");
+        })
+        .textures_delta
+        .clear();
+    }
 
     #[test]
     fn the_nearer_marker_is_caught() {

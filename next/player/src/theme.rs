@@ -1,9 +1,12 @@
 //! The look of everything that isn't the picture. A dark cutting room: panels are dark glass lit by the clip behind
 //! them, and nothing has a colour of its own except the yellow that marks the cut.
 
+use std::f32::consts::TAU;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use eframe::egui::epaint::shape_transform::adjust_colors;
+use eframe::egui::epaint::{ClippedShape, TextShape};
 use eframe::egui::epaint::text::{FontData, FontDefinitions, FontInsert, FontPriority, InsertFontFamily};
 #[cfg(windows)]
 use eframe::egui::epaint::text::{FontTweak, VariationCoords};
@@ -22,11 +25,13 @@ pub const DIALOG: Color32 = Color32::from_rgb(23, 24, 27);
 pub const RAISED: Color32 = Color32::from_rgb(29, 30, 34);
 pub const T1: Color32 = Color32::from_rgb(237, 238, 240);
 pub const T2: Color32 = Color32::from_rgb(184, 188, 195);
+/// For the page of the start screen.
+pub const QUIET: Color32 = Color32::from_rgb(150, 154, 161);
 /// Hints and what can't be used now. Too dark for menus over a bright picture.
 pub const T3: Color32 = Color32::from_rgb(138, 142, 149);
 /// Text on something light or yellow.
 pub const INK: Color32 = Color32::from_rgb(17, 18, 21);
-/// The cut, and nothing else.
+/// The cut, and the player's own mark.
 pub const MARKER: Color32 = Color32::from_rgb(248, 209, 79);
 pub const WARN: Color32 = Color32::from_rgb(242, 165, 107);
 pub const ERROR: Color32 = Color32::from_rgb(245, 139, 136);
@@ -37,6 +42,8 @@ pub const GLASS: Color32 = Color32::from_rgba_premultiplied(20, 21, 24, 218);
 /// Tells `Scene::glaze` which frames are glass: a width of line that nothing else has.
 /// On the grid of 1/32 point that egui lays things out on.
 pub const GLASS_EDGE: f32 = 1.0 + 1.0 / 32.0;
+/// The same for glass that lies over other glass: lists in dialogs, and tooltips. It is darker, and set off by that.
+pub const DEEP_EDGE: f32 = 1.0 + 2.0 / 32.0;
 
 /// White laid over whatever is behind: the one way a surface gets lighter, so glass and solid work alike.
 pub fn veil(percent: f32) -> Color32 {
@@ -162,7 +169,7 @@ pub fn install(ctx: &Context) {
         v.extreme_bg_color = shade(35.0);
         v.window_stroke = Stroke::new(1.0, veil(12.0));
         v.window_shadow = egui::Shadow::NONE;
-        v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: shade(40.0) };
+        v.popup_shadow = egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: shade(45.0) };
         v.window_corner_radius = CornerRadius::same(14);
         v.menu_corner_radius = CornerRadius::same(6);
         v.hyperlink_color = T1;
@@ -193,24 +200,172 @@ pub fn install(ctx: &Context) {
     });
 }
 
-/// What dialogs are made of, or whatever floats nearer: menus, toasts and strips.
+fn glass_id() -> Id {
+    Id::unique("glass")
+}
+
+/// Whether what floats is glass, for what egui frames by itself, which is nothing but tooltips, and for lists in dialogs.
+pub fn set_glass(ctx: &Context, glass: bool) {
+    if ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(glass_id(), !glass), glass)) == glass {
+        return;
+    }
+    let frame = pane(glass, Pane::Deep);
+    ctx.all_styles_mut(|style| {
+        style.visuals.window_fill = frame.fill;
+        style.visuals.window_stroke = frame.stroke;
+        style.visuals.popup_shadow = frame.shadow;
+    });
+}
+
+/// What dialogs are made of, or whatever floats nearer: menus, toasts and strips, and then what lies over those.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pane {
     Dialog,
     Raised,
+    Deep,
 }
 
 pub fn pane(glass: bool, pane: Pane) -> Frame {
     let (solid, radius, shadow) = match pane {
         Pane::Dialog => (DIALOG, 14, egui::Shadow { offset: [0, 16], blur: 48, spread: 0, color: shade(60.0) }),
-        Pane::Raised => (RAISED, 10, egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: shade(45.0) }),
+        Pane::Raised | Pane::Deep => (RAISED, 10, egui::Shadow { offset: [0, 8], blur: 26, spread: 0, color: shade(45.0) }),
     };
-    let (fill, edge) = if glass { (GLASS, Stroke::new(GLASS_EDGE, veil(12.0))) } else { (solid, Stroke::new(1.0, veil(10.0))) };
+    let edge = if pane == Pane::Deep { DEEP_EDGE } else { GLASS_EDGE };
+    let (fill, edge) = if glass { (GLASS, Stroke::new(edge, veil(12.0))) } else { (solid, Stroke::new(1.0, veil(10.0))) };
     Frame::new().fill(fill).stroke(edge).corner_radius(radius).shadow(shadow)
 }
 
-/// The dark fade behind the title and the controls where there is no glass: dark enough for the text on it to be read over
-/// a white picture, T1 on top, T2 below as well. A straight slope would show where it ends.
+/// The shadow around what lies straight on the picture: how far out each ring of copies is, how many there are, and how
+/// dark one is.
+const LIFTED: [(f32, u32, f32); 4] = [(1.0, 6, 0.306), (2.0, 7, 0.18), (3.5, 8, 0.096), (5.5, 9, 0.046)];
+
+/// What was drawn over the picture in the last frame, each with its shadow. Nearly all of it is the same in the next one,
+/// and making the shadows takes longer than everything else in the row.
+struct Lifted {
+    /// what else they depend on: the opacity, the part of the window, the size of a pixel and of the texture with the letters
+    by: (f32, Rect, f32, [usize; 2]),
+    all: Vec<(ClippedShape, Vec<Shape>)>,
+}
+
+/// How many pieces of text in it can be cut off, each at a place of its own: a name that fades out is nine of them.
+const PIECES: usize = 24;
+
+/// Draw something straight on the picture, with a soft shadow close around everything in it: white has to be seen on snow
+/// as well.
+pub fn lifted<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let under: Vec<_> = (0..=PIECES).map(|_| ui.painter().add(Shape::Noop)).collect();
+    let (layer, clip, opacity) = (ui.layer_id(), ui.clip_rect(), ui.opacity());
+    let result = add(ui);
+    let (ctx, id) = (ui.ctx(), Id::unique(("lifted", name)));
+    let drawn: Vec<ClippedShape> = ctx.graphics_mut(|g| g.entry(layer).all_entries().skip(under[PIECES].0 + 1).cloned().collect());
+    let by = (opacity, clip, ctx.pixels_per_point(), ctx.fonts(|fonts| fonts.font_image_resolution()));
+    let before = ctx.data_mut(|d| d.remove_temp::<Option<Arc<Lifted>>>(id)).flatten().filter(|before| before.by == by);
+    let mut before = before.and_then(Arc::into_inner).map(|before| before.all).unwrap_or_default().into_iter();
+    // the shadow of text that is cut off ends where that does, but for what lies above and below it
+    let within = |drawn: &ClippedShape| match drawn.shape {
+        Shape::Text(ref text) if drawn.clip_rect != clip => {
+            let part = drawn.clip_rect.expand2(vec2(0.0, 7.0));
+            let begins = text.pos.x > part.left() - 0.5;
+            part.with_min_x(part.left() - if begins { 7.0 } else { 0.0 }).intersect(clip)
+        }
+        _ => clip,
+    };
+    let shadow = |drawn: &ClippedShape| {
+        let shape = Shape::Vec(shadows(std::slice::from_ref(&drawn.shape), opacity));
+        let made = ctx.tessellate(vec![ClippedShape::new(within(drawn), shape)], by.2);
+        let meshes = made.into_iter().filter_map(|made| if let egui::epaint::Primitive::Mesh(mesh) = made.primitive { Some(Shape::mesh(mesh)) } else { None });
+        meshes.collect()
+    };
+    let all: Vec<_> = drawn.into_iter().map(|shape| match before.next() {
+        Some((same, made)) if same == shape => (shape, made),
+        _ => {
+            let made = shadow(&shape);
+            (shape, made)
+        }
+    }).collect();
+    let mut pieces: Vec<(Rect, Vec<Shape>)> = vec![(clip, Vec::new())];
+    for (drawn, made) in &all {
+        let within = within(drawn);
+        match pieces.iter().position(|piece| piece.0 == within) {
+            Some(i) => pieces[i].1.extend(made.iter().cloned()),
+            None => pieces.push((within, made.clone())),
+        }
+    }
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for (place, (within, made)) in under.into_iter().zip(pieces) {
+            list.set(place, within, Shape::Vec(made));
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(id, Some(Arc::new(Lifted { by, all }))));
+    result
+}
+
+/// `opacity` is what all of it was drawn with, and is in its colours.
+fn shadows(drawn: &[Shape], opacity: f32) -> Vec<Shape> {
+    if opacity <= 0.0 {
+        return Vec::new();
+    }
+    // so many copies on top of each other are dark even when each is faint: they would outlast what fades away over them
+    let through: f32 = LIFTED.iter().map(|(_, count, dark)| *count as f32 * (1.0 - dark).ln()).sum();
+    let power = (1.0 - (1.0 - through.exp()) * opacity).ln() / through;
+    let mut all = Vec::with_capacity(drawn.len() * LIFTED.iter().map(|ring| ring.1 as usize).sum::<usize>());
+    for shape in drawn {
+        let own = match shape {
+            Shape::Noop => continue,
+            // the light on the edge of a button, which has a shadow itself
+            Shape::Path(edge) if matches!(edge.stroke.color, egui::epaint::ColorMode::UV(_)) => continue,
+            // a veil, the ground of a button under the pointer: it lightens, and has an edge for where that can't be seen
+            Shape::Rect(ground) if f32::from(ground.fill.a()) < 0.3 * 255.0 * opacity && ground.fill.r() == ground.fill.a() && ground.stroke.is_empty() => {
+                let edge = Stroke::new(1.0, Color32::from_black_alpha(ground.fill.a().saturating_mul(3)));
+                if ground.fill.a() > 0 {
+                    all.push(Shape::rect_stroke(ground.rect, ground.corner_radius, edge, StrokeKind::Outside));
+                }
+                continue;
+            }
+            Shape::Text(text) => f32::from(text_alpha(text)),
+            _ => 0.0,
+        };
+        for (out, count, dark) in LIFTED {
+            let dark = (1.0 - (1.0 - dark).powf(power)) / opacity;
+            let mut copy = shape.clone();
+            if let Shape::Text(text) = &mut copy {
+                // its colours are in every letter, and those are shared
+                text.override_text_color = Some(Color32::from_black_alpha((own * dark).round() as u8));
+                // what is selected has its light ground in there too, and that would stay light
+                if text.galley.rows.iter().any(|row| row.visuals.mesh.vertices.len() > row.visuals.glyph_vertex_range.len()) {
+                    for row in &mut Arc::make_mut(&mut text.galley).rows {
+                        let seen = &mut Arc::make_mut(&mut row.row).visuals;
+                        let letters = seen.glyph_vertex_range.clone();
+                        seen.mesh.vertices.iter_mut().enumerate().filter(|(i, _)| !letters.contains(i)).for_each(|(_, vertex)| vertex.color = Color32::TRANSPARENT);
+                    }
+                }
+            } else {
+                adjust_colors(&mut copy, move |color| *color = Color32::from_black_alpha((f32::from(color.a()) * dark).round() as u8));
+            }
+            all.extend((0..count).map(|i| {
+                let mut copy = copy.clone();
+                let by = out * Vec2::angled(TAU * i as f32 / count as f32);
+                match &mut copy {
+                    // egui would make letters of its own for each
+                    Shape::Text(text) => text.pos += by,
+                    copy => copy.translate(by),
+                }
+                copy
+            }));
+        }
+    }
+    all
+}
+
+/// How opaque a text was drawn.
+fn text_alpha(text: &TextShape) -> u8 {
+    let letters = || text.galley.rows.iter().flat_map(|row| &row.visuals.mesh.vertices).map(|vertex| vertex.color.a()).max();
+    text.override_text_color.map_or_else(|| letters().unwrap_or(0), |color| color.a())
+}
+
+/// The dark fade behind the title and behind the controls, for whoever needs more contrast: dark enough for the text on it
+/// to be read over a white picture, T1 on top, T2 below as well. A straight slope would show where it ends.
 pub fn fade(p: &Painter, rect: Rect, at_top: bool, alpha: f32) {
     const STEPS: u32 = 12;
     let most = if at_top { 62.0 } else { 78.0 };
@@ -221,6 +376,30 @@ pub fn fade(p: &Painter, rect: Rect, at_top: bool, alpha: f32) {
         // full strength is reached before the edge, as far in as there is text
         let d = (t / 0.8).min(1.0);
         let color = shade(most * d * d * (3.0 - 2.0 * d) * alpha);
+        mesh.colored_vertex(pos2(rect.left(), y), color);
+        mesh.colored_vertex(pos2(rect.right(), y), color);
+        if i > 0 {
+            let n = 2 * i;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
+        }
+    }
+    p.add(mesh);
+}
+
+/// The start screen's ground, over what is there already: all of it down to `from`, then less and less, and nothing from
+/// `to` on.
+pub fn ground(p: &Painter, rect: Rect, from: f32, to: f32) {
+    if from >= rect.bottom() {
+        p.rect_filled(rect, 0.0, PAGE);
+        return;
+    }
+    const STEPS: u32 = 8;
+    p.rect_filled(rect.with_max_y(from), 0.0, PAGE);
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let (y, color) = (egui::lerp(from..=to, t), PAGE.gamma_multiply(1.0 - t * t * (3.0 - 2.0 * t)));
         mesh.colored_vertex(pos2(rect.left(), y), color);
         mesh.colored_vertex(pos2(rect.right(), y), color);
         if i > 0 {
@@ -245,6 +424,11 @@ pub fn figures(p: &Painter, at: Pos2, string: &str, font: &FontId, color: Color3
     x - at.x
 }
 
+/// How wide a line is.
+pub fn wide(p: &Painter, string: &str, font: &FontId) -> f32 {
+    p.layout_no_wrap(string.to_owned(), font.clone(), T1).size().x
+}
+
 pub fn figures_width(p: &Painter, string: &str, font: &FontId) -> f32 {
     let mut sum = 0.0;
     each_figure(p, string, font, T1, |_, _, width| sum += width);
@@ -254,7 +438,14 @@ pub fn figures_width(p: &Painter, string: &str, font: &FontId) -> f32 {
 fn each_figure(p: &Painter, string: &str, font: &FontId, color: Color32, mut each: impl FnMut(Arc<egui::Galley>, f32, f32)) {
     let ppp = p.pixels_per_point();
     let snap = |w: f32| (w * ppp).round() / ppp;
-    let cell = snap(p.fonts_mut(|f| ('0'..='9').map(|c| f.glyph_width(font, c)).fold(0.0, f32::max)));
+    // the same for every number in a font, and slow to find out
+    let id = Id::unique(("figures", font, ppp.to_bits()));
+    let known = p.ctx().data(|d| d.get_temp::<f32>(id));
+    let cell = known.unwrap_or_else(|| {
+        let cell = snap(p.fonts_mut(|f| ('0'..='9').map(|c| f.glyph_width(font, c)).fold(0.0, f32::max)));
+        p.ctx().data_mut(|d| d.insert_temp(id, cell));
+        cell
+    });
     let mut run = String::new();
     let plain = |run: &mut String, each: &mut dyn FnMut(Arc<egui::Galley>, f32, f32)| {
         if !run.is_empty() {
@@ -294,18 +485,18 @@ fn beside_large(p: &Painter, y: f32, scale: f32) -> f32 {
 }
 
 /// A file's name: what doesn't fit goes from its middle, for clips differ at the end.
-pub fn name_text(p: &Painter, rect: Rect, name: &str, font: FontId, color: Color32) {
+pub fn name_text(p: &Painter, rect: Rect, name: &str, font: FontId, color: Color32) -> f32 {
     const TAIL: usize = 12;
     let wide = |s: &str| p.layout_no_wrap(s.to_owned(), font.clone(), color).size().x;
     let from = name.char_indices().rev().nth(TAIL - 1).map_or(0, |(i, _)| i);
     let tail = &name[from..];
     let taken = wide(tail);
     if from == 0 || wide(name) <= rect.width() || taken > rect.width() * 0.7 {
-        fading_text(p, rect, name, font, color);
-        return;
+        return fading_text(p, rect, name, font, color);
     }
     fading_text(p, rect.with_max_x(rect.right() - taken - 1.0), &name[..from], font.clone(), color);
     fading_text(p, rect.with_min_x(rect.right() - taken), tail, font, color);
+    rect.width()
 }
 
 /// One line that fades out over its last stretch where it doesn't fit, instead of stopping half-way a letter.
@@ -335,7 +526,27 @@ pub fn muted(ui: &mut Ui, string: impl Into<String>) -> Response {
     ui.label(egui::RichText::new(string.into()).font(text(12.0)).color(color))
 }
 
-// Controls
+// Controls. There are two kinds in a dialog: wells, which hold what is typed or chosen, and what stands out to be pressed.
+
+/// Let in: darker than what is around it.
+pub fn well(p: &Painter, rect: Rect, edge: Color32) {
+    p.rect(rect, 6.0, shade(28.0), Stroke::new(1.0, edge), StrokeKind::Inside);
+}
+
+/// Light on the upper edge of what stands out.
+pub fn lit_edge(p: &Painter, rect: Rect, radius: f32, strength: f32) {
+    const DOWN: f32 = 7.0;
+    let line = rect.shrink(0.5);
+    let r = radius - 0.5;
+    let corner = |x: f32, from: f32| (0..=5).map(move |i| pos2(x, line.top() + r) + r * Vec2::angled((from + 18.0 * i as f32).to_radians()));
+    let mut points = vec![pos2(line.left(), line.top() + DOWN)];
+    points.extend(corner(line.left() + r, 180.0));
+    points.extend(corner(line.right() - r, 270.0));
+    points.push(pos2(line.right(), line.top() + DOWN));
+    let top = line.top();
+    let light = move |_: Rect, at: Pos2| veil(strength).gamma_multiply((1.0 - (at.y - top) / DOWN).clamp(0.0, 1.0));
+    p.add(egui::epaint::PathShape { points, closed: false, fill: Color32::TRANSPARENT, stroke: egui::epaint::PathStroke::new_uv(1.0, light) });
+}
 
 /// A 2 pt ring with a 2 pt gap, for whoever moves about with Tab.
 pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
@@ -379,6 +590,8 @@ pub enum Fill {
     /// The one button that carries a dialog forward.
     Light,
     Quiet,
+    /// Only its word, until the pointer is on it.
+    Bare,
     /// Makes the cut.
     Marker,
 }
@@ -392,7 +605,8 @@ pub fn button_at(ui: &mut Ui, rect: Rect, id: Id, string: &str, fill: Fill, enab
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, string));
     let (color, font, back) = match fill {
-        Fill::Quiet => (T1, text(13.0), veiled(ui, &response, 10.0, 18.0, 24.0)),
+        Fill::Quiet => (T1, text(13.0), veiled(ui, &response, 11.0, 18.0, 24.0)),
+        Fill::Bare => (if response.hovered() { T1 } else { T2 }, text(13.0), veiled(ui, &response, 0.0, 12.0, 18.0)),
         Fill::Light | Fill::Marker => {
             let base = if fill == Fill::Light { T1 } else { MARKER };
             let toward = |c: Color32, to: Color32, t: f32| c.lerp_to_gamma(to, t);
@@ -407,6 +621,9 @@ pub fn button_at(ui: &mut Ui, rect: Rect, id: Id, string: &str, fill: Fill, enab
     };
     let dim = if enabled { 1.0 } else { 0.38 };
     ui.painter().rect_filled(rect, 6.0, back.gamma_multiply(dim));
+    if fill == Fill::Quiet && enabled {
+        lit_edge(ui.painter(), rect, 6.0, 13.0);
+    }
     let galley = ui.painter().layout_no_wrap(string.to_owned(), font, color);
     let at = rect.center() - galley.size() / 2.0;
     ui.painter().galley_with_override_text_color(at, galley, color.gamma_multiply(if fill == Fill::Quiet { dim } else { 1.0 }));
@@ -417,9 +634,7 @@ pub fn button_at(ui: &mut Ui, rect: Rect, id: Id, string: &str, fill: Fill, enab
 /// With its key beside its name.
 /// As high as the others and as wide as it has to be, with its left edge or its middle at `x`.
 pub fn button_with_key(ui: &mut Ui, x: f32, y: f32, from_left: bool, string: &str, key: &str) -> Response {
-    let wide = |s: &str, size| ui.painter().layout_no_wrap(s.to_owned(), text(size), T1).size().x;
-    let cap = (wide(key, 12.0) + 10.0).max(18.0).ceil();
-    let width = (wide(string, 13.0) + 8.0 + cap + 28.0).ceil().max(92.0);
+    let [width, cap] = button_with_key_width(ui, string, key);
     let rect = Rect::from_min_size(pos2(if from_left { x } else { (x - width / 2.0).round() }, y - 16.0), vec2(width, 32.0));
     let response = button_at(ui, rect, Id::unique(("with-key", string)), "", Fill::Quiet, true);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, string));
@@ -427,10 +642,16 @@ pub fn button_with_key(ui: &mut Ui, x: f32, y: f32, from_left: bool, string: &st
     let key = ui.painter().layout_no_wrap(key.to_owned(), text(12.0), T2);
     let left = (rect.center().x - (word.size().x + 8.0 + cap) / 2.0).round();
     let cap = Rect::from_min_size(pos2(left + word.size().x.round() + 8.0, rect.center().y - 9.0), vec2(cap, 18.0));
-    ui.painter().rect(cap, 4.0, veil(6.0), Stroke::new(1.0, veil(20.0)), StrokeKind::Inside);
+    ui.painter().rect_filled(cap, 4.0, veil(10.0));
     ui.painter().galley(cap.center() - key.size() / 2.0, key, T2);
     ui.painter().galley(pos2(left, rect.center().y - word.size().y / 2.0), word, T1);
     response
+}
+
+/// Of the whole button, and of the key in it.
+pub fn button_with_key_width(ui: &Ui, string: &str, key: &str) -> [f32; 2] {
+    let cap = (wide(ui.painter(), key, &text(12.0)) + 10.0).max(18.0).ceil();
+    [(wide(ui.painter(), string, &text(13.0)) + 8.0 + cap + 28.0).ceil().max(92.0), cap]
 }
 
 fn button(ui: &mut Ui, string: &str, fill: Fill, enabled: bool, height: f32, at_least: f32) -> Response {
@@ -459,14 +680,15 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T,
 
 pub fn segmented_some<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, options: &[(T, &str, bool)]) -> bool {
     let (id, trough) = ui.allocate_space(vec2(ui.available_width(), 32.0));
-    ui.painter().rect_filled(trough, 6.0, veil(7.0));
+    well(ui.painter(), trough, veil(7.0));
     let width = trough.width() / options.len() as f32;
     let cell = |at: f32| Rect::from_min_size(trough.min + vec2(at * width, 0.0), vec2(width, trough.height())).shrink(2.0);
     let chosen = options.iter().position(|(v, ..)| v == value);
     if let Some(i) = chosen {
         let at = crate::motion::spring(ui.ctx(), id.with("at"), i as f32, 0.15);
         // lit, but not like the one button that carries the dialog forward
-        ui.painter().rect_filled(cell(at), 4.0, veil(17.0));
+        ui.painter().rect_filled(cell(at), 4.0, veil(21.0));
+        lit_edge(ui.painter(), cell(at), 4.0, 13.0);
     }
     let mut changed = false;
     for (i, (v, name, possible)) in options.iter().enumerate() {
@@ -498,19 +720,22 @@ pub fn combo(ui: &mut Ui, name: &str, shown: &str, detail: &str, add: impl FnOnc
     let told = if detail.is_empty() { format!("{name}: {shown}") } else { format!("{name}: {shown}, {detail}") };
     response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), told.clone()));
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
-    ui.painter().rect_filled(rect, 6.0, if open { veil(12.0) } else { veiled(ui, &response, 7.0, 12.0, 16.0) });
+    ui.painter().rect_filled(rect, 6.0, if open { veil(18.0) } else { veiled(ui, &response, 11.0, 18.0, 24.0) });
+    lit_edge(ui.painter(), rect, 6.0, 13.0);
     let inside = Rect::from_min_max(rect.min + vec2(10.0, 0.0), rect.max - vec2(30.0, 0.0));
     let width = fading_text(ui.painter(), inside, shown, text(13.0), T1);
+    // its ground is lighter than the glass around it, and over a bright picture T2 is too dark on that
+    let quiet = T2.lerp_to_gamma(T1, 0.57);
     if !detail.is_empty() {
         let rest = Rect::from_min_max(inside.min + vec2(width + 8.0, 0.0), inside.max);
         if rest.width() > 24.0 {
-            fading_text(ui.painter(), rest, detail, text(13.0), T2);
+            fading_text(ui.painter(), rest, detail, text(13.0), quiet);
         }
     }
-    icons::chevron(ui.painter(), pos2(rect.right() - 16.0, rect.center().y), T2);
+    icons::chevron(ui.painter(), pos2(rect.right() - 16.0, rect.center().y), quiet);
     focus_ring(ui, &response, rect, 6.0);
-    // not glass: glass over glass goes muddy
-    let frame = pane(false, Pane::Raised).inner_margin(MENU_MARGIN);
+    let glass = ui.data(|d| d.get_temp(glass_id())).unwrap_or(false);
+    let frame = pane(glass, Pane::Deep).inner_margin(MENU_MARGIN);
     // under it or over it, never beside it; the frame's margin and line go off its width
     let width = rect.width() - 8.0;
     Popup::menu(&response).align_alternatives(&[egui::RectAlign::TOP_START]).width(width).gap(4.0).frame(frame).show(|ui| {
@@ -560,15 +785,19 @@ pub fn choice(ui: &mut Ui, string: &str, detail: &str, chosen: bool) -> bool {
 
 /// One line to type in. `width` for a short one; as wide as there is room without.
 pub fn field(ui: &mut Ui, edit: egui::TextEdit<'_>, width: Option<f32>) -> Response {
+    field_with(ui, edit, width, 10)
+}
+
+/// `after`: what is kept free at its right end.
+pub fn field_with(ui: &mut Ui, edit: egui::TextEdit<'_>, width: Option<f32>, after: i8) -> Response {
     let width = width.unwrap_or(ui.available_width());
     let back = ui.painter().add(Shape::Noop);
     // a frame of its own takes no `margin`, and the style would put the text at the top
-    let edit = edit.frame(Frame::NONE.inner_margin(Margin::symmetric(10, 0))).align(Align2::LEFT_CENTER);
+    let edit = edit.frame(Frame::NONE.inner_margin(Margin { left: 10, right: after, top: 0, bottom: 0 })).align(Align2::LEFT_CENTER);
     let response = ui.add_sized(vec2(width, 32.0), edit.font(text(13.0)).text_color(T1));
     let rect = response.rect;
-    ui.painter().set(back, egui::epaint::RectShape::filled(rect, 6.0, ui.visuals().extreme_bg_color));
-    let edge = if response.has_focus() { Stroke::new(1.0, T1) } else { Stroke::new(1.0, veil(if response.hovered() { 18.0 } else { 10.0 })) };
-    ui.painter().rect_stroke(rect, 6.0, edge, StrokeKind::Inside);
+    let edge = if response.has_focus() { T1 } else { veil(if response.hovered() { 18.0 } else { 7.0 }) };
+    ui.painter().set(back, egui::epaint::RectShape::new(rect, 6.0, shade(28.0), Stroke::new(1.0, edge), StrokeKind::Inside));
     response
 }
 
@@ -690,9 +919,22 @@ fn menu_size_id() -> Id {
     Id::unique("menu-size")
 }
 
-/// How large the right-click menus are to be: in percent, and whether that grows and shrinks with the window.
-pub fn set_menu_size(ctx: &Context, percent: f64, follows: bool) {
-    ctx.data_mut(|d| d.insert_temp(menu_size_id(), (percent as f32 / 100.0, follows)));
+/// How large the right-click menus are to be, in percent, whether that grows and shrinks with the window, and whether their
+/// rows have icons.
+pub fn set_menu(ctx: &Context, percent: f64, follows: bool, icons: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(menu_size_id(), (percent as f32 / 100.0, follows));
+        d.insert_temp(menu_size_id(), icons);
+    });
+}
+
+fn menu_icons(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp(menu_size_id())).unwrap_or(true)
+}
+
+/// How far from the left the words begin in a menu whose rows have icons, or would have.
+fn menu_words(ctx: &Context) -> f32 {
+    if menu_icons(ctx) { 28.0 } else { 10.0 }
 }
 
 /// How large they are in this window, next to their plain size.
@@ -769,7 +1011,8 @@ pub fn menu_item(ui: &mut Ui, string: &str, key: &str, on: bool, enabled: bool) 
     menu_row(ui, None, string, key, on, enabled)
 }
 
-/// Something to do, with its icon in front. The tick, if there is one, stands at its other end then.
+/// Something to do, with its icon in front, unless the settings are against that. The tick, if there is one, stands at its
+/// other end then.
 pub fn menu_row(ui: &mut Ui, icon: Option<icons::menu::Icon>, string: &str, key: &str, on: bool, enabled: bool) -> Response {
     let (id, rect, k) = menu_place(ui, 24.0);
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
@@ -779,7 +1022,7 @@ pub fn menu_row(ui: &mut Ui, icon: Option<icons::menu::Icon>, string: &str, key:
     ui.painter().rect_filled(rect, 6.0, fill);
     let dim = if enabled { 1.0 } else { 0.38 };
     let color = if lit { T1 } else { T2.gamma_multiply(dim) };
-    if let Some(icon) = icon {
+    if let Some(icon) = icon.filter(|_| menu_icons(ui.ctx())) {
         let at = rect.left_center() + vec2(MENU_ICON * k, 0.0);
         icons::scaled(ui.painter(), at, k, |p| icon(p, at, color));
     }
@@ -791,10 +1034,23 @@ pub fn menu_row(ui: &mut Ui, icon: Option<icons::menu::Icon>, string: &str, key:
     }
     let y = beside_large(ui.painter(), rect.center().y, k);
     let taken = if key.is_empty() { 0.0 } else { ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, key, text(12.0 * k), color).width() + 16.0 * k };
-    let room = Rect::from_min_max(pos2(rect.left() + 28.0 * k, rect.top()), pos2(right - taken, rect.bottom()));
+    let words = if icon.is_some() { menu_words(ui.ctx()) } else { 28.0 };
+    let room = Rect::from_min_max(pos2(rect.left() + words * k, rect.top()), pos2(right - taken, rect.bottom()));
     let whole = ui.painter().layout_no_wrap(string.to_owned(), text(13.0 * k), T1).size().x <= room.width();
     fading_text(ui.painter(), room, string, text(13.0 * k), T1.gamma_multiply(dim));
+    // egui closes a menu for the pointer only
+    if response.clicked() && !ui.input(|i| i.pointer.any_click()) {
+        response.surrender_focus();
+        ui.close();
+    }
     if whole { response } else { tip(response, string, "") }
+}
+
+/// Something was chosen in the menu of this button. The keyboard, if that is what it was done with, goes on from there.
+pub fn back_to(button: &Response) {
+    if !button.ctx.input(|i| i.pointer.any_click()) {
+        button.request_focus();
+    }
 }
 
 /// Over the rows that are about the marked stretch, in the colour of the marks: what they are about and how long it is.
@@ -802,7 +1058,7 @@ pub fn menu_note(ui: &mut Ui, string: &str, detail: &str) {
     let (id, rect, k) = menu_place(ui, 22.0);
     ui.interact(rect, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{string}, {detail}")));
     let y = rect.center().y + 1.0;
-    ui.painter().text(pos2(rect.left() + 28.0 * k, y), Align2::LEFT_CENTER, string, text(12.0 * k), MARKER);
+    ui.painter().text(pos2(rect.left() + menu_words(ui.ctx()) * k, y), Align2::LEFT_CENTER, string, text(12.0 * k), MARKER);
     ui.painter().text(pos2(rect.right() - 10.0 * k, y), Align2::RIGHT_CENTER, detail, text(12.0 * k), MARKER);
 }
 
@@ -811,7 +1067,7 @@ pub fn menu_head(ui: &mut Ui, string: &str, detail: &str) {
     let (id, rect, k) = menu_place(ui, 24.0);
     ui.interact(rect, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{string}, {detail}")));
     let y = rect.center().y;
-    ui.painter().text(pos2(rect.left() + 28.0 * k, y), Align2::LEFT_CENTER, string, strong(12.0 * k), T2);
+    ui.painter().text(pos2(rect.left() + menu_words(ui.ctx()) * k, y), Align2::LEFT_CENTER, string, strong(12.0 * k), T2);
     ui.painter().text(pos2(rect.right() - 10.0 * k, y), Align2::RIGHT_CENTER, detail, text(12.0 * k), T2);
 }
 
@@ -823,10 +1079,12 @@ pub fn menu_more(ui: &mut Ui, icon: icons::menu::Icon, string: &str, now: &str) 
     let open = Popup::is_id_open(ui.ctx(), egui::containers::menu::SubMenu::id_from_widget_id(id));
     let lit = response.hovered() || response.has_focus() || open;
     ui.painter().rect_filled(rect, 6.0, if lit { veil(10.0) } else { Color32::TRANSPARENT });
-    let word = ui.painter().text(rect.left_center() + vec2(28.0 * k, 0.0), Align2::LEFT_CENTER, string, text(13.0 * k), T1);
+    let word = ui.painter().text(rect.left_center() + vec2(menu_words(ui.ctx()) * k, 0.0), Align2::LEFT_CENTER, string, text(13.0 * k), T1);
     let color = if lit { T1 } else { T2 };
-    let at = rect.left_center() + vec2(MENU_ICON * k, 0.0);
-    icons::scaled(ui.painter(), at, k, |p| icon(p, at, color));
+    if menu_icons(ui.ctx()) {
+        let at = rect.left_center() + vec2(MENU_ICON * k, 0.0);
+        icons::scaled(ui.painter(), at, k, |p| icon(p, at, color));
+    }
     let room = Rect::from_min_max(pos2(word.right() + 16.0 * k, rect.top()), pos2(rect.right() - 22.0 * k, rect.bottom()));
     let wide = ui.painter().layout_no_wrap(now.to_owned(), text(12.0 * k), color).size().x;
     let low = vec2(0.0, beside_large(ui.painter(), rect.center().y, k) - rect.center().y);
@@ -867,6 +1125,35 @@ pub fn crop(picture: Vec2, place: Vec2) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_lifted_has_a_shadow_that_fades_with_it() {
+        let dot = |color| Shape::circle_filled(pos2(50.0, 50.0), 4.0, color);
+        // what is left of the light under all copies of it
+        let left = |shape: Shape, opacity: f32| {
+            let all = shadows(&[shape], opacity);
+            let dots = all.iter().map(|s| if let Shape::Circle(dot) = s { dot } else { panic!("{s:?}") });
+            assert!(dots.clone().all(|dot| dot.center != pos2(50.0, 50.0) && dot.fill == Color32::from_black_alpha(dot.fill.a())));
+            dots.map(|dot| 1.0 - f32::from(dot.fill.a()) / 255.0).product::<f32>()
+        };
+        assert!(left(dot(Color32::WHITE), 1.0) < 0.02);
+        for opacity in [0.8, 0.5, 0.25] {
+            let left = left(dot(Color32::from_white_alpha((255.0 * opacity) as u8)), opacity);
+            assert!((left - (1.0 - opacity)).abs() < 0.12, "{left} at {opacity}");
+        }
+        assert!(shadows(&[dot(Color32::WHITE), Shape::Noop], 0.0).is_empty() && shadows(&[Shape::Noop], 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_button_under_the_pointer_gets_an_edge_and_no_shadow() {
+        let ground = |strength: f32| shadows(&[Shape::rect_filled(Rect::from_min_size(Pos2::ZERO, vec2(32.0, 32.0)), 6.0, veil(strength))], 1.0);
+        assert!(ground(0.0).is_empty());
+        let [Shape::Rect(edge)] = &ground(12.0)[..] else { panic!("one edge") };
+        assert_eq!((edge.fill, edge.stroke.color.r()), (Color32::TRANSPARENT, 0));
+        assert!(ground(42.0).len() > 20, "the part of the ramp that is not in use");
+        let plate = Shape::rect_filled(Rect::from_min_size(Pos2::ZERO, vec2(32.0, 20.0)), 4.0, shade(62.0).gamma_multiply(0.3));
+        assert!(shadows(&[plate], 1.0).len() > 20, "a dark plate that is fading out is no veil");
+    }
 
     #[test]
     fn the_menu_grows_with_the_window() {

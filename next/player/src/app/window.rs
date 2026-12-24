@@ -1,12 +1,12 @@
 //! The window itself. Only the title strip moves it. Its edges, and all else that the desktop has a say in, are seen to in
 //! `native`.
 
-use eframe::egui::{self, Context, Id, Order, PointerButton, Sense, Ui, Vec2, ViewportCommand};
+use eframe::egui::{self, Context, Id, Order, PointerButton, Rect, Sense, Ui, Vec2, ViewportCommand};
 
 use super::dialogs::Panel;
 use super::{Facts, Player, NAME};
 use crate::input::{self, Does};
-use crate::native::{self, Awake};
+use crate::native::{self, Awake, MediaButton, MediaButtons};
 use crate::wake::Wake;
 use crate::chrome;
 
@@ -62,6 +62,56 @@ impl Player {
             self.title = title.to_owned();
             ctx.send_viewport_cmd(ViewportCommand::Title(self.title.clone()));
         }
+    }
+
+    /// Previous, Play or Pause and Next under the window's preview on the taskbar. They do what the keys do, and like those
+    /// leave the clip alone that is being trimmed or that a dialog is about. Also while the window is minimised.
+    pub(super) fn media_buttons(&mut self, ctx: &Context) {
+        let at = ctx.input(|i| i.time);
+        // a dialog with a player of its own: both would be heard together
+        let own = self.panel.as_ref().is_some_and(|panel| panel.watched().is_some());
+        while let Some(button) = self.native.media_button() {
+            let [previous, next] = self.neighbours();
+            let by = match button {
+                MediaButton::PlayPause => {
+                    if !own {
+                        self.transport.play_pause();
+                        self.wake.show_row(at);
+                    }
+                    continue;
+                }
+                MediaButton::Previous => previous.then_some(-1),
+                MediaButton::Next => next.then_some(1),
+            };
+            if let Some(by) = by {
+                // a menu that is still open is about the clip before
+                egui::Popup::close_all(ctx);
+                self.flip(ctx, by, at);
+            }
+        }
+        if native::is_minimised() {
+            // nothing is drawn then, and drawing is what jumps are otherwise passed on with: playing again from the start is one
+            self.transport.run(ctx, false);
+        }
+        let (now, [previous, next]) = (self.transport.now(), self.neighbours());
+        let play = !own && (now.loaded || self.transport.is_opening());
+        self.native.show_media_buttons(MediaButtons { previous, play, next, playing: play && !now.paused && !now.ended });
+    }
+
+    /// Whether there is a clip to go to on either side. Asked at every frame of the clip, so a long list is searched only
+    /// when it has changed.
+    fn neighbours(&mut self) -> [bool; 2] {
+        let busy = self.panel.is_some() || self.naming.is_some() || self.trim.is_some();
+        let Some(clip) = self.clip.as_ref().filter(|_| !busy) else { return [false; 2] };
+        let (changes, path) = (self.folder.changes(), &clip.path);
+        if self.beside.0 != changes || self.beside.1 != *path {
+            let there = match self.folder.place(path) {
+                Some((n, of)) => [n > 1, n < of],
+                None => [-1, 1].map(|by| self.folder.beside(path, by).is_some()),
+            };
+            self.beside = (changes, path.clone(), there);
+        }
+        self.beside.2
     }
 
     /// What Windows does on the player's behalf: progress on the taskbar button, and a screen that stays on during a clip.
@@ -128,13 +178,24 @@ impl Player {
     pub(super) fn title_strip(&mut self, ui: &mut Ui, f: &Facts, alpha: f32) {
         let strip = f.window.with_max_y(f.window.top() + chrome::TITLE);
         self.native.maximise_button((alpha > 0.0 && self.has_buttons(f)).then(|| chrome::maximise_button(strip)));
-        if self.panel.is_none() {
-            return self.strip(ui, f, alpha);
+        // the start screen has laid it already, under what is in the strip there; a dialog opened from it is a frame late
+        let laid = std::mem::take(&mut self.start.laid);
+        if self.panel.is_none() || laid {
+            if !laid {
+                self.pull_by_strip(ui, f);
+            }
+            if alpha > 0.0 {
+                self.draw_title(ui, f, alpha);
+            }
+            return;
         }
         let area = egui::Area::new(Id::unique("title-over")).order(Order::Tooltip).fixed_pos(f.window.min).constrain(false);
         area.show(ui.ctx(), |ui| {
             ui.allocate_rect(strip, Sense::hover());
-            self.strip(ui, f, alpha);
+            self.pull_by_strip(ui, f);
+            if alpha > 0.0 {
+                self.draw_title(ui, f, alpha);
+            }
         });
     }
 
@@ -144,7 +205,8 @@ impl Player {
         !f.fullscreen && !self.sheet.is_some_and(|sheet| sheet.intersects(buttons))
     }
 
-    fn strip(&mut self, ui: &mut Ui, f: &Facts, alpha: f32) {
+    /// Whatever lies on the strip has to come after this.
+    pub(super) fn pull_by_strip(&mut self, ui: &mut Ui, f: &Facts) {
         let ctx = ui.ctx().clone();
         let rect = f.window.with_max_y(f.window.top() + chrome::TITLE);
         let strip = ui.interact(rect, Id::unique("title-strip"), input::GROUND);
@@ -153,7 +215,10 @@ impl Player {
             let ours = !f.menu && !self.place.is_busy();
             let double = input::double_click(self.native.preferences().double_click);
             let on = |name: &str, at| ctx.read_response(Id::unique(name)).is_some_and(|r| r.enabled() && r.rect.contains(at));
-            if pressed && !on("back", at) && !on("clip-name", at) && (strip.is_pointer_button_down_on() || strip.clicked()) && self.strip.press(f.now, at, ours, f.since_click, double) == Does::Double {
+            // under a dialog none of them can be pressed
+            let handles: Vec<Rect> = self.start.handles.iter().filter(|_| self.panel.is_none()).map(|(handle, _)| *handle).collect();
+            let on_handle = |at| handles.iter().any(|handle| handle.contains(at));
+            if pressed && !on("back", at) && !on("clip-name", at) && !on_handle(at) && (strip.is_pointer_button_down_on() || strip.clicked()) && self.strip.press(f.now, at, ours, f.since_click, double) == Does::Double {
                 if f.fullscreen {
                     self.toggle_fullscreen(&ctx, f);
                 } else {
@@ -165,15 +230,12 @@ impl Player {
             }
             let far = if f.fullscreen { TEAR_OFF } else { 0.0 };
             // whoever pulls away from a button has thought better of it; the clip's name is there to be pulled as well
-            let on_button = |from| (self.has_buttons(f) && chrome::captions(rect).contains(from)) || on("back", from);
+            let on_button = |from| (self.has_buttons(f) && chrome::captions(rect).contains(from)) || on("back", from) || on_handle(from);
             let pulled = from.is_some_and(|from| !on_button(from) && from.distance(at) >= far);
             if pulled && strip.dragged_by(PointerButton::Primary) && !self.place.is_busy() {
                 self.move_window(&ctx, f);
                 self.strip.spend();
             }
-        }
-        if alpha > 0.0 {
-            self.draw_title(ui, f, alpha);
         }
     }
 

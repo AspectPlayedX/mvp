@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use eframe::egui::Context;
 use rfd::FileDialog;
 
-use crate::{shell, VIDEO_EXTENSIONS};
+use crate::{mpv, shell, VIDEO_EXTENSIONS};
 
 /// One dialog at a time. `T` says what it is for and comes back with the answer.
 pub struct Picker<T> {
@@ -24,6 +24,11 @@ impl<T> Picker<T> {
     /// Without a `folder` the dialog starts where the last one ended.
     pub fn video(&mut self, ctx: &Context, purpose: T, folder: Option<&Path>) {
         let dialog = dialog(folder).add_filter("Videos", &VIDEO_EXTENSIONS[..]).add_filter("All Files", &["*"]);
+        self.ask(ctx, purpose, move || dialog.pick_file());
+    }
+
+    pub fn subtitles(&mut self, ctx: &Context, purpose: T, folder: Option<&Path>) {
+        let dialog = dialog(folder).add_filter("Subtitles", &mpv::SUBTITLES[..]).add_filter("All Files", &["*"]);
         self.ask(ctx, purpose, move || dialog.pick_file());
     }
 

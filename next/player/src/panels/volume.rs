@@ -3,14 +3,14 @@
 use super::*;
 
 /// In percent.
-const MOST: f64 = 200.0;
+pub const LOUDEST: f64 = 200.0;
 /// As much as can be told apart. It stops at 100 by itself that way.
 const STEP: f64 = 5.0;
 /// A slider that has stood still for so long has arrived, even while it is held.
 const RESTS: f64 = 0.3;
 
 pub struct VolumeForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// a name for each track, its level in percent, and whether it is playing
     tracks: Vec<(String, f64, bool)>,
     /// on its way since then
@@ -57,7 +57,7 @@ pub fn volume(ui: &mut Ui, form: &mut VolumeForm) -> Option<VolumeAction> {
                     ui.horizontal(|ui| {
                         let room = 48.0;
                         let width = ui.available_width() - room - GAP;
-                        let slider = theme::slide(ui, name, percent, 0.0..=MOST, STEP, STEP, width);
+                        let slider = theme::slide(ui, name, percent, 0.0..=LOUDEST, STEP, STEP, width);
                         moved |= slider.changed();
                         on_slider |= slider.has_focus();
                         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));

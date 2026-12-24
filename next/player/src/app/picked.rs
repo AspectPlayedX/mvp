@@ -113,6 +113,14 @@ impl Picked {
         }
     }
 
+    /// It is called something else now, and is still selected.
+    pub fn renamed(&mut self, old: &Path, new: &Path) {
+        if self.files.remove(old) {
+            self.files.insert(new.to_path_buf());
+        }
+        self.anchor.iter_mut().filter(|at| *at == old).for_each(|at| *at = new.to_path_buf());
+    }
+
     /// The selected ones in the order of the list.
     pub fn of(&self, list: &[Entry]) -> Vec<Entry> {
         list.iter().filter(|e| self.has(&e.path)).cloned().collect()
@@ -134,6 +142,10 @@ impl Player {
     /// In or out of the favourites: all of them in, unless they are already.
     pub(super) fn star(&mut self, files: &[PathBuf], now: f64) {
         let on = !files.iter().all(|file| self.library.is_starred(file));
+        let leaves = if self.clip.is_none() { self.start.starred } else { self.clips.lists_favourites() };
+        if !on && leaves {
+            self.step_aside(files);
+        }
         files.iter().for_each(|file| self.library.star(file, on));
         self.keep_library();
         if self.clip.as_ref().is_some_and(|c| files.contains(&c.path)) && !self.clips.is_open() {
@@ -176,6 +188,10 @@ mod tests {
         assert_eq!(picked.len(), 3);
         picked.range(&list, Path::new("a"));
         assert_eq!(picked.files(), ["a", "b", "c"].map(PathBuf::from));
+        // one that is called something else stays selected, and the next range begins there all the same
+        picked.renamed(Path::new("c"), Path::new("f"));
+        assert_eq!(picked.files(), ["a", "b", "f"].map(PathBuf::from));
+        picked.renamed(Path::new("f"), Path::new("c"));
         picked.toggle(Path::new("b"));
         picked.toggle(Path::new("e"));
         assert_eq!(picked.files(), ["a", "c", "e"].map(PathBuf::from));

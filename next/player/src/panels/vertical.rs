@@ -12,7 +12,7 @@ const NEAR: f32 = 6.0;
 const STEP: f64 = 0.02;
 
 pub struct VerticalForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// only this much of it
     pub part: Option<CutOptions>,
     /// the audio tracks that go in, counted from 0
@@ -23,11 +23,13 @@ pub struct VerticalForm {
     held: Option<f32>,
     /// what the clip is shown at to begin with, in seconds
     pub moment: f64,
+    /// asked for each time, never remembered
+    replace: bool,
 }
 
 impl VerticalForm {
     pub fn new(source: PathBuf, moment: f64) -> Self {
-        VerticalForm { source, part: None, tracks: vec![0], at: 0.5, held: None, moment }
+        VerticalForm { source, part: None, tracks: vec![0], at: 0.5, held: None, moment, replace: false }
     }
 
     pub fn of(mut self, part: Option<CutOptions>) -> Self {
@@ -36,6 +38,15 @@ impl VerticalForm {
         }
         self.part = part;
         self
+    }
+
+    /// The controls, Encoder, and Output for all of a clip.
+    fn rows(&self) -> u8 {
+        if self.part.is_none() { 3 } else { 2 }
+    }
+
+    pub fn width(&self) -> Width {
+        Width::Picture(self.rows())
     }
 
     pub fn hearing(self, tracks: Vec<usize>) -> Self {
@@ -101,7 +112,8 @@ impl VerticalForm {
 
 pub enum VerticalAction {
     Cancel,
-    Crop,
+    /// `replace`: as for `RecodeAction::Convert`.
+    Crop { replace: bool },
 }
 
 pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &mut Settings, encoders: Option<&EncoderInfo>, cinema: &mut Cinema) -> Option<VerticalAction> {
@@ -113,15 +125,19 @@ pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &m
     let share = video.and_then(|v| recoder::vertical_frame(v.width, v.height));
     let pressed = page(ui, "Vertical Crop", Some((&name, &after, color)), |ui| {
         let shape = video.map_or(vec2(16.0, 9.0), |v| vec2(v.width.max(1) as f32, v.height.max(1) as f32));
-        // all of the dialog without scrolling, if the window has room for that
+        // all of the dialog without scrolling, if the window has room for that. The controls take a gap more
         let (wide, view) = (ui.available_width(), ui.clip_rect().height() - 2.0 * RING);
         let least = view.clamp(48.0, 120.0);
-        let high = (view - 2.0 * (GAP + ROW)).clamp(least, (wide * 9.0 / 16.0).max(least));
+        let high = (view - GAP - f32::from(form.rows()) * (GAP + ROW)).clamp(least, (wide * 9.0 / 16.0).max(least));
         let (_, room) = ui.allocate_space(vec2(wide, high));
         let size = shape * (room.width() / shape.x).min(room.height() / shape.y);
         let frame = form.stage(ui, cinema, Rect::from_center_size(room.center(), size), share);
         controls::controls(ui, cinema, Some(frame));
         encoder_row(ui, &mut settings.hardware, CodecKey::H264, encoders, None);
+        // a part of it can't stand in for all of it
+        if form.part.is_none() {
+            output_row(ui, &mut form.replace, REPLACE);
+        }
 
         let outcome = match (problem, video, share) {
             (Some((says, detail)), ..) => Outcome::error(says, detail),
@@ -133,7 +149,8 @@ pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &m
             }
         };
         let possible = problem.is_none() && (video.is_none() || share.is_some());
-        Foot { enabled: possible, ..Foot::new("Crop", outcome) }
+        let outcome = if form.replace && possible { outcome.warn(RECYCLES) } else { outcome };
+        Foot { enabled: possible, destructive: form.replace, ..Foot::new("Crop", outcome) }
     });
-    pressed.map(|pressed| if pressed == Pressed::Bright { VerticalAction::Crop } else { VerticalAction::Cancel })
+    pressed.map(|pressed| if pressed == Pressed::Bright { VerticalAction::Crop { replace: form.replace } } else { VerticalAction::Cancel })
 }

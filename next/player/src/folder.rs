@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use eframe::egui::Context;
 
+use crate::folder_art::CARDS;
 use crate::library::Hidden;
 use crate::VIDEO_EXTENSIONS;
 
@@ -147,6 +148,8 @@ pub struct Folder {
     by_name: bool,
     /// their names tell the order
     numbered: bool,
+    /// how often the list has changed
+    changes: u64,
 }
 
 impl Folder {
@@ -161,7 +164,13 @@ impl Folder {
         self.by_name || self.numbered
     }
 
+    /// Another number each time anything about the list has changed.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
     fn sort(&mut self) {
+        self.changes += 1;
         self.numbered = are_numbered(&self.entries);
         let named = self.is_by_name();
         self.entries.sort_by(|a, b| next_to(named, a, b));
@@ -171,6 +180,7 @@ impl Folder {
     pub fn read(&mut self, ctx: &Context, path: &Path) {
         let Some(dir) = path.parent().map(Path::to_path_buf) else { return };
         if dir != self.dir {
+            self.changes += 1;
             self.entries.clear();
             self.gone.clear();
             self.dir.clone_from(&dir);
@@ -222,6 +232,7 @@ impl Folder {
 
     /// It is being recycled, and not offered any more.
     pub fn leaves(&mut self, path: &Path) {
+        self.changes += 1;
         self.gone.extend(self.entries.extract_if(.., |e| e.path == path));
         self.leaving.push(path.to_path_buf());
     }
@@ -293,11 +304,23 @@ fn folders_in(dir: &Path) -> Vec<PathBuf> {
     read.flatten().filter_map(folder).collect()
 }
 
-/// How many clips and how many folders lie right in this one.
-pub fn count(dir: &Path, hidden: &Hidden) -> [usize; 2] {
-    let Ok(read) = std::fs::read_dir(dir) else { return [0, 0] };
-    let clips = read.flatten().filter(|e| is_video(&e.path()) && e.file_type().is_ok_and(|t| t.is_file())).count();
-    [clips, folders_in(dir).iter().filter(|dir| !hidden.is(dir)).count()]
+/// What lies right in a folder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inside {
+    pub clips: usize,
+    pub folders: usize,
+    /// those of them that are seen in it, the newest first
+    pub newest: Vec<PathBuf>,
+    /// when each of those was made
+    pub made: Vec<SystemTime>,
+}
+
+pub fn inside(dir: &Path, hidden: &Hidden) -> Inside {
+    let mut clips = videos_in(dir);
+    clips.sort_by_key(|e| Reverse(e.made));
+    let folders = folders_in(dir).iter().filter(|dir| !hidden.is(dir)).count();
+    let (count, (newest, made)) = (clips.len(), clips.into_iter().take(CARDS).map(|e| (e.path, e.made)).unzip());
+    Inside { clips: count, folders, newest, made }
 }
 
 /// The newest video of one folder, apart from those that are `leaving`.
@@ -388,8 +411,9 @@ pub fn newest_under(dirs: &[PathBuf], count: usize, hidden: &Hidden) -> Vec<Entr
     for dir in dirs.iter().filter(|dir| !hidden.covers(dir)) {
         walk(dir, 2, hidden, &mut found);
     }
-    found.sort_by(|a, b| b.made.cmp(&a.made).then_with(|| a.path.cmp(&b.path)));
-    found.dedup_by(|a, b| a.path == b.path);
+    // of one that was found twice, spelled in two ways, the first one stays
+    found.sort_by(|a, b| b.made.cmp(&a.made).then_with(|| spelled(&a.path).cmp(&spelled(&b.path))));
+    found.dedup_by(|a, b| spelled(&a.path) == spelled(&b.path));
     found.truncate(count);
     found
 }
@@ -418,6 +442,12 @@ mod tests {
         while folder.reading.is_some() && since.elapsed() < Duration::from_secs(5) {
             folder.poll();
         }
+    }
+
+    fn numbers(dir: &Path, hidden: &Hidden) -> [usize; 2] {
+        let inside = inside(dir, hidden);
+        assert_eq!(inside.newest.len(), inside.clips.min(CARDS));
+        [inside.clips, inside.folders]
     }
 
     #[test]
@@ -479,7 +509,7 @@ mod tests {
         let names = |paths: Vec<&PathBuf>| paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(names(listing.folders.iter().collect()), ["Game 9", "Game 10"]);
         assert_eq!(names(listing.clips.iter().map(|e| &e.path).collect()), ["new.MKV", "old.mp4"]);
-        assert_eq!(["Game 9", "Game 10", "nowhere"].map(|name| count(&dir.join(name), &Hidden::default())), [[2, 1], [1, 0], [0, 0]]);
+        assert_eq!(["Game 9", "Game 10", "nowhere"].map(|name| numbers(&dir.join(name), &Hidden::default())), [[2, 1], [1, 0], [0, 0]]);
         assert_eq!(list(&dir.join("nowhere")), Err("Directory Not Found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -491,6 +521,12 @@ mod tests {
         assert_eq!(names(9), ["b.mp4", "c.mkv", "a.mp4", "e.webm"]);
         assert_eq!(names(2), ["b.mp4", "c.mkv"]);
         assert!(newest_under(&[dir.join("nowhere")], 9, &Hidden::default()).is_empty());
+        // the system knows a folder by either name, and what is in it is there once
+        if cfg!(windows) {
+            let small = PathBuf::from(dir.to_string_lossy().to_lowercase());
+            let found = newest_under(&[small.clone(), dir.clone()], 9, &Hidden::default());
+            assert!(found.len() == 4 && found.iter().all(|e| e.path.starts_with(&small)), "{found:?}");
+        }
         // however many recordings lie loose beside the folders of the games
         for n in 0..220 {
             File::create(dir.join(format!("2026-12-{n:03}.txt"))).unwrap();
@@ -518,7 +554,7 @@ mod tests {
         assert_eq!(told(&newest_under(&[dir.clone()], 9, library.hidden())), ["c", "d"]);
         // whoever goes into it by hand sees what is there
         assert_eq!(under(&dir.join("Apex"), library.hidden()), ["a", "b"]);
-        assert_eq!(count(&dir, library.hidden()), [1, 1]);
+        assert_eq!(numbers(&dir, library.hidden()), [1, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

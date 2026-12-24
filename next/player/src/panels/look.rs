@@ -1,4 +1,4 @@
-//! How subtitles look, tried on two lines over the clip that is open.
+//! How subtitles look, tried on what is being said in the clip that is open.
 
 use eframe::egui::ecolor::Hsva;
 use eframe::egui::widgets::color_picker::{color_picker_hsva_2d, Alpha};
@@ -12,7 +12,7 @@ use crate::subtitles::{Look, Rgba, Side};
 /// What subtitles are often coloured in.
 const USUAL: [[u8; 3]; 8] =
     [[255, 255, 255], [190, 190, 190], [255, 221, 0], [255, 153, 51], [102, 224, 255], [120, 230, 120], [255, 120, 120], [0, 0, 0]];
-const SWATCH: Vec2 = vec2(44.0, 24.0);
+pub(super) const SWATCH: Vec2 = vec2(44.0, 24.0);
 /// Room for the number beside a slider.
 const NUMBER: f32 = 48.0;
 
@@ -20,12 +20,14 @@ pub struct LookForm {
     pub source: PathBuf,
     /// what the clip is shown at, in seconds
     pub moment: f64,
+    /// and what is said there
+    pub words: String,
     fonts: Later<Vec<String>>,
 }
 
 impl LookForm {
-    pub fn new(source: PathBuf, moment: f64) -> Self {
-        LookForm { source, moment, fonts: Later::default() }
+    pub fn new(source: PathBuf, moment: f64, words: String) -> Self {
+        LookForm { source, moment, words, fonts: Later::default() }
     }
 }
 
@@ -40,7 +42,6 @@ pub fn look(ui: &mut Ui, form: &mut LookForm, look: &mut Look, cinema: &mut Cine
         if !beside {
             let (_, room) = ui.allocate_space(vec2(ui.available_width(), 160.0));
             controls::screen(ui, cinema, within(room, shape));
-            controls::controls(ui, cinema, None);
         }
         words(ui, form, look);
         surroundings(ui, look);
@@ -49,11 +50,8 @@ pub fn look(ui: &mut Ui, form: &mut LookForm, look: &mut Look, cinema: &mut Cine
     };
     let side = |ui: &mut Ui, (_, _, cinema): &mut (&mut LookForm, &mut Look, &mut Cinema)| {
         let room = ui.max_rect();
-        let picture = within(room.with_max_y(room.bottom() - GAP - ROW), shape);
-        let picture = picture.translate(vec2(0.0, room.top() - picture.top()));
-        controls::screen(ui, cinema, picture);
-        let line = Rect::from_min_size(pos2(room.left(), picture.bottom() + GAP), vec2(room.width(), ROW));
-        ui.scope_builder(UiBuilder::new().scope_id(ui.scope_id().with("controls")).max_rect(line), |ui| controls::controls(ui, cinema, None));
+        let picture = within(room, shape);
+        controls::screen(ui, cinema, picture.translate(vec2(0.0, room.top() - picture.top())));
     };
     match page_with(ui, "Visual Options", Some(("Subtitles", "", T2)), &mut state, rows, Some(side)) {
         Some(Pressed::Aside) => {
@@ -147,8 +145,25 @@ fn amount(ui: &mut Ui, name: &str, value: &mut f64, range: RangeInclusive<f64>, 
     });
 }
 
-/// A colour, which opens what it can be changed with.
+/// The colour of subtitles or what is around them.
 fn swatch(ui: &mut Ui, name: &str, color: &mut Rgba) {
+    any_swatch(ui, color, name, USUAL, Alpha::OnlyBlend, egui::RectAlign::BOTTOM_END);
+}
+
+/// A colour that hides what is behind it. None is the first of the `usual` ones.
+pub(super) fn solid_swatch(ui: &mut Ui, name: &str, color: &mut Option<[u8; 3]>, usual: [[u8; 3]; 8]) {
+    let [r, g, b] = color.unwrap_or(usual[0]);
+    let mut now = [r, g, b, 255];
+    let response = any_swatch(ui, &mut now, name, usual, Alpha::Opaque, egui::RectAlign::BOTTOM_START);
+    if !Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response)) {
+        theme::tip(response, name, "");
+    }
+    let [r, g, b, _] = now;
+    *color = Some([r, g, b]).filter(|color| *color != usual[0]);
+}
+
+/// A colour, which opens what it can be changed with.
+fn any_swatch(ui: &mut Ui, color: &mut Rgba, name: &str, usual: [[u8; 3]; 8], alpha: Alpha, under: egui::RectAlign) -> Response {
     let (id, rect) = ui.allocate_space(vec2(SWATCH.x, ROW));
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), name));
@@ -158,11 +173,11 @@ fn swatch(ui: &mut Ui, name: &str, color: &mut Rgba) {
     ui.painter().rect_stroke(plate, 6.0, Stroke::new(1.0, edge), StrokeKind::Inside);
     theme::focus_ring(ui, &response, plate, 6.0);
     let frame = theme::pane(false, theme::Pane::Raised).inner_margin(12.0);
-    Popup::menu(&response).close_behavior(PopupCloseBehavior::CloseOnClickOutside).align(egui::RectAlign::BOTTOM_END).gap(4.0).frame(frame).show(|ui| {
+    Popup::menu(&response).close_behavior(PopupCloseBehavior::CloseOnClickOutside).align(under).gap(4.0).frame(frame).show(|ui| {
         ui.spacing_mut().slider_width = 234.0;
         ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
         ui.horizontal(|ui| {
-            for usual in USUAL {
+            for usual in usual {
                 let (id, rect) = ui.allocate_space(vec2(24.0, 24.0));
                 let response = ui.interact(rect, id, Sense::click());
                 let on = usual == color[..3];
@@ -179,13 +194,14 @@ fn swatch(ui: &mut Ui, name: &str, color: &mut Rgba) {
         // a grey has no hue of its own: what the picker was at is kept beside what came of it
         let kept = ui.scope_id().with("hue");
         let (from, mut hue) = ui.data(|d| d.get_temp::<(Rgba, Hsva)>(kept)).filter(|(from, _)| from == color).unwrap_or((*color, Hsva::from_srgba_unmultiplied(*color)));
-        if color_picker_hsva_2d(ui, &mut hue, Alpha::OnlyBlend) {
+        if color_picker_hsva_2d(ui, &mut hue, alpha) {
             *color = hue.to_srgba_unmultiplied();
             ui.data_mut(|d| d.insert_temp(kept, (*color, hue)));
         } else {
             ui.data_mut(|d| d.insert_temp(kept, (from, hue)));
         }
     });
+    response
 }
 
 /// The colour as it is, and beside it as opaque as it is set to, on squares that show through.

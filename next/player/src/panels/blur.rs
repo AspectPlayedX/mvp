@@ -14,7 +14,7 @@ const NAMES: f32 = 120.0;
 const SAID: f64 = 4.0;
 
 pub struct BlurForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// only this much of it
     pub part: Option<CutOptions>,
     pub config: BlurConfig,
@@ -159,6 +159,8 @@ pub enum BlurAction {
     Close,
     /// With `BlurForm::config`, into a new file.
     Blur,
+    /// what has come out of it takes the clip's place
+    Replace,
     Stop,
     /// Blur isn't installed: where it is to be had
     Get,
@@ -241,6 +243,7 @@ pub fn blur(ui: &mut Ui, form: &mut BlurForm, known: Known, settings: &mut Setti
             ui.ctx().request_repaint();
             None
         }
+        Some(Pressed::More) => Some(BlurAction::Replace),
         Some(Pressed::Bright) => Some(if busy { BlurAction::Stop } else { BlurAction::Blur }),
         Some(_) => Some(BlurAction::Close),
         None => action,
@@ -260,7 +263,7 @@ fn foot(form: &BlurForm, problem: Option<Problem>, facts: Option<&Facts>, render
             let (share, left) = says.split_once(" · ").unwrap_or((says, ""));
             return Foot { destructive: true, ..new("Stop", Outcome::new(share, left)) };
         }
-        Some(Render::Done(facts)) => return Foot { destructive: true, ..new("Blur", Outcome::new("Blurred", *facts)) },
+        Some(Render::Done(facts)) => return Foot { destructive: true, more: Some(REPLACE), ..new("Blur", Outcome::new("Blurred", *facts)) },
         Some(Render::Failed(why)) => return new("Blur", Outcome::error("Blur Failed", *why)),
         None => {}
     }
@@ -400,6 +403,9 @@ fn preset_menu(button: &Response, own: bool, edited: bool) -> Option<PresetChoic
         theme::menu_rule(ui);
         item(ui, "Reset Changes", "", edited, PresetChoice::Undo);
     });
+    if choice.is_some() {
+        theme::back_to(button);
+    }
     choice
 }
 

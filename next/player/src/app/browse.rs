@@ -2,32 +2,24 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{pos2, vec2, Align2, Context, FocusDirection, Id, Key, Modifiers, Popup, Rect, Response, Role, Sense, TextEdit, Ui, UiBuilder, WidgetInfo};
+use eframe::egui::{Context, Key, Modifiers, Ui};
 use recoder::Tools;
 
 use super::files::SOON;
-use super::pull::welcome;
-use super::shelf::{corner, some, Chose, Dir, Shelf, Shown};
-use super::start::ages;
-use super::Player;
-use crate::folder::{self, dir_name, Entry, Listing, Sort};
+use super::shelf::{Chose, Dir, Shown};
+use super::{Facts, Player};
+use crate::clock::Day;
+use crate::folder::{self, dir_name, Entry, Inside, Listing, Sort};
 use crate::input::{fresh, fresh_with};
 use crate::later::Later;
-use crate::library::Library;
+use crate::library::{rebased, Library};
 use crate::settings::Settings;
-use crate::theme::{self, T1, T2};
-use crate::{icons, shell};
+use crate::{shell, told};
 
-/// The way up, the names of the folders, and what is in this one.
-const PATH: f32 = 28.0;
-/// The least it is wide with the tools in the same line, and with a search in it.
-const ONE_LINE: f32 = 400.0;
-const ONE_LINE_SEARCHING: f32 = 560.0;
-const SEARCH: f32 = 184.0;
-/// How old a clip is, is told in minutes.
+/// What was today is yesterday at some point.
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// What a page was put together from.
@@ -52,14 +44,16 @@ pub struct Browse {
     since: Option<Instant>,
     listing: Listing,
     problem: Option<&'static str>,
-    counted: Later<HashMap<PathBuf, [usize; 2]>>,
-    inside: HashMap<PathBuf, [usize; 2]>,
+    looked_into: Later<HashMap<PathBuf, Inside>>,
+    inside: HashMap<PathBuf, Inside>,
     /// the field for a search is there, and has yet to get the keyboard
     searching: bool,
-    fresh: bool,
-    typed: String,
+    pub fresh: bool,
+    pub typed: String,
     /// every clip in this directory and in the folders in it
     everything: Later<Vec<Entry>>,
+    /// the same as far as it was known before
+    all: Option<Vec<Entry>>,
     /// how long clips are, as far as it is known, and those it is being found out about
     lengths: HashMap<PathBuf, f64>,
     measuring: Option<Receiver<(PathBuf, Option<f64>)>>,
@@ -95,7 +89,7 @@ impl Browse {
     /// Put the page together again: what is known about its clips and folders has changed.
     pub fn changed(&mut self) {
         self.made = None;
-        (self.counted, self.stars) = (Later::default(), Later::default());
+        (self.looked_into, self.stars) = (Later::default(), Later::default());
     }
 
     pub fn is_set(&self) -> bool {
@@ -115,12 +109,16 @@ impl Browse {
         !self.listing.clips.is_empty()
     }
 
-    fn parent(&self) -> Option<PathBuf> {
+    pub fn is_searching(&self) -> bool {
+        self.searching
+    }
+
+    pub fn parent(&self) -> Option<PathBuf> {
         self.dir.parent().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf)
     }
 
     /// The folders from the selected one to the one that is shown.
-    fn trail(&self) -> Vec<(PathBuf, String)> {
+    pub fn trail(&self) -> Vec<(PathBuf, String)> {
         let within = |dir: &&Path| dir.starts_with(&self.root);
         let named = |dir: &Path| (dir.to_path_buf(), dir_name(dir));
         let mut trail: Vec<_> = self.dir.ancestors().take_while(within).map(named).collect();
@@ -128,13 +126,32 @@ impl Browse {
         trail
     }
 
-    /// A folder is called something else, or lies elsewhere.
+    /// It is in the Recycle Bin.
+    pub fn gone(&mut self, path: &Path) {
+        self.listing.clips.retain(|entry| entry.path != path);
+        self.all.iter_mut().for_each(|all| all.retain(|entry| entry.path != path));
+        // another one can have its name later on
+        (self.lengths.remove(path), self.measured.remove(path));
+        self.made = None;
+    }
+
+    /// A clip or a folder is called something else, or lies elsewhere.
     pub fn renamed(&mut self, old: &Path, new: &Path) {
+        if new.parent() != Some(&self.dir) {
+            self.listing.clips.retain(|entry| entry.path != old);
+        }
+        // moved to where the search doesn't look
+        let inside = new.starts_with(&self.dir);
+        self.all.iter_mut().for_each(|all| all.retain(|entry| inside || entry.path != old));
+        let entries = self.listing.clips.iter_mut().chain(self.all.iter_mut().flatten()).chain(self.favourites.iter_mut().flatten());
+        entries.for_each(|entry| rebased(&entry.path, old, new).into_iter().for_each(|there| entry.path = there));
+        self.made = None;
         for dir in [&mut self.root, &mut self.dir] {
-            if let Some(there) = crate::library::rebased(dir, old, new) {
+            if let Some(there) = rebased(dir, old, new) {
                 *dir = there;
             }
         }
+        self.measured.remove(old);
         if let Some(length) = self.lengths.remove(old) {
             self.lengths.insert(new.to_path_buf(), length);
         }
@@ -169,9 +186,9 @@ impl Browse {
         if self.found.get().is_some() && !self.listing.folders.is_empty() {
             let (folders, hidden) = (self.listing.folders.clone(), hidden.clone());
             // told a moment later than what is there: each has to be opened for it
-            self.counted.ask(ctx, move || folders.into_iter().map(|dir| (dir.clone(), folder::count(&dir, &hidden))).collect());
-            if self.counted.poll() {
-                self.inside = self.counted.get().cloned().unwrap_or_default();
+            self.looked_into.ask(ctx, move || folders.into_iter().map(|dir| (dir.clone(), folder::inside(&dir, &hidden))).collect());
+            if self.looked_into.poll() {
+                self.inside = self.looked_into.get().cloned().unwrap_or_default();
                 self.made = None;
             }
         }
@@ -186,6 +203,7 @@ impl Browse {
             let (dir, hidden) = (self.dir.clone(), hidden.clone());
             self.everything.ask(ctx, move || folder::all_under(&dir, &hidden));
             if self.everything.poll() {
+                self.all = self.everything.get().cloned();
                 self.made = None;
             }
         }
@@ -204,24 +222,37 @@ impl Browse {
         let searching = !made.typed.is_empty();
         let seen = |dir: &&PathBuf| (made.show_hidden || !library.hidden().is(dir)) && !starred && (!searching || folder::matches(dir, &made.typed));
         let dirs = self.listing.folders.iter().filter(seen);
-        self.shown.dirs = dirs.map(|dir| Dir { path: dir.clone(), inside: self.inside.get(dir).copied(), hidden: library.hidden().is(dir) }).collect();
+        let dirs = dirs.map(|dir| Dir { path: dir.clone(), inside: self.inside.get(dir).cloned(), hidden: library.hidden().is(dir) }).collect();
         let from = if starred {
             self.favourites.as_deref().unwrap_or_default()
         } else {
             // until everything has been found, what is right here
-            self.everything.get().filter(|_| searching).unwrap_or(&self.listing.clips)
+            self.all.as_ref().filter(|_| searching).unwrap_or(&self.listing.clips)
         };
-        let wanted = |e: &&Entry| !made.leaving.contains(&e.path) && (!starred || library.is_starred(&e.path)) && (!searching || folder::matches(&e.path, &made.typed));
-        self.shown.clips = from.iter().filter(wanted).cloned().collect();
-        folder::sort(&mut self.shown.clips, made.sort, made.back, &self.lengths);
-        self.shown.lines = ages(self.shown.clips.iter().map(|e| e.made), now);
-        for (entry, line) in self.shown.clips.iter().zip(&mut self.shown.lines) {
-            if made.sort == Sort::Size {
-                *line = format!("{} · {line}", recoder::human_size(entry.size));
+        let today = Day::of(now);
+        let wanted = |e: &&Entry| !made.leaving.contains(&e.path) && (!starred || library.is_starred(&e.path)) && (!searching || told::finds(&e.path, e.made, today, &made.typed));
+        let mut clips: Vec<Entry> = from.iter().filter(wanted).cloned().collect();
+        folder::sort(&mut clips, made.sort, made.back, &self.lengths);
+        let days = (made.sort == Sort::Date).then(|| clips.iter().map(|e| e.made).collect());
+        self.shown = Shown::of(dirs, clips, days, now);
+        if made.sort == Sort::Size {
+            self.shown.sizes = self.shown.clips.iter().map(|e| recoder::human_size(e.size)).collect();
+        }
+        if made.sort == Sort::Name {
+            // whoever goes by the names has to see them
+            for (entry, caption) in self.shown.clips.iter().zip(&mut self.shown.captions) {
+                *caption = told::by_name(&entry.path, entry.made, today);
             }
+        }
+        // the light changes neither with every letter that is typed nor to a clip that is on its way to the bin
+        if searching || self.shown.newest.as_ref().is_some_and(|clip| made.leaving.contains(clip)) {
+            self.shown.newest = None;
+        }
+        self.shown.lead = made.sort == Sort::Date && !made.back && !searching && !starred;
+        for (entry, caption) in self.shown.clips.iter().zip(&mut self.shown.captions) {
             // found in another folder
             if let Some(dir) = entry.path.parent().filter(|dir| *dir != self.dir) {
-                *line += &format!(" · {}", dir_name(dir));
+                caption.add(&dir_name(dir));
             }
         }
         (self.made, self.aged) = (Some(made), Some(now));
@@ -232,14 +263,24 @@ impl Browse {
     fn measure(&mut self, ctx: &Context, tools: Option<&Tools>) {
         if let Some(rx) = &self.measuring {
             let mut any = false;
-            for (path, length) in rx.try_iter() {
-                any |= length.is_some();
-                self.lengths.extend(length.map(|length| (path, length)));
-            }
+            let ended = loop {
+                match rx.try_recv() {
+                    Ok((path, length)) => {
+                        any |= length.is_some();
+                        self.lengths.extend(length.map(|length| (path, length)));
+                    }
+                    Err(why) => break why == TryRecvError::Disconnected,
+                }
+            };
             if any {
                 self.made = None;
             }
+            // whatever has come since is for the next round
+            if !ended {
+                return;
+            }
         }
+        self.measuring = None;
         let Some(tools) = tools else { return };
         let wanted: Vec<PathBuf> = self.shown.clips.iter().map(|e| &e.path).filter(|path| !self.lengths.contains_key(*path) && !self.measured.contains(*path)).cloned().collect();
         if wanted.is_empty() {
@@ -279,10 +320,10 @@ impl Browse {
         }
         if starred {
             let none = if made.is_some_and(|made| made.typed.is_empty()) { "No Favourites" } else { "No Matches" };
-            return self.stars.get().is_some().then_some(none);
+            return self.favourites.is_some().then_some(none);
         }
         if made.is_some_and(|made| !made.typed.is_empty()) {
-            return self.everything.get().is_some().then_some("No Matches");
+            return self.all.is_some().then_some("No Matches");
         }
         match self.since.map(|since| since.elapsed()) {
             None => Some("No Clips"),
@@ -294,9 +335,9 @@ impl Browse {
     }
 
     /// Whether there was a search to end.
-    fn end_search(&mut self) -> bool {
+    pub fn end_search(&mut self) -> bool {
         self.typed.clear();
-        self.everything = Later::default();
+        (self.everything, self.all) = (Later::default(), None);
         std::mem::take(&mut self.searching)
     }
 }
@@ -318,7 +359,7 @@ impl Player {
     }
 
     /// Whether there was anywhere to go. From the favourites it is back to the directory.
-    fn go_up(&mut self) -> bool {
+    pub(super) fn go_up(&mut self) -> bool {
         if std::mem::take(&mut self.start.starred) {
             self.picked.clear();
             self.start.changed();
@@ -340,8 +381,8 @@ impl Player {
         self.start.ask_again();
     }
 
-    /// `room`: from the bar down to the foot of the window. The clip that was clicked.
-    pub(super) fn directory_page(&mut self, ui: &mut Ui, room: Rect, go: bool) -> Option<PathBuf> {
+    /// The clip that was clicked.
+    pub(super) fn directory_page(&mut self, ui: &mut Ui, f: &Facts, go: bool) -> Option<PathBuf> {
         let ctx = ui.ctx().clone();
         if !self.start.browse.is_set() {
             self.start.browse.select(self.directory()?);
@@ -356,22 +397,26 @@ impl Player {
             self.picked.keep(self.start.browse.shown.clips.iter().map(|e| e.path.as_path()));
         }
 
-        let line = Rect::from_min_size(corner(room), vec2(Shelf::of(room.width(), 0, 0).width(), PATH));
-        let apart = line.width() < if self.start.browse.searching { ONE_LINE_SEARCHING } else { ONE_LINE };
-        let tools = if apart { line.translate(vec2(0.0, PATH + 8.0)) } else { line };
-        let right = self.page_tools(ui, tools, apart);
-        if let Some(dir) = self.path_line(ui, if apart { line } else { line.with_max_x(right - 12.0) }) {
+        let shown = std::mem::take(&mut self.start.browse.shown);
+        let one = if self.start.starred { "Favourite" } else if self.start.browse.typed.trim().is_empty() { "Clip" } else { "Match" };
+        let count = self.counted(&shown, one);
+        let to = self.head(ui, f, &count);
+        self.start.browse.shown = shown;
+        if let Some(dir) = to {
             self.go_to_folder(dir);
             return None;
         }
-        let body = room.with_min_y(tools.bottom() + 12.0);
         if let Some(says) = self.start.browse.says(&ctx) {
-            ui.painter().text(body.center(), Align2::CENTER_CENTER, says, theme::text(13.0), T2);
+            self.says(ui, f.window, says);
+            return None;
+        }
+        // not listed yet: an empty page would forget how far down it was
+        if self.start.browse.shown.is_empty() {
             return None;
         }
         let shown = std::mem::take(&mut self.start.browse.shown);
         let salt = ("directory", self.start.starred, self.start.browse.dir().to_path_buf());
-        let chose = self.shelf(ui, body, salt, &shown, go);
+        let chose = self.shelf(ui, f, salt, &shown, go);
         self.start.browse.shown = shown;
         match chose {
             Some(Chose::Folder(dir)) => {
@@ -383,176 +428,22 @@ impl Player {
         }
     }
 
-    /// Where this is, one folder after the other. The one that was clicked. Clips can be dropped on them as well.
-    fn path_line(&mut self, ui: &mut Ui, line: Rect) -> Option<PathBuf> {
-        let browse = &self.start.browse;
-        let starred = self.start.starred;
-        let middle = line.center().y;
-        let up = browse.parent().filter(|_| !starred);
-        let over = self.over.clone();
-        let mut drop_on = None;
-        let mut takes = |ui: &Ui, place: Rect, dir: &Path| {
-            if over.as_ref().is_some_and(|over| over.into(ui, place, dir)) {
-                welcome(ui, place);
-                drop_on = Some(dir.to_path_buf());
-            }
-        };
-        // the arrow in it stands where the pictures begin
-        let button = Rect::from_min_size(line.min - vec2(8.0, 0.0), vec2(PATH, PATH));
-        let does = if starred { "Back" } else { "Up" };
-        let pressed = ui.add_enabled_ui(starred || up.is_some(), |ui| theme::tip(theme::icon_button(ui, button, Id::unique("folder-up"), does, icons::up), does, "Backspace").clicked()).inner;
-        up.iter().for_each(|up| takes(ui, button, up));
-        let mut to = up.filter(|_| pressed);
-
-        let mut right = line.right();
-        let (dirs, clips) = (browse.shown.dirs.len(), browse.shown.clips.len());
-        let has = [some(dirs, "Folder"), some(clips, "Clip")];
-        let has = has[usize::from(dirs == 0)..].join(" · ");
-        let picked = self.picked.len();
-        let (has, color) = if picked > 0 { (format!("{picked} Selected"), T1) } else { (has, T2) };
-        let wide = theme::figures_width(ui.painter(), &has, &theme::text(12.0));
-        if !browse.shown.is_empty() && line.width() > wide + 180.0 {
-            theme::figures(ui.painter(), pos2(right - wide, middle), &has, &theme::text(12.0), color);
-            right -= wide + 16.0;
-        }
-
-        // the last ones, as many as there is room for
-        let trail = if starred { vec![(PathBuf::new(), "Favourites".to_owned())] } else { browse.trail() };
-        let last = trail.len().saturating_sub(1);
-        let width = |i: usize, name: &str| {
-            let font = if i == last { theme::strong(13.0) } else { theme::text(13.0) };
-            ui.painter().layout_no_wrap(name.to_owned(), font, T1).size().x + 16.0
-        };
-        let widths: Vec<f32> = trail.iter().enumerate().map(|(i, (_, name))| width(i, name)).collect();
-        const BETWEEN: f32 = 14.0;
-        let (mut x, mut first) = (button.right() + 6.0, 0);
-        while first < last && x + widths[first..].iter().map(|w| w + BETWEEN).sum::<f32>() - BETWEEN > right {
-            first += 1;
-        }
-        for (i, (dir, name)) in trail.iter().enumerate().skip(first) {
-            let place = Rect::from_min_size(pos2(x, line.top()), vec2(widths[i].min(right - x).max(0.0), PATH));
-            let words = place.shrink2(vec2(8.0, 0.0));
-            if i == last {
-                theme::fading_text(ui.painter(), words, name, theme::strong(13.0), T1);
-                ui.interact(place, Id::unique("folder-shown"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
-            } else {
-                let response = ui.interact(place, Id::unique(("trail", i)), Sense::click());
-                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-                ui.painter().rect_filled(place, 6.0, theme::veiled(ui, &response, 0.0, 12.0, 18.0));
-                theme::fading_text(ui.painter(), words, name, theme::text(13.0), T2);
-                theme::focus_ring(ui, &response, place, 6.0);
-                if response.clicked() {
-                    to = Some(dir.clone());
-                }
-                icons::arrow(ui.painter(), pos2(place.right() + BETWEEN / 2.0, middle), T2, false);
-                takes(ui, place, dir);
-            }
-            x = place.right() + BETWEEN;
-        }
-        self.drop_on = drop_on.or(self.drop_on.take());
-        if starred && pressed {
-            self.go_up();
-        }
-        to
-    }
-
-    /// What the clips are sorted by and a search, up to the right end of the line or from its left. Their left edge.
-    fn page_tools(&mut self, ui: &mut Ui, line: Rect, from_left: bool) -> f32 {
-        const BETWEEN: f32 = 4.0;
-        let sort = self.settings.sort.name();
-        let sort_wide = theme::drop_down_width(ui, sort);
-        let search = if self.start.browse.searching { SEARCH.min(line.width() - 2.0 * (PATH + BETWEEN) - sort_wide) } else { PATH };
-        // without the newest clips there is no switch that leads back
-        let close = !self.settings.recent;
-        let all = sort_wide + BETWEEN + search + if close { 2.0 * (BETWEEN + PATH) } else { 0.0 };
-        let left = if from_left { line.left() - 8.0 } else { line.right() - all };
-        let mut x = left;
-        let mut next = |wide: f32| {
-            let place = Rect::from_min_size(pos2(x, line.top()), vec2(wide, PATH));
-            x = place.right() + BETWEEN;
-            place
-        };
-        // the favourites have their switch beside that one
-        if close {
-            self.star_filter(ui, next(PATH));
-        }
-        let (sorted, searched) = (next(sort_wide), next(search));
-        let button = theme::drop_down(ui, sorted, Id::unique("sort"), "Sort By", sort);
-        self.sort_menu(&button);
-        if self.start.browse.searching {
-            self.search_field(ui, searched);
-        } else if theme::tip(theme::icon_button(ui, searched, Id::unique("search"), "Search", icons::search), "Search", "Ctrl+F").clicked() {
-            self.search();
-        }
-        if close && theme::tip(theme::icon_button(ui, next(PATH), Id::unique("directory-close"), "Close Directory", icons::close), "Close Directory", "").clicked() {
-            self.settings.browsing = false;
-            self.picked.clear();
-        }
-        left
-    }
-
-    fn sort_menu(&mut self, button: &Response) {
-        let frame = theme::pane(self.glass(), theme::Pane::Raised).inner_margin(theme::MENU_MARGIN);
-        Popup::menu(button).gap(4.0).frame(frame).width(theme::MENU_WIDTH).show(|ui| {
-            ui.set_width(theme::MENU_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (sort, name) in Sort::ALL {
-                if theme::menu_item(ui, name, "", self.settings.sort == sort, true).clicked() {
-                    self.settings.sort = sort;
-                }
-            }
-            theme::menu_rule(ui);
-            if theme::menu_item(ui, "Reverse Order", "", self.settings.sort_back, true).clicked() {
-                self.settings.sort_back = !self.settings.sort_back;
-            }
-        });
-    }
-
     /// Ctrl+F, or the button.
     pub(super) fn search(&mut self) {
         (self.start.browse.searching, self.start.browse.fresh) = (true, true);
     }
 
-    fn search_field(&mut self, ui: &mut Ui, place: Rect) {
-        let id = Id::unique("search-field");
-        let browse = &mut self.start.browse;
-        let before = browse.typed.clone();
-        let edit = TextEdit::singleline(&mut browse.typed).id(id).char_limit(120).hint_text("Search");
-        let inner = place.expand2(vec2(0.0, 2.0));
-        let field = ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| theme::field(ui, edit, Some(inner.width()))).inner;
-        if std::mem::take(&mut browse.fresh) {
-            field.request_focus();
-        }
-        // the arrow keys pass it by: whoever goes about with W and S would start to type
-        let by_arrow = |via| matches!(via, FocusDirection::Up | FocusDirection::Down | FocusDirection::Left | FocusDirection::Right);
-        if field.gained_focus() && ui.memory(|m| m.focused_via()).is_some_and(by_arrow) {
-            field.surrender_focus();
-            self.start.go = true;
-        }
-        let pressed = |key| ui.input(|i| i.key_pressed(key));
-        if field.lost_focus() && pressed(Key::Escape) {
-            browse.end_search();
-        } else if (field.lost_focus() && pressed(Key::Enter)) || (field.has_focus() && pressed(Key::ArrowDown)) {
-            // on to what was found
-            field.surrender_focus();
-            (self.start.cursor, self.start.go) = (None, true);
-            ui.ctx().request_repaint();
-        }
-        if browse.typed != before {
-            self.picked.clear();
-        }
-    }
-
     /// Backspace, the mouse's button for going back, and Ctrl+F.
     pub(super) fn directory_keys(&mut self, ctx: &Context) {
-        if !self.settings.browsing {
+        let browsing = self.settings.browsing;
+        if !browsing && !self.start.starred {
             return;
         }
         let back = ctx.input(|i| i.pointer.button_pressed(eframe::egui::PointerButton::Extra1));
-        if (back || fresh(ctx, Key::Backspace)) && (self.start.browse.end_search() || self.go_up()) {
+        if (back || fresh(ctx, Key::Backspace)) && ((browsing && self.start.browse.end_search()) || self.go_up()) {
             ctx.request_repaint();
         }
-        if fresh_with(ctx, Modifiers::CTRL, Key::F) {
+        if browsing && fresh_with(ctx, Modifiers::CTRL, Key::F) {
             self.search();
         }
     }
@@ -613,20 +504,42 @@ mod tests {
         (settings.show_hidden, settings.sort) = (false, Sort::Size);
         browse.arrange(&settings, &library, false, Vec::new());
         assert_eq!(names(&browse), ["Apex", "Clutch", "Bug", "Ace"]);
-        assert_eq!(browse.shown.lines[1], "7.0 MB · 3 Min Ago");
+        assert_eq!((browse.shown.sizes[1].as_str(), browse.shown.days.len()), ("7.0 MB", 0));
         // the favourites are from everywhere, and nothing is one any more that isn't in the library
         library.star(&native_path("E:\\Best\\Cup.mp4"), true);
         browse.favourites = Some(vec![entry("D:\\Clips\\Bug.mp4", 3, 7), entry("E:\\Best\\Cup.mp4", 8, 2), entry("E:\\Best\\Gone.mp4", 9, 2)]);
         browse.arrange(&settings, &library, true, Vec::new());
-        assert_eq!((names(&browse), browse.shown.lines[1].as_str()), (["Bug", "Cup"].map(String::from).to_vec(), "2.0 MB · 8 Min Ago · Best"));
+        assert_eq!((names(&browse), browse.shown.sizes[1].as_str()), (["Bug", "Cup"].map(String::from).to_vec(), "2.0 MB"));
+        assert!(browse.shown.captions[1].more.ends_with(" · Best") && !browse.shown.captions[0].more.contains("Clips"));
         // the search goes through the folders as well, once they have been looked through
         browse.typed = " c ".into();
         browse.arrange(&settings, &library, false, Vec::new());
         assert_eq!(names(&browse), ["Clutch", "Ace"]);
-        browse.everything = Later::Here(vec![entry("D:\\Clips\\Ace.mp4", 1, 5), entry("D:\\Clips\\Apex\\Cache.mp4", 9, 1)]);
+        browse.all = Some(vec![entry("D:\\Clips\\Ace.mp4", 1, 5), entry("D:\\Clips\\Apex\\Cache.mp4", 9, 1)]);
         browse.changed();
         browse.arrange(&settings, &library, false, Vec::new());
-        assert_eq!((names(&browse), browse.shown.lines[1].as_str()), (["Ace", "Cache"].map(String::from).to_vec(), "1.0 MB · 9 Min Ago · Apex"));
+        assert_eq!(names(&browse), ["Ace", "Cache"]);
+        assert!(browse.shown.captions[1].more.ends_with(" · Apex"));
+        // what was found stays while it is looked for again, and what is renamed or gone is so at once
+        browse.refresh();
+        browse.renamed(&native_path("D:\\Clips\\Ace.mp4"), &native_path("D:\\Clips\\Ice.mp4"));
+        browse.arrange(&settings, &library, false, Vec::new());
+        assert_eq!(names(&browse), ["Ice", "Cache"]);
+        // also when the folder it is in is called something else
+        browse.renamed(&native_path("D:\\Clips\\Apex"), &native_path("D:\\Clips\\Legends"));
+        browse.arrange(&settings, &library, false, Vec::new());
+        assert_eq!(browse.shown.clips[1].path, native_path("D:\\Clips\\Legends\\Cache.mp4"));
+        browse.gone(&native_path("D:\\Clips\\Legends\\Cache.mp4"));
+        browse.arrange(&settings, &library, false, Vec::new());
+        assert_eq!(names(&browse), ["Ice"]);
+        // and what is moved out of the directory is no longer found in it
+        browse.renamed(&native_path("D:\\Clips\\Ice.mp4"), &native_path("D:\\Ice.mp4"));
+        browse.arrange(&settings, &library, false, Vec::new());
+        assert!(names(&browse).is_empty());
+        assert!(browse.end_search() || browse.typed.is_empty());
+        browse.renamed(&native_path("D:\\Clips\\Clutch.mp4"), &native_path("D:\\Clips\\Apex\\Clutch.mp4"));
+        browse.arrange(&settings, &library, false, Vec::new());
+        assert!(!names(&browse).contains(&"Clutch".to_owned()) && !names(&browse).is_empty());
     }
 
     #[test]

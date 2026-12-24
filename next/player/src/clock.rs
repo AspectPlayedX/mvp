@@ -24,22 +24,94 @@ pub fn clock(seconds: f64, detail: Detail) -> String {
     }
 }
 
-/// 21:23, or 9:23 PM where Windows is set to that.
+/// A day by the calendar on the wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Day {
+    pub year: i64,
+    /// 1-12
+    pub month: i64,
+    pub day: i64,
+}
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/// The day and the minute in it, by the clock on the wall.
+fn on_the_wall(at: SystemTime) -> (Day, i64) {
+    let now = local(at);
+    #[cfg(windows)]
+    let [year, month, day, hour, minute] = [now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute].map(i64::from);
+    #[cfg(not(windows))]
+    let [year, month, day, hour, minute] = [now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min].map(i64::from);
+    (Day { year, month, day }, hour * 60 + minute)
+}
+
+/// How many minutes there are from what a clock on the wall said then (year, month, day, hour, minute) to this.
+pub fn minutes_from([year, month, day, hour, minute]: [i64; 5], to: SystemTime) -> i64 {
+    let (end, minutes) = on_the_wall(to);
+    (end.number() - Day { year, month, day }.number()) * 24 * 60 + minutes - hour * 60 - minute
+}
+
+impl Day {
+    pub fn of(at: SystemTime) -> Day {
+        on_the_wall(at).0
+    }
+
+    /// Days since 1 January 1970. The year begins in March here, so that the odd day is its last.
+    fn number(self) -> i64 {
+        let (year, month) = if self.month > 2 { (self.year, self.month - 3) } else { (self.year - 1, self.month + 9) };
+        let (age, year) = (year.div_euclid(400), year.rem_euclid(400));
+        age * 146_097 + year * 365 + year / 4 - year / 100 + (153 * month + 2) / 5 + self.day - 1 - 719_468
+    }
+
+    /// "Today", "Yesterday", "Monday", then "15 December" and "15 December 2025".
+    pub fn told(self, today: Day) -> String {
+        let written = || self.written();
+        match today.number() - self.number() {
+            0 => "Today".into(),
+            1 => "Yesterday".into(),
+            // 1970 began on a Thursday
+            2..=6 => DAYS[(self.number() + 3).rem_euclid(7) as usize].into(),
+            _ if self.year == today.year => written(),
+            _ => format!("{} {}", written(), self.year),
+        }
+    }
+}
+
+impl Day {
+    fn written(self) -> String {
+        format!("{} {}", self.day, MONTHS[(self.month - 1).clamp(0, 11) as usize])
+    }
+
+    /// "15 December", where the day is told by another name.
+    pub fn date(self, today: Day) -> Option<String> {
+        (0..=6).contains(&(today.number() - self.number())).then(|| self.written())
+    }
+}
+
+/// By the clock on the wall.
 #[cfg(windows)]
-pub fn time_of_day(at: SystemTime) -> String {
-    use windows::core::PCWSTR;
+fn local(at: SystemTime) -> windows::Win32::Foundation::SYSTEMTIME {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     // Windows counts tenths of a microsecond from the year 1601
     let since = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64 / 100) + 116_444_736_000_000_000;
     let file = FILETIME { dwLowDateTime: since as u32, dwHighDateTime: (since >> 32) as u32 };
-    let (mut utc, mut local, mut text) = (SYSTEMTIME::default(), SYSTEMTIME::default(), [0; 32]);
-    let written = unsafe {
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
         let _ = FileTimeToSystemTime(&file, &mut utc);
         let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
-        GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&local), PCWSTR::null(), Some(&mut text))
-    };
+    }
+    local
+}
+
+/// 21:23, or 9:23 PM where Windows is set to that.
+#[cfg(windows)]
+pub fn time_of_day(at: SystemTime) -> String {
+    use windows::core::PCWSTR;
+    use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+    let mut text = [0; 32];
+    let written = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&local(at)), PCWSTR::null(), Some(&mut text)) };
     // it counts the zero at the end as well
     String::from_utf16_lossy(&text[..(written.max(1) - 1) as usize])
 }
@@ -114,6 +186,23 @@ mod tests {
         assert!(one.contains(|c: char| c.is_ascii_digit()) && one.chars().count() >= 4, "{one}");
         assert_ne!(one, next);
         assert_eq!(at(86_400), one, "a day later");
+    }
+
+    #[test]
+    fn days_are_told_by_their_names_for_a_week() {
+        let day = |year, month, day| Day { year, month, day };
+        let today = day(2026, 12, 23);
+        let told = |y, m, d| day(y, m, d).told(today);
+        assert_eq!([told(2026, 12, 23), told(2026, 12, 22), told(2026, 12, 21), told(2026, 12, 17)], ["Today", "Yesterday", "Monday", "Thursday"]);
+        // the same day of the week would be today's name
+        assert_eq!([told(2026, 12, 16), told(2025, 12, 23)], ["16 December", "23 December 2025"]);
+        // a clock that was set back
+        assert_eq!(told(2026, 12, 24), "24 December");
+        assert_eq!(day(1970, 1, 1).number(), 0);
+        assert_eq!([day(2024, 3, 1).number() - day(2024, 2, 28).number(), day(2026, 3, 1).number() - day(2026, 2, 28).number()], [2, 1]);
+        assert_eq!(day(2026, 1, 1).told(day(2026, 1, 3)), "Thursday");
+        let now = Day::of(SystemTime::now());
+        assert_eq!(now.told(now), "Today");
     }
 
     #[cfg(not(windows))]

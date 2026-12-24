@@ -153,13 +153,6 @@ pub fn folder(p: &Painter, c: Pos2, color: Color32) {
     p.add(Shape::closed_line(outline.iter().map(|(x, y)| c + vec2(*x, *y)).collect(), Stroke::new(LINE, color)));
 }
 
-/// One that is hidden: struck through, with a gap beside the stroke in the colour it lies on.
-pub fn folder_hidden(p: &Painter, c: Pos2, color: Color32, ground: Color32) {
-    folder(p, c, color);
-    stroked(p, c, ground, 4.5, &[(-7.0, 8.5), (7.5, -6.0)]);
-    stroked(p, c, color, LINE, &[(-7.5, 8.0), (7.5, -7.0)]);
-}
-
 /// Five points, one of them up.
 pub fn star(p: &Painter, c: Pos2, color: Color32, full: bool) {
     // its middle lies higher than that of the circle around it
@@ -180,6 +173,14 @@ pub fn search(p: &Painter, c: Pos2, color: Color32) {
     stroked(p, c, color, LINE, &[(2.3, 2.3), (6.4, 6.4)]);
 }
 
+/// Three lines, each shorter than the one before: an order.
+pub fn sort(p: &Painter, c: Pos2, color: Color32) {
+    let c = sharp(p, c);
+    for (y, right) in [(-4.0, 6.5), (0.0, 3.0), (4.0, -1.0)] {
+        stroked(p, c, color, LINE, &[(-6.5, y), (right, y)]);
+    }
+}
+
 /// Out of a folder, into the one it is in.
 pub fn up(p: &Painter, c: Pos2, color: Color32) {
     let c = sharp(p, c);
@@ -192,6 +193,12 @@ pub fn dots(p: &Painter, c: Pos2, color: Color32) {
     for x in [-5.0, 0.0, 5.0] {
         p.circle_filled(c + vec2(x, 0.0), 1.5, color);
     }
+}
+
+/// A clip that no picture can be made of.
+pub fn clip(p: &Painter, c: Pos2, color: Color32) {
+    p.rect_stroke(Rect::from_center_size(sharp(p, c), vec2(21.0, 15.0)), 3.0, Stroke::new(LINE, color), StrokeKind::Middle);
+    filled(p, c, color, &[(-2.4, -3.8), (4.2, 0.0), (-2.4, 3.8)]);
 }
 
 pub fn chevron(p: &Painter, c: Pos2, color: Color32) {
@@ -225,15 +232,28 @@ pub fn menu_tick(p: &Painter, left: Pos2, color: Color32) {
     stroked(p, left, color, 1.6, &[(9.0, 0.5), (12.5, 4.0), (19.5, -4.0)]);
 }
 
-/// The player's own mark without its plate: a play triangle cut in two, and the piece you keep in yellow.
-pub fn mark(p: &Painter, c: Pos2, height: f32, opacity: f32) {
-    // on the 256 grid of the app icon, whose triangle is 168 tall and 145.5 wide
-    let k = height / 168.0;
-    let at = |x: f32, y: f32| ((x - 144.75) * k, (y - 128.0) * k);
-    let points = |list: [(f32, f32); 4]| list.map(|(x, y)| at(x, y));
-    filled(p, c, crate::theme::T1.gamma_multiply(opacity), &points([(72.0, 44.0), (123.0, 73.4), (123.0, 182.6), (72.0, 212.0)]));
-    let kept = [at(137.0, 81.5), at(217.5, 128.0), at(137.0, 174.5)];
-    filled(p, c, crate::theme::MARKER.gamma_multiply(opacity), &kept);
+/// The player's own mark without its tile: a play shape cut in two, yellow where it lies behind the glass. `left`: the middle
+/// of its upright edge.
+pub fn mark(p: &Painter, left: Pos2, height: f32, opacity: f32) {
+    // on a grid of 28: the middles of the round corners, how round they are, and where the cut begins and ends
+    const BACK: f32 = 1.6;
+    const TIP: f32 = 23.422;
+    const APART: f32 = 11.311;
+    const ROUND: f32 = 1.6;
+    const CUT: [f32; 2] = [9.0, 11.0];
+    let k = height / (2.0 * (APART + ROUND));
+    let at = |x: f32, y: f32| (x * k, y * k);
+    // the sides fall by 1 in 2
+    let side = |x: f32| APART + ROUND * 1.25f32.sqrt() - (x - BACK) / 2.0;
+    let turn = 2f32.atan();
+    let arc = |x: f32, y: f32, from: f32, to: f32| (0..=6).map(move |i| from + (to - from) * i as f32 / 6.0).map(move |a| at(x + ROUND * a.cos(), y - ROUND * a.sin()));
+    let mut behind: Vec<_> = arc(BACK, -APART, std::f32::consts::PI, turn).collect();
+    behind.extend([at(CUT[0], -side(CUT[0])), at(CUT[0], side(CUT[0]))]);
+    behind.extend(arc(BACK, APART, -turn, -std::f32::consts::PI));
+    filled(p, left, crate::theme::MARKER.gamma_multiply(opacity), &behind);
+    let mut before = vec![at(CUT[1], side(CUT[1])), at(CUT[1], -side(CUT[1]))];
+    before.extend(arc(TIP, 0.0, turn, -turn));
+    filled(p, left, crate::theme::T1.gamma_multiply(opacity), &before);
 }
 
 /// For the rows of the menus. Each stands for one thing that can be done, and for nothing else.

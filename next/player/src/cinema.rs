@@ -15,8 +15,10 @@ use crate::scene::{self, Target};
 use crate::subtitles::Look;
 use crate::transport::{Now, Transport};
 
-/// Two lines, so that everything there is to choose can be seen on them.
-const SAMPLE: &str = "memory://1\n00:00:00,000 --> 99:00:00,000\nThe quick brown fox\njumps over the lazy dog\n";
+/// Two lines, so that everything there is to choose can be seen on them. For when nothing is being said.
+const SAMPLE: &str = "The quick brown fox\njumps over the lazy dog";
+/// A page of signs or a song is more than a look can be judged on.
+const MOST_LINES: usize = 4;
 
 /// What a dialog wants to have shown.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,8 +26,8 @@ pub struct Show {
     pub file: PathBuf,
     /// only this stretch of it, in seconds
     pub part: Option<(f64, f64)>,
-    /// words to try a look on; without them there are no subtitles at all
-    pub sample: bool,
+    /// what the subtitles say there, to try a look on. It stands still then; without them there are no subtitles at all
+    pub words: Option<String>,
 }
 
 #[derive(Default)]
@@ -98,8 +100,8 @@ impl Cinema {
         let Some(show) = want else { return screen.transport.close() };
         let mpv = &screen.transport.mpv;
         mpv.set("end", &show.part.map_or("none".into(), |(_, end)| format!("{end:.3}")));
-        mpv.set("sub-visibility", if show.sample { "yes" } else { "no" });
-        if show.sample {
+        mpv.set("sub-visibility", if show.words.is_some() { "yes" } else { "no" });
+        if show.words.is_some() {
             mpv.set_look(&plain(look));
         }
         screen.transport.limit(show.part);
@@ -111,7 +113,11 @@ impl Cinema {
         let Some(screen) = &mut self.screen else { return };
         for event in screen.transport.listen() {
             match event {
-                Event::Loaded(_) if self.showing.as_ref().is_some_and(|show| show.sample) => screen.transport.mpv.command(&["sub-add", SAMPLE, "select"]),
+                Event::Loaded(_) => {
+                    if let Some(words) = self.showing.as_ref().and_then(|show| show.words.as_ref()) {
+                        screen.transport.mpv.command(&["sub-add", &as_file(words), "select"]);
+                    }
+                }
                 Event::Seeked => self.ready = self.showing.is_some(),
                 _ => {}
             }
@@ -181,6 +187,15 @@ impl Cinema {
     }
 }
 
+/// A file with subtitles that say just this, all the time.
+fn as_file(words: &str) -> String {
+    // these begin what isn't said but done with it, and an empty line would be its end
+    let plain: String = words.chars().filter(|c| !matches!(c, '{' | '}' | '\\' | '<' | '>')).collect();
+    let lines: Vec<_> = plain.lines().map(str::trim).filter(|line| !line.is_empty()).take(MOST_LINES).collect();
+    let said = if lines.is_empty() { SAMPLE.to_owned() } else { lines.join("\n") };
+    format!("memory://1\n00:00:00,000 --> 99:00:00,000\n{said}\n")
+}
+
 /// The sample has no style of its own that would have to be overridden, and an older mpv loses a line while it changes that.
 fn plain(look: &Look) -> Look {
     Look { over_styled: false, ..look.clone() }
@@ -240,6 +255,22 @@ impl Canvas {
             // its first row first, as egui has its pictures
             self.renderer.draw(target.framebuffer(), size, false);
             gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_said_is_shown_as_it_is_and_something_else_when_nothing_is() {
+        let said = |words: &str| as_file(words).strip_prefix("memory://1\n00:00:00,000 --> 99:00:00,000\n").unwrap().to_owned();
+        assert_eq!(said("Where were you?\n– At home."), "Where were you?\n– At home.\n");
+        assert_eq!(said(" Up {there}\n\n \nand <here> "), "Up there\nand here\n");
+        assert_eq!(said("1\n2\n3\n4\n5"), "1\n2\n3\n4\n");
+        for nothing in ["", " \n ", "{}"] {
+            assert_eq!(said(nothing), format!("{SAMPLE}\n"));
         }
     }
 }

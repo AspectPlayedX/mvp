@@ -138,9 +138,23 @@ pub fn move_into(file: &Path, dir: &Path) -> Result<PathBuf, String> {
     move_to(file, &to).map(|()| to)
 }
 
+/// Here a file can be moved at any time: whoever has it open keeps it.
+pub fn is_free(_file: &Path) -> bool {
+    true
+}
+
 /// Never over another file. On another disk it is whole before it gets its name, and only then does the original go.
 pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
-    let Err(why) = rename_only(from, to) else { return Ok(()) };
+    if bring_to(from, to)? {
+        // both are there, which is better than neither
+        return fs::remove_file(from).map_err(|_| "Copied, Original Kept".into());
+    }
+    Ok(())
+}
+
+/// The same, but on another disk the original stays. Returns whether it did.
+pub fn bring_to(from: &Path, to: &Path) -> Result<bool, String> {
+    let Err(why) = rename_only(from, to) else { return Ok(false) };
     if why.raw_os_error() != Some(libc::EXDEV) {
         return Err(reason(&why));
     }
@@ -156,8 +170,7 @@ pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&half);
         return Err(reason(&why));
     }
-    // both are there, which is better than neither
-    fs::remove_file(from).map_err(|_| "Copied, Original Kept".into())
+    Ok(true)
 }
 
 /// Not longer than names can be, whatever the file's own is.

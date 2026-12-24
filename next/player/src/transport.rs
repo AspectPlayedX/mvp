@@ -186,6 +186,7 @@ impl Transport {
         for event in &events {
             match event {
                 Event::Loaded(_) => self.loaded = true,
+                Event::NoSubtitles(_) => {}
                 Event::Failed(_) => {
                     self.forget();
                     (self.loaded, self.opening) = (false, false);

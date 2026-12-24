@@ -1,6 +1,6 @@
-//! The small picture over the timeline that keeps up with the pointer. The whole clip is read once, quickly, into small
-//! pictures (see `recoder::Reel`): a short one before anybody asks, a longer one from where the pointer is. They wait in a temporary file rather than in memory,
-//! and it goes with the clip.
+//! The small picture that keeps up with the pointer, over the timeline and on the start screen. The whole clip is read once,
+//! quickly, into small pictures (see `recoder::Reel`): a short one before anybody asks, a longer one from where the pointer
+//! is. They wait in a temporary file rather than in memory, and it goes with the clip.
 
 use std::fs::{File, OpenOptions};
 use std::ops::Range;
@@ -25,6 +25,11 @@ const PATIENCE: Duration = Duration::from_secs(3);
 const ALONG: usize = 40;
 /// Starting another ffmpeg where the pointer is now takes about as long as reading on for this many seconds.
 const RESTART: f64 = 0.8;
+/// What is read within so many seconds isn't broken off, wherever the pointer has gone: moving to and fro it would never end.
+const SOON: f64 = 3.0;
+/// So many pictures tell how fast they come, or a second of them where they come slowly: the graphics card takes its time
+/// over the first ones.
+const TELLING: usize = 20;
 /// A picture this many steps away still shows the moment.
 const NEAR: usize = 2;
 
@@ -45,7 +50,9 @@ struct State {
 impl State {
     /// The picture to go for, while anybody cares.
     fn wanted(&self) -> Option<usize> {
-        self.wanted.filter(|(_, since)| !self.quit && (self.whole || since.elapsed() < PATIENCE)).map(|(picture, _)| picture)
+        // the picture itself is always seen to: one that takes longer would be begun anew each time
+        let cared_for = |picture: usize, since: Instant| self.whole || !self.settled[picture] || since.elapsed() < PATIENCE;
+        self.wanted.filter(|(picture, since)| !self.quit && cared_for(*picture, *since)).map(|(picture, _)| picture)
     }
 }
 
@@ -67,8 +74,9 @@ pub struct Preview {
 static WAY: AtomicUsize = AtomicUsize::new(0);
 
 impl Preview {
-    pub fn new(ctx: &Context, tools: &Tools, info: &MediaInfo, keyframes: &Keyframes, duration: f64) -> Preview {
-        let desk = Reel::plan(info, keyframes, duration).and_then(|plan| {
+    /// The pictures fit in `fit`, and those around `from` are read first.
+    pub fn new(ctx: &Context, tools: &Tools, info: &MediaInfo, keyframes: Option<&Keyframes>, duration: f64, fit: [f64; 2], from: f64) -> Preview {
+        let desk = Reel::plan(info, keyframes, duration, fit).and_then(|plan| {
             let state = State {
                 wanted: None,
                 whole: duration <= SHORT,
@@ -83,7 +91,7 @@ impl Preview {
         });
         let preview = Preview { desk };
         if duration <= SHORT {
-            preview.want(0.0);
+            preview.want(from);
         }
         preview
     }
@@ -92,8 +100,11 @@ impl Preview {
     pub fn want(&self, time: f64) {
         let Some(desk) = &self.desk else { return };
         let mut state = desk.lock();
-        state.wanted = Some((desk.plan.at(time), Instant::now()));
-        if state.running || state.settled.iter().all(|s| *s) {
+        let picture = desk.plan.at(time);
+        // a pointer that rests has what it wants
+        let same = state.wanted.is_some_and(|(before, _)| before == picture) && state.settled[picture];
+        state.wanted = Some((picture, Instant::now()));
+        if state.running || same || state.settled.iter().all(|s| *s) {
             return;
         }
         state.running = true;
@@ -108,6 +119,21 @@ impl Preview {
         let desk = self.desk.as_ref()?;
         let (state, picture) = (desk.lock(), desk.plan.at(time));
         (0..=NEAR).flat_map(|by| [picture.checked_sub(by), Some(picture + by)]).flatten().find(|i| state.have.get(*i) == Some(&true))
+    }
+
+    /// The moment it shows.
+    pub fn time(&self, picture: usize) -> f64 {
+        self.desk.as_ref().map_or(0.0, |desk| desk.plan.time(picture))
+    }
+
+    /// How wide they are, in pixels.
+    pub fn width(&self) -> u32 {
+        self.desk.as_ref().map_or(0, |desk| desk.plan.size()[0])
+    }
+
+    /// Whether nothing of the clip is being read.
+    pub fn is_done(&self) -> bool {
+        self.desk.as_ref().is_none_or(|desk| !desk.lock().running)
     }
 
     pub fn image(&self, picture: usize) -> Option<ColorImage> {
@@ -211,6 +237,19 @@ fn next_parts(plan: &Reel, settled: &[bool], wanted: usize) -> Option<Range<usiz
     Some(from..to)
 }
 
+/// Whether a run that has just read picture `i`, and would go on to `last`, is broken off: another one would be at the pointer's
+/// picture sooner. `read` is how many it has read, and in how many seconds.
+fn is_elsewhere(plan: &Reel, settled: &[bool], wanted: usize, i: usize, last: usize, read: (usize, f64)) -> bool {
+    let speed = read.0 as f64 / read.1.max(0.001);
+    let told = read.0 > TELLING || read.1 > 1.0;
+    if settled[wanted] || !told || (last - i) as f64 <= SOON * speed {
+        return false;
+    }
+    // where the other one would begin: that may be right here, or even before what this one has read so far
+    let begins = || next_parts(plan, settled, wanted).map_or(i, |next| plan.pictures(next).start);
+    wanted < i || begins().checked_sub(i + 1).is_some_and(|ahead| ahead > 0 && ahead as f64 > RESTART * speed)
+}
+
 fn work(desk: &Desk) {
     loop {
         let (parts, way, run) = {
@@ -218,12 +257,15 @@ fn work(desk: &Desk) {
             let next = state.wanted().and_then(|picture| next_parts(&desk.plan, &state.settled, picture));
             let Some(parts) = next else {
                 state.running = false;
+                // whoever waits for it to end, to have another clip read, isn't drawn otherwise
+                desk.ctx.request_repaint();
                 return;
             };
             state.run = Canceller::default();
             (parts, state.way, state.run.clone())
         };
         let mut first: Option<(Instant, usize)> = None;
+        let last = desk.plan.pictures(parts.clone()).end;
         let got = |i: usize, picture: &[u8]| {
             let written = write_all(&desk.file, picture, (i * desk.plan.bytes()) as u64).is_some();
             let mut state = desk.lock();
@@ -233,10 +275,7 @@ fn work(desk: &Desk) {
             if wanted.abs_diff(i) <= NEAR {
                 desk.ctx.request_repaint();
             }
-            let speed = (i - from) as f64 / began.elapsed().as_secs_f64().max(0.001);
-            let far = wanted > i && i - from > 10 && (wanted - i) as f64 > RESTART * speed;
-            let elsewhere = !state.settled[wanted] && (wanted < i || far);
-            if elsewhere {
+            if is_elsewhere(&desk.plan, &state.settled, wanted, i, last, (i - from, began.elapsed().as_secs_f64())) {
                 run.cancel();
             }
         };
@@ -268,7 +307,7 @@ mod tests {
         let (mut info, mut video) = (MediaInfo::default(), recoder::Video::default());
         (video.width, video.height) = (1920, 1080);
         info.video = Some(video);
-        Reel::plan(&info, &Keyframes { times: vec![0.0, 2.0, 6.05, 8.0], codec: "h264".into() }, 10.0).unwrap()
+        Reel::plan(&info, Some(&Keyframes { times: vec![0.0, 2.0, 6.05, 8.0], codec: "h264".into() }), 10.0, Reel::SMALL).unwrap()
     }
 
     #[test]
@@ -287,6 +326,60 @@ mod tests {
         assert_eq!(next_parts(&plan, &settled, 5), Some(1..2));
         settled.fill(true);
         assert_eq!(next_parts(&plan, &settled, 5), None);
+    }
+
+    /// How many runs it takes to get to the picture `wanted`, at so many pictures a second. None: it never does.
+    fn runs(plan: &Reel, settled: &mut [bool], wanted: usize, speed: f64) -> Option<usize> {
+        (1..20).find(|_| {
+            let pictures = plan.pictures(next_parts(plan, settled, wanted).unwrap());
+            let (first, last) = (pictures.start, pictures.end);
+            for i in pictures {
+                settled[i] = true;
+                if is_elsewhere(plan, settled, wanted, i, last, (i - first, (i - first) as f64 / speed)) {
+                    break;
+                }
+            }
+            settled[wanted]
+        })
+    }
+
+    #[test]
+    fn however_slowly_they_come_the_pointers_picture_comes() {
+        let (mut info, mut video) = (MediaInfo::default(), recoder::Video::default());
+        (video.width, video.height) = (1920, 1080);
+        info.video = Some(video);
+        for duration in [30.0, 60.0, 120.0, 180.0, 300.0, 900.0] {
+            let plan = Reel::plan(&info, None, duration, Reel::SMALL).unwrap();
+            for speed in [0.4, 1.9, 2.5, 4.5, 7.0, 12.0, 30.0, 120.0] {
+                for wanted in [0, plan.count() / 2, plan.count() - 1] {
+                    let mut settled = vec![false; plan.count()];
+                    assert_eq!(runs(&plan, &mut settled, wanted, speed), Some(1), "{duration} s, {speed} a second, to {wanted}");
+                }
+            }
+            // the pointer has gone far ahead of a run: that is left, but nothing it has read is read again without end
+            let mut settled = vec![false; plan.count()];
+            settled[..plan.count() / 10].fill(true);
+            let (i, last) = (plan.count() / 10 - 1, plan.count());
+            if last as f64 > 60.0 {
+                assert!(is_elsewhere(&plan, &settled, last - 1, i, last, (30, 10.0)), "{duration} s");
+            }
+            assert!(runs(&plan, &mut settled, last - 1, 3.0).is_some());
+        }
+    }
+
+    #[test]
+    fn a_picture_is_seen_to_until_it_is_there_and_no_longer() {
+        let mut state = State { wanted: None, whole: false, have: vec![false; 4], settled: vec![false; 4], way: 0, running: false, run: Canceller::default(), quit: false };
+        assert_eq!(state.wanted(), None);
+        let Some(long_ago) = Instant::now().checked_sub(2 * PATIENCE) else { return };
+        state.wanted = Some((2, long_ago));
+        assert_eq!(state.wanted(), Some(2), "however long it takes");
+        state.settled[2] = true;
+        assert_eq!(state.wanted(), None, "nobody has asked for more since");
+        state.wanted = Some((2, Instant::now()));
+        assert_eq!(state.wanted(), Some(2));
+        state.quit = true;
+        assert_eq!(state.wanted(), None);
     }
 
     #[test]

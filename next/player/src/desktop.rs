@@ -16,6 +16,25 @@ pub enum Progress {
     Failed,
 }
 
+/// One of the buttons under the window's preview on the taskbar.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaButton {
+    Previous,
+    PlayPause,
+    Next,
+}
+
+/// Which of them can be pressed, and whether the one in the middle pauses.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MediaButtons {
+    pub previous: bool,
+    pub play: bool,
+    pub next: bool,
+    pub playing: bool,
+}
+
 /// What must not go to sleep while nobody touches the mouse.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Awake {
@@ -36,6 +55,8 @@ pub struct Preferences {
     pub message: f32,
     /// longest time between the clicks of a double-click, in seconds
     pub double_click: f32,
+    /// how many lines one notch of the wheel is
+    pub lines: f32,
     pub high_contrast: bool,
 }
 

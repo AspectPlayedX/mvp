@@ -385,13 +385,23 @@ mod tests {
         });
     }
 
+    /// What this thread believes of the mouse. The real one may be in use, and would begin a drag that nothing ends.
+    fn button(down: bool) {
+        let mut keys = [0; 256];
+        keys[VK_LBUTTON.0 as usize] = if down { 0x80 } else { 0 };
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&keys) }.unwrap();
+        assert_eq!(unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0, down);
+    }
+
     #[test]
     fn nothing_is_dragged_once_the_button_is_up() {
         with_window(|_, native| {
+            button(true);
             native.drag_out(&["Cargo.toml".into()]);
             assert_eq!(*native.drags().pulled.borrow(), [std::path::absolute("Cargo.toml").unwrap()]);
             let mut message = MSG::default();
             while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                button(false);
                 unsafe { DispatchMessageW(&message) };
             }
             assert!(native.drags().pulled.borrow().is_empty() && !native.dragging());

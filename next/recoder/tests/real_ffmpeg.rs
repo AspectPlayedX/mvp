@@ -424,19 +424,20 @@ fn clips_from_phones_come_out_upright_everywhere() {
     assert!(far < 8.0, "the still is turned: {far}");
 }
 
-/// The small pictures of a whole clip, by every way there is on this computer.
-fn reeled(room: &Room, source: &Path) -> Vec<(Way, Reel, Vec<Vec<u8>>)> {
-    let info = room.probe(source);
-    let reel = Reel::plan(&info, &keyframes(&room.tools, source, &Canceller::default()), info.duration).unwrap();
+/// The small pictures of a whole clip, by every way there is on this computer, with its keyframes known and without.
+fn reeled(room: &Room, source: &Path) -> Vec<(String, Reel, Vec<Vec<u8>>)> {
+    let (info, keys) = (room.probe(source), keyframes(&room.tools, source, &Canceller::default()));
     let mut by_way = Vec::new();
-    for way in Way::ALL {
+    for (way, keys) in Way::ALL.into_iter().flat_map(|way| [(way, Some(&keys)), (way, None)]) {
+        let reel = Reel::plan(&info, keys, info.duration, Reel::SMALL).unwrap();
         let mut pictures: Vec<Vec<u8>> = vec![Vec::new(); reel.count()];
         // in two goes, as the player does
         let half = reel.parts().div_ceil(2);
         let read = [0..half, half..reel.parts()].into_iter().filter(|parts| !parts.is_empty()).try_for_each(|parts| reel.read(&room.tools, parts, way, &Canceller::default(), |i, picture| pictures[i] = picture.to_vec()));
+        let way = format!("{way:?}{}", if keys.is_some() { "" } else { " without keyframes" });
         match read {
-            Ok(()) => by_way.push((way, reel.clone(), pictures)),
-            Err(why) => eprintln!("skipped {way:?}: {why}"),
+            Ok(()) => by_way.push((way, reel, pictures)),
+            Err(why) => eprintln!("skipped {way}: {why}"),
         }
     }
     by_way

@@ -54,9 +54,11 @@ impl Sound {
     }
 }
 
-/// Those of the tracks that there are and that can be heard, in order, and how loud.
+/// Those of the tracks that there are and that can be heard, in order, and how loud. All of them where none of those is there
+/// any more: the clip has been made anew since they were chosen, with its sound in fewer tracks.
 pub(crate) fn voices(info: &MediaInfo, heard: &[usize]) -> Vec<(usize, f32)> {
-    let heard = |track: &usize| heard.contains(track);
+    let anew = !heard.is_empty() && heard.iter().all(|track| *track >= info.audio.len());
+    let heard = |track: &usize| anew || heard.contains(track);
     let tracks = (0..info.audio.len()).filter(heard).map(|track| (track, info.audio[track].level));
     tracks.filter(|(_, level)| *level > 0.0).collect()
 }
@@ -154,6 +156,7 @@ mod tests {
         let replay = info(&[("aac", 146.3), ("aac", 38.0)]);
         assert_eq!(Sound::choose(&replay, &[1, 0, 1, 7], 96, plays_everywhere), Sound::Encode { tracks: vec![(0, 1.0), (1, 1.0)], kbps: 96 });
         assert_eq!(Sound::choose(&replay, &[], 96, plays_everywhere), Sound::Silent);
+        assert_eq!(Sound::choose(&replay, &[2, 3], 96, plays_everywhere), Sound::Encode { tracks: vec![(0, 1.0), (1, 1.0)], kbps: 96 }, "it has fewer now");
         assert_eq!(Sound::choose(&info(&[]), &[0], 96, plays_everywhere), Sound::Silent);
         let graph = mix(1, &[(0, 1.0), (2, 1.0)], (1.5, f64::INFINITY), "t");
         assert_eq!(

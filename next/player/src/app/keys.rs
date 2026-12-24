@@ -3,9 +3,10 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Context, EventFilter, FocusDirection, Key, Modifiers, PointerButton};
+use eframe::egui::{self, Context, EventFilter, FocusDirection, Id, Key, Modifiers, PointerButton};
 
 use super::files::Answer;
+use super::shelf::Far;
 use super::{dialogs::Panel, sound, Facts, Player};
 use crate::chrome::speed_text;
 use crate::features::Feature;
@@ -63,7 +64,8 @@ impl Player {
         }
         // egui has already taken the ring away. On a clip it goes first; on the page it is where the keyboard is, and that
         // is given up last
-        if pressed(Key::Escape) && (self.clip.is_none() || !self.ringed) && !self.back(ctx, f) {
+        // while clips are being pulled it is for those
+        if self.pull.is_none() && pressed(Key::Escape) && (self.clip.is_none() || !self.ringed) && !self.back(ctx, f) {
             self.start.near = false;
         }
         self.ringed = ctx.memory(|m| m.focused()).is_some();
@@ -143,10 +145,13 @@ impl Player {
         }
     }
 
-    /// On the start page: W, A, S and D as well as the arrow keys go from one clip or folder to the next. egui moves the
-    /// focus itself, and Enter opens what has it.
+    /// On the start page: W, A, S and D as well as the arrow keys go from one clip or folder to the next, and Enter opens
+    /// what has the focus.
     fn page_keys(&mut self, ctx: &Context, f: &Facts) {
         let nowhere = ctx.memory(|m| m.focused()).is_none();
+        // egui would take whatever is nearest, wherever that is
+        let in_bar = ctx.memory(|m| m.focused()).and_then(|id| self.beside_in_bar(id));
+        let near = self.start.near && !nowhere && in_bar.is_none();
         let mut moves = false;
         for (letter, arrow, way) in ARROWS {
             // only looked at: egui goes by them as well
@@ -164,11 +169,34 @@ impl Player {
             } else if goes {
                 self.picked.stop_extending();
             }
+            if goes && near {
+                self.start.way = Some(way);
+                ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+            }
+            if let Some([left, right]) = in_bar.filter(|_| goes) {
+                ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+                let to = match way {
+                    FocusDirection::Left => left,
+                    FocusDirection::Right => right,
+                    FocusDirection::Down => {
+                        self.start.go = true;
+                        None
+                    }
+                    _ => None,
+                };
+                to.into_iter().for_each(|id| ctx.memory_mut(|m| m.request_focus(id)));
+            }
             moves |= goes;
         }
         if moves && nowhere {
             self.start.go = true;
             ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+        }
+        for (key, far) in [(Key::PageUp, Far::Pages(-1.0)), (Key::PageDown, Far::Pages(1.0)), (Key::Home, Far::Top), (Key::End, Far::Foot)] {
+            if repeated(ctx, key) > 0 {
+                self.picked.stop_extending();
+                self.start.far = Some(far);
+            }
         }
         if fresh_with(ctx, Modifiers::CTRL, Key::A) {
             self.picked.want_all();
@@ -195,6 +223,15 @@ impl Player {
             self.put_all_away(ctx, files);
         }
         self.copy_picked(ctx, files(self));
+    }
+
+    /// What is at the left and at the right of something in the start screen's title bar.
+    fn beside_in_bar(&self, id: Id) -> Option<[Option<Id>; 2]> {
+        let mut handles: Vec<(f32, Id)> = self.start.handles.iter().filter_map(|(place, id)| Some((place.left(), (*id)?))).collect();
+        handles.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let at = handles.iter().position(|(_, handle)| *handle == id)?;
+        let id = |at: usize| handles.get(at).map(|(_, id)| *id);
+        Some([at.checked_sub(1).and_then(id), id(at + 1)])
     }
 
     /// While the list of clips is out, the keys that go up and down go through that. Left and right still move the clip.
@@ -410,7 +447,7 @@ impl Player {
     }
 
     /// The next or previous clip of the folder.
-    fn flip(&mut self, ctx: &Context, by: isize, now: f64) {
+    pub(super) fn flip(&mut self, ctx: &Context, by: isize, now: f64) {
         let Some(clip) = &self.clip else { return };
         if let Some(path) = self.folder.beside(&clip.path, by).map(ToOwned::to_owned) {
             let playing = self.transport.now();

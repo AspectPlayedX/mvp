@@ -24,6 +24,8 @@ const LAPS: usize = 1000;
 
 /// Marks the reply to a seek, to hear about one mpv refused.
 const SEEK_REPLY: u64 = 1;
+/// From here on they are about subtitles that were added, each with a number of its own.
+const ADD_REPLY: u64 = 2;
 
 #[cfg(windows)]
 mod system {
@@ -162,6 +164,8 @@ pub enum Event {
     Failed(String),
     /// a jump is done and its picture is up, or mpv refused it
     Seeked,
+    /// the file that was to be added has no subtitles that mpv can read: the number `Mpv::add_subtitles` gave it
+    NoSubtitles(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +280,8 @@ struct Reported {
     idle: bool,
     /// the audio tracks chosen for the file that is being opened, empty when the choice was left to mpv
     heard: Vec<i64>,
+    /// the subtitles that are on screen, if they are text
+    words: String,
     /// what mpv was last told about the sound (see `mix`)
     mixed: [(&'static str, String); 3],
     /// there is a window to show pictures in
@@ -298,6 +304,7 @@ impl Default for Reported {
             pictured: false,
             fps: 0.0,
             tracks: Arc::default(),
+            words: String::new(),
             path: PathBuf::new(),
             looped: false,
             idle: true,
@@ -331,7 +338,12 @@ fn within_lap(position: f64, total: f64) -> (f64, f64, f64) {
     (lap, (position - lap).max(0.0), length)
 }
 
-pub const SUBTITLES: [&str; 5] = ["srt", "ass", "ssa", "vtt", "sub"];
+/// Files with subtitles that mpv can read.
+pub const SUBTITLES: [&str; 11] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "lrc", "scc", "mks"];
+
+pub fn are_subtitles(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| SUBTITLES.contains(&ext.to_string_lossy().to_lowercase().as_str()))
+}
 
 /// Subtitles mpv loads by itself, such as Film.srt or Film.en.srt. It only looks for them next to a plain file.
 fn has_subtitles_beside(path: &Path) -> bool {
@@ -541,13 +553,15 @@ impl Drop for Started {
 pub struct Mpv {
     renderer: Arc<Renderer>,
     changes: Cell<u32>,
+    /// what the next file with subtitles is known by
+    next: Cell<u64>,
     core: Started,
 }
 
 impl Mpv {
     pub fn new(core: Started, ctx: &egui::Context) -> Mpv {
         core.ctx.get_or_init(|| ctx.clone());
-        Mpv { renderer: Arc::new(Renderer(AtomicPtr::new(ptr::null_mut()))), changes: Cell::new(0), core }
+        Mpv { renderer: Arc::new(Renderer(AtomicPtr::new(ptr::null_mut()))), changes: Cell::new(0), next: Cell::new(ADD_REPLY), core }
     }
 
     /// Have the pictures drawn in this window, once. It takes a tenth of a second, most of it for the graphics card's
@@ -626,12 +640,32 @@ impl Mpv {
         command(self.handle(), 0, args);
     }
 
+    /// Subtitles from a file of their own, seen at once if they are chosen. Returns what `Event::NoSubtitles` calls it.
+    pub fn add_subtitles(&self, file: &Path, chosen: bool) -> u64 {
+        self.changes.set(self.changes.get().wrapping_add(1));
+        let number = self.next.replace(self.next.get() + 1);
+        command(self.handle(), number, &["sub-add", &file.to_string_lossy(), if chosen { "select" } else { "auto" }]);
+        number
+    }
+
+    /// The same for a file whose subtitles are these tracks already. mpv could read them again in one go, but wouldn't say
+    /// that they are chosen.
+    pub fn read_subtitles_again(&self, ids: &[i64], file: &Path) -> u64 {
+        ids.iter().for_each(|id| self.command(&["sub-remove", &id.to_string()]));
+        self.add_subtitles(file, true)
+    }
+
     fn handle(&self) -> *mut Handle {
         self.core.handle.0
     }
 
     pub fn set(&self, name: &str, value: &str) {
         self.command(&["set", name, value]);
+    }
+
+    /// What the subtitles say just now. Nothing where they are pictures, or off.
+    pub fn words(&self) -> String {
+        self.core.board.lock().words.clone()
     }
 
     /// Have subtitles look like this from now on.
@@ -875,7 +909,7 @@ fn mix(voices: &[Voice]) -> [(&'static str, String); 3] {
 }
 
 /// What to be told about, and how mpv should send it.
-const WATCHED: [(&str, c_int); 11] = [
+const WATCHED: [(&str, c_int); 12] = [
     ("time-pos", ffi::FORMAT_DOUBLE),
     ("duration", ffi::FORMAT_DOUBLE),
     ("pause", ffi::FORMAT_FLAG),
@@ -887,6 +921,7 @@ const WATCHED: [(&str, c_int); 11] = [
     ("dheight", ffi::FORMAT_DOUBLE),
     ("idle-active", ffi::FORMAT_FLAG),
     ("sid", ffi::FORMAT_STRING),
+    ("sub-text", ffi::FORMAT_STRING),
 ];
 
 /// The listening thread: takes down everything mpv reports, and wakes the window for what it should show at once.
@@ -966,6 +1001,12 @@ fn listen(mpv: Shared, board: &Board, leaving: &AtomicBool, tx: &Sender<Event>, 
                 }
             }
             ffi::EVENT_COMMAND_REPLY if event.reply_userdata == SEEK_REPLY && event.error < 0 => send(Event::Seeked),
+            ffi::EVENT_COMMAND_REPLY if event.reply_userdata >= ADD_REPLY => {
+                // those that aren't chosen are there without a word from mpv, and so are those that were read again
+                let tracks = named.tracks(handle, board);
+                board.lock().tracks = tracks.into();
+                if event.error < 0 { send(Event::NoSubtitles(event.reply_userdata)) } else { refresh() }
+            }
             ffi::EVENT_END_FILE if !event.data.is_null() => {
                 let end = unsafe { &*(event.data as *const ffi::RawEndFile) };
                 if end.reason == ffi::END_FILE_REASON_ERROR {
@@ -1125,15 +1166,24 @@ fn note(r: &mut Reported, name: &str, property: &ffi::RawProperty) -> bool {
             let chosen = |t: &Track| Track { selected: Some(t.id) == id, ..t.clone() };
             r.tracks = r.tracks.iter().map(|t| if t.kind == Kind::Subtitle { chosen(t) } else { t.clone() }).collect();
         }
+        "sub-text" => {
+            r.words = text_of(property).unwrap_or_default();
+            // they are in the next video frame anyway
+            return false;
+        }
         _ => {}
     }
     true
 }
 
+fn text_of(property: &ffi::RawProperty) -> Option<String> {
+    let text = (property.format == ffi::FORMAT_STRING).then(|| unsafe { *(property.data as *const *const c_char) })?;
+    (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned())
+}
+
 /// The track chosen, if any is.
 fn track_id(property: &ffi::RawProperty) -> Option<i64> {
-    let text = (property.format == ffi::FORMAT_STRING).then(|| unsafe { *(property.data as *const *const c_char) })?;
-    (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy().parse().ok())?
+    text_of(property)?.parse().ok()
 }
 
 /// mpv has set this property, or refused to.
@@ -1292,11 +1342,24 @@ mod tests {
         };
         until("the clip opens", &|| mpv.events().any(|e| matches!(e, Event::Loaded(_))));
         let audio = mpv.state().tracks.len();
-        mpv.command(&["sub-add", &file.to_string_lossy(), "select"]);
+        mpv.add_subtitles(&file, true);
         until("they are there, and chosen", &|| mpv.state().tracks.iter().any(|t| t.kind == Kind::Subtitle && t.selected));
         assert_eq!(mpv.state().tracks.len(), audio + 1);
+        std::fs::write(&file, "1\n00:00:00,000 --> 00:00:09,000\nHello again\n").unwrap();
+        mpv.read_subtitles_again(&[1], &file);
+        until("they have been read again", &|| mpv.words() == "Hello again");
+        // whatever mpv says about it last
+        thread::sleep(Duration::from_millis(300));
+        let chosen = || mpv.state().tracks.iter().filter(|t| t.kind == Kind::Subtitle).map(|t| t.selected).collect::<Vec<_>>();
+        assert_eq!(chosen(), [true]);
+        mpv.add_subtitles(&file, false);
+        until("others are there as well, but not chosen", &|| chosen() == [true, false]);
         mpv.set("sid", "no");
         until("they can be switched off", &|| mpv.state().tracks.iter().all(|t| t.kind == Kind::Audio || !t.selected));
+        std::fs::write(&file, "nothing of the kind").unwrap();
+        let number = mpv.add_subtitles(&file, true);
+        until("there are none in it", &|| mpv.events().any(|e| matches!(e, Event::NoSubtitles(which) if which == number)));
+        assert_eq!(mpv.state().tracks.len(), audio + 2);
         std::fs::remove_file(file).unwrap();
     }
 

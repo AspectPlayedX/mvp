@@ -20,11 +20,12 @@ use recoder::{
 };
 
 use crate::features::{Feature, Features, TOOLS};
-use crate::settings::{Settings, FIT_MB, MENU_SIZES};
+use crate::library::rebased;
+use crate::settings::{Settings, FIT_MB, FOLDER_SIZES, MENU_SIZES, START_SIZES, TRANSPARENCIES};
 use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3, WARN};
 use crate::upload::{Expiry, Host, Shared};
 use crate::work::{file_name, EncoderInfo};
-use crate::{folder, input, shell};
+use crate::{folder, folder_art, icons, input, shell};
 
 mod blur;
 mod controls;
@@ -39,7 +40,7 @@ pub use look::{look, LookForm};
 pub use merge::{merge, MergeAction, MergeForm, Piece};
 pub use upscale::{upscale, UpscaleAction, UpscaleForm};
 pub use vertical::{vertical, VerticalAction, VerticalForm};
-pub use volume::{volume, VolumeAction, VolumeForm};
+pub use volume::{volume, VolumeAction, VolumeForm, LOUDEST};
 
 // Layout
 
@@ -49,8 +50,8 @@ pub enum Width {
     Usual,
     /// Uploads, Shortcuts and Merge
     Wide,
-    /// around one picture, larger in a larger window
-    Picture,
+    /// around one picture with this many rows below it, larger in a larger window
+    Picture(u8),
     /// lying: the rows on the left, and a picture as big as it gets beside them, where the window has room for that
     Broad,
 }
@@ -67,7 +68,7 @@ pub struct Sheet {
 impl Sheet {
     pub fn of(window: Vec2, width: Width) -> Sheet {
         // a low window has nothing to give away
-        let margin = if window.y < 480.0 { 8.0 } else { 16.0 };
+        let margin = if window.y < 600.0 { 8.0 } else { 16.0 };
         let padding = if window.y < 300.0 { 16.0 } else { 24.0 };
         let (widest, highest) = (window.x - 32.0, window.y - 2.0 * margin);
         if width == Width::Broad && window.x >= BROAD {
@@ -79,8 +80,9 @@ impl Sheet {
         }
         let width: f32 = match width {
             Width::Usual => 456.0,
-            // no wider than the picture gets high in this window
-            Width::Picture => ((highest - 256.0) * 16.0 / 9.0 + 48.0).min(window.x * 0.5).clamp(440.0, 960.0),
+            // no wider than the picture gets high in this window: the title and the foot take the rest. Any narrower, and
+            // what comes out would have no room beside the buttons
+            Width::Picture(rows) => ((highest - 180.0 - f32::from(rows) * (GAP + ROW)) * 16.0 / 9.0 + 48.0).min(window.x * 0.5).clamp(428.0, 960.0),
             // Inter is a little wider than Windows' own letters
             _ if cfg!(windows) => 560.0,
             _ => 600.0,
@@ -191,6 +193,7 @@ enum Aside {
     Outcome(Outcome),
     /// one more button, for something beside the point
     Button(&'static str),
+    Buttons(&'static [&'static str]),
 }
 
 impl Aside {
@@ -199,27 +202,41 @@ impl Aside {
             Aside::Nothing => 0.0,
             Aside::Outcome(outcome) => outcome.width(ui),
             Aside::Button(name) => theme::button_width(ui, name, 72.0),
+            Aside::Buttons(names) => names.iter().map(|name| theme::button_width(ui, name, 72.0) + 8.0).sum::<f32>() - 8.0,
         }
     }
 
-    /// Whether it was pressed.
-    fn show(&self, ui: &mut Ui, id: Id, rect: Rect) -> bool {
-        match self {
-            Aside::Nothing => false,
-            Aside::Outcome(outcome) => {
-                outcome.show(ui, id, rect);
-                false
+    /// Which of its buttons was pressed. `id` is that of the dialog.
+    fn show(&self, ui: &mut Ui, id: Id, rect: Rect) -> Option<Pressed> {
+        let one;
+        let names = match *self {
+            Aside::Nothing => return None,
+            Aside::Outcome(ref outcome) => {
+                outcome.show(ui, id.with(Pressed::Aside as u8), rect);
+                return None;
             }
             Aside::Button(name) => {
-                let rect = Rect::from_min_size(rect.min, vec2(self.width(ui), ROW));
-                theme::button_at(ui, rect, id, name, Fill::Quiet, true).clicked()
+                one = [name];
+                &one[..]
             }
+            Aside::Buttons(names) => names,
+        };
+        let (mut left, mut pressed) = (rect.min, None);
+        for (button, name) in [Pressed::Aside, Pressed::Second, Pressed::Third].into_iter().zip(names) {
+            let rect = Rect::from_min_size(left, vec2(theme::button_width(ui, name, 72.0), ROW));
+            if theme::button_at(ui, rect, id.with(button as u8), name, Fill::Quiet, true).clicked() {
+                pressed = Some(button);
+            }
+            left.x = rect.right() + 8.0;
         }
+        pressed
     }
 }
 
 struct Foot {
     aside: Aside,
+    /// one more thing that can be done, before the others
+    more: Option<&'static str>,
     quiet: Option<&'static str>,
     bright: &'static str,
     enabled: bool,
@@ -227,22 +244,28 @@ struct Foot {
     destructive: bool,
     /// when in doubt it is the quiet button that should be pressed: it is the lit one, and the one for Enter
     hold: bool,
+    /// its button does nothing but close the dialog, and isn't lit
+    only_closes: bool,
 }
 
 impl Foot {
     fn new(bright: &'static str, outcome: Outcome) -> Foot {
-        Foot { aside: Aside::Outcome(outcome), quiet: Some("Cancel"), bright, enabled: true, destructive: false, hold: false }
+        Foot { aside: Aside::Outcome(outcome), more: None, quiet: Some("Cancel"), bright, enabled: true, destructive: false, hold: false, only_closes: false }
     }
 
     /// For a dialog that only has to be closed again.
     fn close(aside: Aside) -> Foot {
-        Foot { aside, quiet: None, bright: "Close", enabled: true, destructive: false, hold: false }
+        Foot { aside, more: None, quiet: None, bright: "Close", enabled: true, destructive: false, hold: false, only_closes: true }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Pressed {
     Aside,
+    /// the second one of `Aside::Buttons`, and the third
+    Second,
+    Third,
+    More,
     Quiet,
     Bright,
 }
@@ -310,7 +333,7 @@ fn page_with<S>(
             let (mut pressed, mut hidden) = (None, false);
             if !beside {
                 let (_, rect) = ui.allocate_space(vec2(room.x, ROW));
-                pressed = foot.aside.show(ui, id.with(Pressed::Aside as u8), rect).then_some(Pressed::Aside);
+                pressed = foot.aside.show(ui, id, rect);
                 hidden = !ui.clip_rect().contains_rect(rect);
             }
             keep_in_view(ui, id, most, beside);
@@ -345,12 +368,12 @@ fn page_with<S>(
         let line = Rect::from_min_size(pos2(at.x, top), vec2(room.x, ROW));
         let (placed, width) = buttons(ui, &foot, room.x);
         // in reading order, which is the order Tab goes in
-        if beside && foot.aside.show(ui, id.with(Pressed::Aside as u8), line.with_max_x(line.right() - width - APART)) {
-            pressed = Some(Pressed::Aside);
+        if beside {
+            pressed = foot.aside.show(ui, id, line.with_max_x(line.right() - width - APART));
         }
         for (button, name, x) in placed {
-            let fill = if (button == Pressed::Bright) != foot.hold { Fill::Light } else { Fill::Quiet };
-            let enabled = foot.enabled || button == Pressed::Quiet;
+            let fill = if (button == Pressed::Bright) != foot.hold && !foot.only_closes { Fill::Light } else { Fill::Quiet };
+            let enabled = foot.enabled || button != Pressed::Bright;
             let rect = Rect::from_min_size(line.min + vec2(x.min, 0.0), vec2(x.span(), ROW));
             if theme::button_at(ui, rect, id.with(button as u8), name, fill, enabled).clicked() {
                 pressed = Some(button);
@@ -378,7 +401,10 @@ fn has_side(ui: &Ui) -> bool {
 fn buttons(ui: &Ui, foot: &Foot, width: f32) -> (Vec<(Pressed, &'static str, egui::Rangef)>, f32) {
     let mut placed = Vec::new();
     let mut x = width;
-    for (button, name) in [(Pressed::Bright, Some(foot.bright)), (Pressed::Quiet, foot.quiet)] {
+    let whole: f32 = [Some(foot.bright), foot.quiet, foot.more].into_iter().flatten().map(|name| theme::button_width(ui, name, 72.0) + 8.0).sum();
+    // in a narrow window there is no room for three: Esc closes it as well
+    let quiet = foot.quiet.filter(|_| foot.more.is_none() || whole - 8.0 <= width);
+    for (button, name) in [(Pressed::Bright, Some(foot.bright)), (Pressed::Quiet, quiet), (Pressed::More, foot.more)] {
         if let Some(name) = name {
             let left = x - theme::button_width(ui, name, 72.0);
             placed.insert(0, (button, name, egui::Rangef::new(left, x)));
@@ -408,7 +434,8 @@ fn keep_in_view(ui: &mut Ui, id: Id, page: f32, aside_is_outside: bool) {
     if turns != 0.0 {
         ui.scroll_with_delta(vec2(0.0, -turns * page));
     }
-    let outside = |f: Id| [Pressed::Quiet, Pressed::Bright].map(|b| id.with(b as u8)).contains(&f) || aside_is_outside && f == id.with(Pressed::Aside as u8);
+    let among = |f: Id, buttons: &[Pressed]| buttons.iter().any(|b| id.with(*b as u8) == f);
+    let outside = |f: Id| among(f, &[Pressed::More, Pressed::Quiet, Pressed::Bright]) || aside_is_outside && among(f, &[Pressed::Aside, Pressed::Second, Pressed::Third]);
     follow_focus(ui, id, outside);
 }
 
@@ -553,9 +580,11 @@ fn folder_field(ui: &mut Ui, name: &str, folder: &str, can_reset: bool) -> Optio
     let (id, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{name}: {folder}")));
-    ui.painter().rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
-    ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0, theme::veiled(ui, &response, 10.0, 18.0, 24.0)), StrokeKind::Inside);
-    let mut inside = rect.shrink2(vec2(10.0, 0.0));
+    ui.painter().rect_filled(rect, 6.0, theme::veiled(ui, &response, 11.0, 18.0, 24.0));
+    theme::lit_edge(ui.painter(), rect, 6.0, 13.0);
+    // where a drop-down has its arrow
+    icons::folder(ui.painter(), pos2(rect.right() - 16.0, rect.center().y), T2);
+    let mut inside = Rect::from_min_max(rect.min + vec2(10.0, 0.0), rect.max - vec2(34.0, 0.0));
     let mut pressed = response.clicked().then_some(FolderPressed::Choose);
     theme::focus_ring(ui, &response, rect, 6.0);
 
@@ -685,10 +714,15 @@ fn codec_rows(ui: &mut Ui, settings: &mut Settings, encoders: Option<&EncoderInf
 const TO_BIN: &str = if cfg!(windows) { "Move To Recycle Bin" } else { "Move To Trash" };
 /// Windows only lets the user choose, on a page of its own.
 const DEFAULT: &str = "Set As Default";
+/// The button for it, wherever something has been made that could take a clip's place.
+pub const REPLACE: &str = "Replace Original";
+pub const REPLACE_ALL: &str = "Replace Originals";
 const RECYCLES: &str = if cfg!(windows) { "Original Goes To The Recycle Bin" } else { "Original Goes To The Trash" };
+const RECYCLES_ALL: &str = if cfg!(windows) { "Originals Go To The Recycle Bin" } else { "Originals Go To The Trash" };
 
-fn output_row(ui: &mut Ui, replace: &mut bool) {
-    row(ui, "Output", COLUMN, |ui| theme::segmented(ui, replace, &[(false, "New File"), (true, "Replace Original")]));
+/// `name`: `REPLACE`, or `REPLACE_ALL` for several clips.
+fn output_row(ui: &mut Ui, replace: &mut bool, name: &str) {
+    row(ui, "Output", COLUMN, |ui| theme::segmented(ui, replace, &[(false, "New File"), (true, name)]));
 }
 
 // What is known about a file
@@ -808,7 +842,7 @@ fn clip_folder(source: &Path, settings: &Settings) -> PathBuf {
 }
 
 pub struct ExportForm {
-    source: PathBuf,
+    pub source: PathBuf,
     start: f64,
     end: f64,
     /// without the extension
@@ -907,7 +941,7 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
         check_row(ui, "Start", exact_possible && !form.audio_only, on, "Exact Frame");
         when(ui, !form.audio_only, |ui| {
             let mut shown = form.replace && !form.audio_only;
-            output_row(ui, &mut shown);
+            output_row(ui, &mut shown, REPLACE);
             if !form.audio_only {
                 form.replace = shown;
             }
@@ -1015,6 +1049,15 @@ impl RenameForm {
     pub fn new_folder(dir: &Path) -> Self {
         let name = file_name(&recoder::unique_path(dir.join("New Folder")));
         Self::of(None, dir, name, String::new())
+    }
+
+    /// It has been called something else meanwhile, or is another kind of file. What is typed here stays.
+    pub fn renamed(&mut self, old: &Path, new: &Path) {
+        let Some(there) = self.source.as_ref().and_then(|source| rebased(source, old, new)) else { return };
+        // a folder has none, whatever its name looks like
+        let ext = if self.ext.is_empty() { String::new() } else { extension(&there) };
+        let dir = there.parent().unwrap_or(Path::new("")).to_path_buf();
+        (self.source, self.dir, self.ext, self.taken) = (Some(there), dir, ext, (String::new(), false));
     }
 
     /// Without the extension.
@@ -1138,8 +1181,8 @@ pub fn after_export(ui: &mut Ui, form: &mut AfterExport, settings: &mut Settings
         Foot { aside, enabled, destructive: form.recycle, ..Foot::new("Finish", Outcome::UNKNOWN) }
     });
     pressed.map(|pressed| match pressed {
-        Pressed::Aside => AfterAction::ShowInFolder,
-        Pressed::Quiet => AfterAction::Skip,
+        Pressed::Aside | Pressed::Second | Pressed::Third => AfterAction::ShowInFolder,
+        Pressed::Quiet | Pressed::More => AfterAction::Skip,
         Pressed::Bright => {
             settings.trash_original = form.recycle;
             if can_recode {
@@ -1218,7 +1261,7 @@ impl SizeEstimate {
 }
 
 pub struct RecodeForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// only this much of it
     pub part: Option<CutOptions>,
     /// asked for each time, never remembered
@@ -1258,7 +1301,7 @@ pub fn recode(
         codec_rows(ui, settings, encoders);
         // a part of it can't stand in for all of it
         if form.part.is_none() {
-            output_row(ui, &mut form.replace);
+            output_row(ui, &mut form.replace, REPLACE);
         }
 
         let codec = settings.codec.codec();
@@ -1393,7 +1436,7 @@ impl Number<'_> {
 }
 
 pub struct FitForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// so many clips at once; what is said here is about the longest of them then
     several: usize,
     /// only this much of it
@@ -1406,12 +1449,14 @@ pub struct FitForm {
     levels: Vec<f32>,
     height: Option<Typed>,
     fps: Option<Typed>,
+    /// asked for each time, never remembered
+    replace: bool,
 }
 
 impl FitForm {
     /// The first track is the one heard, unless `hearing` says otherwise.
     pub fn new(source: PathBuf, heard: Option<String>) -> Self {
-        FitForm { source, several: 1, part: None, heard, tracks: vec![0], levels: Vec::new(), height: None, fps: None }
+        FitForm { source, several: 1, part: None, heard, tracks: vec![0], levels: Vec::new(), height: None, fps: None, replace: false }
     }
 
     pub fn of(self, part: Option<CutOptions>) -> Self {
@@ -1438,7 +1483,8 @@ impl FitForm {
 
 pub enum FitChoice {
     Cancel,
-    Fit { target_bytes: u64, prefs: FitPrefs },
+    /// `replace`: as for `RecodeAction::Convert`.
+    Fit { target_bytes: u64, prefs: FitPrefs, replace: bool },
     /// it already fits: put the original on the clipboard instead
     CopyOriginal,
 }
@@ -1507,7 +1553,7 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
         fps: s.fit_fps.filter(|f| rates.contains(f)),
         fast: s.fit_fast && gpu != Some(false),
     };
-    let mut plan: Option<FitPlan> = None;
+    let (mut plan, mut replace): (Option<FitPlan>, bool) = (None, false);
     let pressed = page(ui, "Fit For Discord", Some((&name, &after, color)), |ui| {
         row(ui, "Size Limit", COLUMN, |ui| {
             let names = FIT_MB.map(|mb| (mb, format!("{mb} MB")));
@@ -1554,6 +1600,18 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
         let chosen = prefs(settings);
         plan = clip.map(|c| c.plan(target, chosen));
         let action = plan.as_ref().map(|p| &p.action);
+        // nothing is made of a clip that fits, and so nothing takes its place
+        let fits = form.several == 1 && matches!(action, Some(FitAction::AlreadyFits));
+        if form.part.is_none() {
+            when(ui, !fits, |ui| {
+                let mut shown = form.replace && !fits;
+                output_row(ui, &mut shown, if form.several > 1 { REPLACE_ALL } else { REPLACE });
+                if !fits {
+                    form.replace = shown;
+                }
+            });
+        }
+        replace = form.replace && !fits;
         let problem = problem.or(facts.zip(action).filter(|(f, a)| lacks_length(f, a)).map(|_| (NO_LENGTH, "")));
         let outcome = match (problem, &wrong, clip.zip(action)) {
             (Some((says, detail)), ..) => Outcome::error(says, detail),
@@ -1570,12 +1628,12 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
             }
         };
         let possible = problem.is_none() && wrong.is_none() && !matches!(action, Some(FitAction::TooLong { .. }));
-        let bright = if form.several == 1 && matches!(action, Some(FitAction::AlreadyFits)) { "Copy File" } else { "Fit" };
-        Foot { enabled: possible, ..Foot::new(bright, outcome) }
+        let outcome = if replace && possible { outcome.warn(if form.several > 1 { RECYCLES_ALL } else { RECYCLES }) } else { outcome };
+        Foot { enabled: possible, destructive: replace, ..Foot::new(if fits { "Copy File" } else { "Fit" }, outcome) }
     });
     pressed.map(|pressed| match (pressed, plan.map(|p| p.action)) {
         (Pressed::Bright, Some(FitAction::AlreadyFits)) if form.several == 1 => FitChoice::CopyOriginal,
-        (Pressed::Bright, _) => FitChoice::Fit { target_bytes: settings.fit_mb * MB, prefs: prefs(settings) },
+        (Pressed::Bright, _) => FitChoice::Fit { target_bytes: settings.fit_mb * MB, prefs: prefs(settings), replace },
         _ => FitChoice::Cancel,
     })
 }
@@ -1586,7 +1644,7 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
 pub const EMBED_BYTES: u64 = 100 * MB;
 
 pub struct ShareForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// only this much of it
     pub part: Option<CutOptions>,
     /// in bytes: this much is known without ffprobe, and what is offered depends on it
@@ -1805,9 +1863,10 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
         let since = time - ui.data(|d| d.get_temp(id)).unwrap_or(f64::NEG_INFINITY);
         let (shown, fill, lasts) = match name {
             "Copy Link" if since < COPIED => ("Copied", Fill::Quiet, COPIED),
-            "Copy Link" | "Open" => (name, Fill::Quiet, COPIED),
+            "Copy Link" => (name, Fill::Quiet, COPIED),
+            "Open" => (name, Fill::Bare, COPIED),
             _ if since < ASKING => ("Confirm", Fill::Light, ASKING),
-            _ => (name, Fill::Quiet, ASKING),
+            _ => (name, Fill::Bare, ASKING),
         };
         if since < lasts {
             ui.ctx().request_repaint_after(Duration::from_secs_f64(lasts - since));
@@ -1910,40 +1969,64 @@ pub enum SettingsAction {
 }
 
 /// What has no dialog of its own to be set in; the rest is remembered where it is used.
-pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<SettingsAction> {
+/// `plain`: whoever sits here needs so much contrast that there is no glass, whatever is chosen.
+pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool) -> Option<SettingsAction> {
     const COLUMN: f32 = 148.0;
     let mut action = None;
     let warning = ffmpeg_missing.then_some(("FFmpeg Not Found", "", WARN));
     let pressed = page(ui, "Settings", warning, |ui| {
-        // more rows than elsewhere: closer together, and in groups, they all fit into the usual window, the warning as well
-        let (gap, between) = match (stacked(ui, COLUMN), ffmpeg_missing) {
-            (true, _) => (GAP, 0.0),
-            (_, false) => (6.0, 10.0),
-            (_, true) => (4.0, 10.0),
+        // more rows than elsewhere: closer together they all fit into the usual window, and with the warning still closer
+        let (gap, between, tick) = match stacked(ui, COLUMN) {
+            true => (GAP, 0.0, 24.0),
+            _ if ui.ctx().content_rect().height() >= 720.0 => (GAP, GAP, 24.0),
+            _ if ffmpeg_missing => (1.0, 0.0, 18.0),
+            _ => (3.0, 3.0, 18.0),
         };
         ui.spacing_mut().item_spacing.y = gap;
         // and a tick box needn't be as high as a button, nor have a row of its own
         let ticks = |ui: &mut Ui, name: &str, ticks: [Option<(&mut bool, &str)>; 2]| {
             let usual = ui.spacing().interact_size.y;
-            ui.spacing_mut().interact_size.y = usual.min(24.0);
+            ui.spacing_mut().interact_size.y = usual.min(tick);
             row(ui, name, COLUMN, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
+                    // a box is nearer to its own words than to those before it
+                    ui.spacing_mut().item_spacing.x = 2.0 * GAP;
                     ticks.into_iter().flatten().for_each(|(on, string)| drop(theme::check(ui, on, string)));
                 })
             });
             ui.spacing_mut().interact_size.y = usual;
         };
+        // a size in percent, and the tick boxes that go with it
+        let size = |ui: &mut Ui, name: &str, percent: (&mut f64, RangeInclusive<f64>), ticks: [Option<(&mut bool, &str)>; 2]| {
+            row(ui, name, COLUMN, |ui| {
+                // the slider has air enough below its line
+                ui.spacing_mut().item_spacing.y = 0.0;
+                number(ui, name, percent.0, &Scale { unit: "%", ..Scale::new(percent.1, 1.0, 5.0) });
+                let usual = ui.spacing().interact_size.y;
+                ui.spacing_mut().interact_size.y = usual.min(tick);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0 * GAP;
+                    ticks.into_iter().flatten().for_each(|(on, string)| drop(theme::check(ui, on, string)));
+                });
+            });
+        };
         row(ui, "Look", COLUMN, |ui| theme::segmented(ui, &mut s.glass, &[(true, "Glass"), (false, "Solid")]));
-        row(ui, "Spectrograph Timeline", COLUMN, |ui| theme::segmented(ui, &mut s.spectrograph, &[(true, "Enabled"), (false, "Disabled")]));
-        row(ui, "Menu Size", COLUMN, |ui| {
-            // the slider has air enough below its line
-            ui.spacing_mut().item_spacing.y = 0.0;
-            number(ui, "Menu Size", &mut s.menu_size, &Scale { unit: "%", ..Scale::new(MENU_SIZES, 1.0, 5.0) });
-            let usual = ui.spacing().interact_size.y;
-            ui.spacing_mut().interact_size.y = usual.min(24.0);
-            theme::check(ui, &mut s.menu_follows, "Scale With Window");
+        when(ui, s.glass && !plain, |ui| {
+            row(ui, "Transparency", COLUMN, |ui| number(ui, "Transparency", &mut s.transparency, &Scale { unit: "%", ..Scale::new(TRANSPARENCIES, 1.0, 5.0) }))
         });
+        row(ui, "Spectrograph Timeline", COLUMN, |ui| theme::segmented(ui, &mut s.spectrograph, &[(true, "Enabled"), (false, "Disabled")]));
+        size(ui, "Start Screen Size", (&mut s.start_size, START_SIZES), [Some((&mut s.large_latest, "Large Latest Clips")), None]);
+        row(ui, "Folders", COLUMN, |ui| {
+            // or in a narrow window what is beside the colour would hang lower
+            ui.spacing_mut().interact_size.y = ROW;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                look::solid_swatch(ui, "Folder Colour", &mut s.folder_color, folder_art::USUAL);
+                number(ui, "Folder Size", &mut s.folder_size, &Scale { unit: "%", ..Scale::new(FOLDER_SIZES, 1.0, 5.0) });
+            })
+        });
+        let ticks_of_menu = [Some((&mut s.menu_follows, "Scale With Window")), Some((&mut s.menu_icons, "Show Icons"))];
+        size(ui, "Menu Size", (&mut s.menu_size, MENU_SIZES), ticks_of_menu);
         ticks(ui, "Playback", [Some((&mut s.ambient, "Ambient Light")), Some((&mut s.hear_all, "All Audio Tracks"))]);
 
         ui.add_space(between);
@@ -1960,20 +2043,12 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool) -> Option<S
 
         ui.add_space(between);
         ticks(ui, "Interface", [Some((&mut s.recent, "Recent Clips")), Some((&mut s.movable_dialogs, "Movable Dialogs"))]);
-        row(ui, "Player", COLUMN, |ui| {
-            ui.horizontal(|ui| {
-                if theme::secondary(ui, DEFAULT).clicked() {
-                    action = Some(SettingsAction::Default);
-                }
-                if theme::secondary(ui, "Features").clicked() {
-                    action = Some(SettingsAction::Features);
-                }
-            });
-        });
-        Foot::close(Aside::Button("Shortcuts"))
+        Foot::close(Aside::Buttons(&["Shortcuts", "Features", DEFAULT]))
     });
     match pressed {
         Some(Pressed::Aside) => Some(SettingsAction::Shortcuts),
+        Some(Pressed::Second) => Some(SettingsAction::Features),
+        Some(Pressed::Third) => Some(SettingsAction::Default),
         Some(_) => Some(SettingsAction::Close),
         None => action,
     }
@@ -2104,7 +2179,7 @@ fn shortcut(ui: &mut Ui, rect: Rect, does: &str, caps: &[&str]) {
         let galley = ui.painter().layout_no_wrap((*cap).to_owned(), theme::text(12.0), T2);
         let width = (galley.size().x + 10.0).max(18.0).ceil();
         let key = Rect::from_min_size(pos2(right - width, rect.center().y - 9.0), vec2(width, 18.0));
-        ui.painter().rect(key, 4.0, theme::veil(6.0), Stroke::new(1.0, theme::veil(20.0)), StrokeKind::Inside);
+        ui.painter().rect_filled(key, 4.0, theme::veil(10.0));
         ui.painter().galley(key.center() - galley.size() / 2.0, galley, T2);
         right = key.left() - 4.0;
     }
@@ -2393,6 +2468,8 @@ mod tests {
         let heard = "Game + Microphone + Voice chat + Soundboard and some more";
         let (mut s, mut form) = (settings(), FitForm::new(source(), Some(heard.into())).hearing(vec![0, 1]));
         look("Fit For Discord", Room::new(window, Width::Usual, |ui| drop(fit(ui, &mut form, known, &mut s, Some(&encoders)))));
+        let (mut s, mut form) = (settings(), FitForm::new(PathBuf::new(), None).of_several(12));
+        look("Fit For Discord", Room::new(window, Width::Usual, |ui| drop(fit(ui, &mut form, known, &mut s, Some(&encoders)))));
         for host in [Host::Catbox, Host::Litterbox(Expiry::Day)] {
             let mut s = Settings { share_host: host, ..settings() };
             let mut form = ShareForm::new(source(), &s);
@@ -2414,10 +2491,11 @@ mod tests {
             let broad = Room::open(window, Width::Broad, |ui| drop(blur(ui, &mut form, known, &mut s, Some(&encoders), None, None)));
             look("Blur", broad.rested());
         }
-        let mut s = settings();
-        let mut form = VerticalForm::new(source(), 1.0).of(part());
-        look("Vertical Crop", Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), &mut Cinema::default()))));
-        let (mut form, mut chosen) = (LookForm::new(source(), 1.0), crate::subtitles::Look { plate: true, ..Default::default() });
+        for part in [None, part()] {
+            let (mut s, mut form) = (settings(), VerticalForm::new(source(), 1.0).of(part));
+            look("Vertical Crop", Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), &mut Cinema::default()))));
+        }
+        let (mut form, mut chosen) = (LookForm::new(source(), 1.0, String::new()), crate::subtitles::Look { plate: true, ..Default::default() });
         look("Visual Options", Room::new(window, Width::Broad, |ui| _ = super::look(ui, &mut form, &mut chosen, &mut Cinema::default(), window)));
         let (mut s, piece) = (settings(), |range| Piece { source: source(), range, heard: None });
         let mut form = MergeForm::new(vec![piece(None), piece(Some((2.0, 9.5))), piece(None)], true);
@@ -2428,7 +2506,7 @@ mod tests {
         let list = uploads();
         look("Uploads", Room::new(window, Width::Wide, |ui| drop(shared(ui, &list, "abc", NOW))));
         let mut s = settings();
-        look("Settings", Room::new(window, Width::Usual, |ui| drop(super::settings(ui, &mut s, true))));
+        look("Settings", Room::new(window, Width::Usual, |ui| drop(super::settings(ui, &mut s, true, false))));
         look("Shortcuts", Room::new(window, Width::Wide, |ui| {
             shortcuts(ui, Features::default());
         }));
@@ -2554,6 +2632,79 @@ mod tests {
         assert!(answer().is_none(), "Enter alone must not cost anyone the original");
         room.click("Export");
         assert!(matches!(answer(), Some(ExportAction::Export { replace: true, .. })));
+    }
+
+    #[test]
+    fn whatever_makes_a_file_of_a_clip_can_replace_it_and_takes_a_click_then() {
+        let (encoders, tools, said) = (all_encoders(), no_tools(), Cell::new(None));
+        let source = || native_path("C:\\v\\a.mp4");
+        for (window, part) in [HIGH, vec2(960.0, 540.0)].into_iter().flat_map(|window| [(window, None), (window, part(3.0, 9.0))]) {
+            let check = |mut room: Room, bright: &str, name: &str, warning: &str| {
+                assert!(room.nodes.iter().all(|n| n.role != Role::ScrollBar), "{bright} at {window} scrolls");
+                if part.is_some() {
+                    return assert!(!room.has(name), "a part of it can't stand in for all of it: {bright}");
+                }
+                assert!(!room.find(name).on, "never remembered: {bright}");
+                let places = |room: &Room| (room.sheet, room.find(bright).rect, room.find(name).rect);
+                let before = places(&room);
+                room.press(Key::Enter);
+                assert_eq!(said.take(), Some(false), "{bright}");
+                room.click(name);
+                assert!(room.nodes.iter().any(|n| n.name.ends_with(warning)), "{bright}: {:?}", room.nodes);
+                assert_eq!(places(&room), before, "{bright} at {window}");
+                room.press(Key::Enter);
+                assert_eq!(said.take(), None, "Enter alone must not cost anyone the original: {bright}");
+                room.click(bright);
+                assert_eq!(said.take(), Some(true), "{bright}");
+            };
+            let (mut s, mut form) = (Settings::default(), RecodeForm::new(source()).of(part.clone()));
+            let draw = |ui: &mut Ui| match recode(ui, &mut form, facts(), &mut s, Some(&encoders), &tools) {
+                Some(RecodeAction::Convert { replace }) => said.set(Some(replace)),
+                _ => {}
+            };
+            check(Room::new(window, Width::Usual, draw), "Re-encode", REPLACE, RECYCLES);
+            let (mut s, mut form) = (Settings::default(), UpscaleForm::new(source()).of(part.clone()));
+            let draw = |ui: &mut Ui| match upscale(ui, &mut form, facts(), &mut s, Some(&encoders)) {
+                Some(UpscaleAction::Upscale { replace }) => said.set(Some(replace)),
+                _ => {}
+            };
+            check(Room::new(window, Width::Usual, draw), "Upscale", REPLACE, RECYCLES);
+            let (mut s, mut form) = (Settings::default(), VerticalForm::new(source(), 1.0).of(part.clone()));
+            let width = form.width();
+            let draw = |ui: &mut Ui| match vertical(ui, &mut form, facts(), &mut s, Some(&encoders), &mut Cinema::default()) {
+                Some(VerticalAction::Crop { replace }) => said.set(Some(replace)),
+                _ => {}
+            };
+            check(Room::new(window, width, draw), "Crop", REPLACE, RECYCLES);
+            for (several, name, warning) in [(1, REPLACE, RECYCLES), (3, REPLACE_ALL, RECYCLES_ALL)] {
+                let (mut s, mut form) = (Settings::default(), FitForm::new(source(), None).of(part.clone()).of_several(several));
+                let draw = |ui: &mut Ui| match fit(ui, &mut form, facts(), &mut s, Some(&encoders)) {
+                    Some(FitChoice::Fit { replace, .. }) => said.set(Some(replace)),
+                    _ => {}
+                };
+                check(Room::new(window, Width::Usual, draw), "Fit", name, warning);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_takes_the_place_of_a_clip_that_fits() {
+        let small = recording(|i| (i.size, _) = (9 * MB, i.audio.truncate(1)));
+        let (known, copied) = (Cell::new(None), Cell::new(false));
+        let (mut s, mut form) = (Settings::default(), FitForm::new(native_path("C:\\v\\a.mp4"), None));
+        let mut room = Room::new(HIGH, Width::Usual, |ui| copied.set(matches!(fit(ui, &mut form, known.get(), &mut s, None), Some(FitChoice::CopyOriginal)) || copied.get()));
+        room.click(REPLACE);
+        assert!(room.find(REPLACE).on);
+        known.set(Some(&small));
+        room.wait(0.2);
+        let output = room.find(REPLACE);
+        assert!(!output.on && !output.usable && room.has("Already Fits"), "{:?}", room.nodes);
+        room.press(Key::Enter);
+        assert!(copied.get(), "it costs nobody anything");
+        drop(room);
+        // of several each is asked for by itself
+        let (mut s, mut form) = (Settings::default(), FitForm::new(PathBuf::new(), None).of_several(3));
+        assert!(Room::new(HIGH, Width::Usual, |ui| drop(fit(ui, &mut form, Some(&small), &mut s, None))).find(REPLACE_ALL).usable);
     }
 
     #[test]
@@ -2751,7 +2902,7 @@ mod tests {
         room.write("999");
         assert_eq!(saved.get(), Some(998), "encoders want an even height");
         room.press(Key::Enter);
-        assert!(matches!(last.take(), Some(FitChoice::Fit { target_bytes: 20_000_000, prefs: FitPrefs { height: Some(998), .. } })));
+        assert!(matches!(last.take(), Some(FitChoice::Fit { target_bytes: 20_000_000, prefs: FitPrefs { height: Some(998), .. }, replace: false })));
 
         room.click("Custom resolution");
         (0..4).for_each(|_| room.press(Key::Backspace));
@@ -2968,7 +3119,7 @@ mod tests {
     #[test]
     fn the_frame_goes_where_it_is_pulled() {
         let (settings, form) = (RefCell::new(Settings::default()), RefCell::new(VerticalForm::new(native_path("C:\\v\\a.mp4"), 1.0)));
-        let mut room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, &mut Cinema::default())));
+        let mut room = Room::new(HIGH, Width::Picture(3), |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, &mut Cinema::default())));
         assert!(room.has("1080 × 1920 · 60 FPS, From 810 × 1440"), "{:?}", room.nodes);
         let place = room.find("Frame").rect;
         assert!((place.width() / place.height() - 16.0 / 9.0).abs() < 0.02 && place.width() > 400.0, "{place:?}");
@@ -2991,10 +3142,13 @@ mod tests {
     #[test]
     fn the_picture_is_as_large_as_the_window_allows() {
         for window in [vec2(960.0, 540.0), vec2(1280.0, 720.0), vec2(1600.0, 900.0), vec2(2560.0, 1440.0)] {
-            let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
-            let room = Room::new(window, Width::Picture, |ui| drop(vertical(ui, &mut form, facts(), &mut settings, None, &mut Cinema::default())));
-            let (place, sheet) = (room.find("Frame").rect, room.sheet);
-            assert!(place.width() > sheet.width() - 60.0 && sheet.height() - place.height() < 284.0, "{window}: {place:?} in {sheet:?}");
+            for (part, around) in [(None, 328.0), (part(1.0, 3.0), 284.0)] {
+                let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0).of(part));
+                let room = Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, facts(), &mut settings, None, &mut Cinema::default())));
+                let (place, sheet) = (room.find("Frame").rect, room.sheet);
+                assert!(place.width() > sheet.width() - 60.0 && sheet.height() - place.height() < around, "{window}: {place:?} in {sheet:?}");
+                assert!(room.nodes.iter().all(|n| n.role != Role::ScrollBar), "{window}: it scrolls");
+            }
         }
     }
 
@@ -3002,7 +3156,7 @@ mod tests {
     fn what_is_upright_already_stays() {
         let tall = recording(|info| info.video.iter_mut().for_each(|v| (v.width, v.height) = (1080, 1920)));
         let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
-        let room = Room::new(HIGH, Width::Picture, |ui| drop(vertical(ui, &mut form, Some(&tall), &mut settings, None, &mut Cinema::default())));
+        let room = Room::new(HIGH, form.width(), |ui| drop(vertical(ui, &mut form, Some(&tall), &mut settings, None, &mut Cinema::default())));
         assert!(room.has("Already Vertical") && !room.find("Crop").usable, "{:?}", room.nodes);
     }
 
@@ -3068,11 +3222,32 @@ mod tests {
 
     #[test]
     fn all_settings_are_in_sight_in_the_usual_window() {
-        for ffmpeg_missing in [false, true] {
+        for (height, ffmpeg_missing) in [540.0, 700.0, 720.0].into_iter().flat_map(|height| [(height, false), (height, true)]) {
             let mut s = Settings::default();
-            let room = Room::new(vec2(960.0, 540.0), Width::Usual, |ui| drop(settings(ui, &mut s, ffmpeg_missing)));
-            let below_the_rows = room.find("Close").rect.top() - room.find(DEFAULT).rect.bottom();
-            assert_eq!(below_the_rows, 24.0, "with rows out of sight it would be less");
+            let room = Room::new(vec2(960.0, height), Width::Usual, |ui| drop(settings(ui, &mut s, ffmpeg_missing, false)));
+            let below_the_rows = room.find("Close").rect.top() - room.find("Movable Dialogs").rect.bottom();
+            assert_eq!(below_the_rows, 24.0, "at {height} with rows out of sight it would be less");
+        }
+    }
+
+    #[test]
+    fn how_clear_the_glass_is_can_only_be_set_while_there_is_some() {
+        for (glass, plain) in [(true, false), (false, false), (true, true)] {
+            let mut s = Settings { glass, ..Settings::default() };
+            let room = Room::new(HIGH, Width::Usual, |ui| drop(settings(ui, &mut s, false, plain)));
+            let [slider, typed] = ["Transparency", "Transparency, Typed"].map(|name| room.find(name).usable);
+            assert_eq!([slider, typed], [glass && !plain; 2]);
+        }
+    }
+
+    #[test]
+    fn the_colour_of_folders_is_beside_their_size_in_any_window() {
+        for window in [LEAST, vec2(420.0, 720.0), HIGH] {
+            let mut s = Settings::default();
+            let room = Room::new(window, Width::Usual, |ui| drop(settings(ui, &mut s, false, false)));
+            let [color, size, typed] = ["Folder Colour", "Folder Size", "Folder Size, Typed"].map(|name| room.find(name).rect);
+            assert_eq!([size.center().y, typed.center().y], [color.center().y; 2], "at {window}");
+            assert!(color.right() < size.left() && size.right() < typed.left(), "at {window}");
         }
     }
 

@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use recoder::MediaInfo;
 
 use super::Player;
-use crate::chosen::{Chosen, Shown};
+use crate::chosen::{Before, Chosen, Shown};
+use crate::folder::spelled;
 use crate::library::rebased;
 use crate::mpv::{Choose, Flags, Kind, Track, Tracks, Voice};
+use crate::panels::LOUDEST;
 use crate::scan::Scan;
 
 /// What there is to choose from: a name, and mpv's numbers of the tracks behind it.
@@ -49,8 +51,9 @@ struct Taste {
     mixes: HashMap<String, bool>,
     /// to be heard once more, as a clip is opened again
     again: Option<Vec<i64>>,
-    /// clips with tracks that have been made louder or quieter: how loud each is, 1 being as it was recorded
-    levels: HashMap<PathBuf, Vec<f32>>,
+    /// clips, as `folder::spelled` has them, with tracks that have been made louder or quieter: how loud each is, 1 being as it was
+    /// recorded
+    levels: HashMap<String, Vec<f32>>,
     /// what was chosen by hand, today or long ago
     chosen: Chosen,
 }
@@ -121,23 +124,40 @@ impl Hearing {
 
     /// How loud each audio track of this clip is to be; empty where all are as they were recorded.
     pub fn levels(&self, file: &Path) -> Vec<f32> {
-        self.lock().levels.get(file).cloned().unwrap_or_default()
+        self.lock().levels.get(&spelled(file)).cloned().unwrap_or_default()
     }
 
     pub fn set_levels(&self, file: &Path, levels: Vec<f32>) {
         let mut taste = self.lock();
         if levels.iter().all(|level| *level == 1.0) {
-            taste.levels.remove(file);
+            taste.levels.remove(&spelled(file));
         } else {
-            taste.levels.insert(file.to_path_buf(), levels);
+            taste.levels.insert(spelled(file), levels);
         }
+    }
+
+    /// What was made of this clip is about to have its place. It is as loud by itself as the clip was to be by then, see
+    /// `Made::levels`, and what has been set since is still to be done to it.
+    pub fn replaced(&self, clip: &Path, by: &Path, made_at: &[f32]) {
+        let (now, own) = (self.levels(clip), self.levels(by));
+        let left = |(track, was): (usize, &f32)| {
+            let level = now.get(track).copied().unwrap_or(1.0);
+            // silence stays silent
+            if *was > 0.0 { (level / was).min((LOUDEST / 100.0) as f32) } else { 1.0 }
+        };
+        // tracks that have become one since are not there any more to be louder or quieter
+        let same = now.is_empty() || now.len() == made_at.len();
+        let levels = if !own.is_empty() { own } else if same { made_at.iter().enumerate().map(left).collect() } else { Vec::new() };
+        self.set_levels(by, Vec::new());
+        self.set_levels(clip, levels);
     }
 
     /// A clip, or a folder, is somewhere else now.
     pub fn moved(&self, old: &Path, new: &Path) {
         let mut taste = self.lock();
         let all = std::mem::take(&mut taste.levels);
-        taste.levels = all.into_iter().map(|(file, levels)| (rebased(&file, old, new).unwrap_or(file), levels)).collect();
+        let to = |file: String| rebased(Path::new(&file), old, new).map_or(file, |there| spelled(&there));
+        taste.levels = all.into_iter().map(|(file, levels)| (to(file), levels)).collect();
         taste.chosen.moved(old, new);
     }
 
@@ -154,8 +174,20 @@ impl Hearing {
         }
     }
 
-    pub fn add(&self, file: &Path, subtitles: &Path) {
-        self.lock().chosen.add(file, subtitles);
+    pub fn add(&self, file: &Path, subtitles: &Path) -> Before {
+        self.lock().chosen.add(file, subtitles)
+    }
+
+    /// The file that was added to this clip can't be read. Returns what is to be seen instead. `before`: what was chosen before
+    /// it was added. None: it was there the last time, and may be again the next: its disk is away, or somebody is writing it.
+    pub fn leave_out(&self, file: &Path, unread: &Path, before: Option<Before>, tracks: &[Track]) -> Shown {
+        let (chosen, tracks) = (&mut self.lock().chosen, subtitles(tracks));
+        match before {
+            Some(before) => chosen.leave_out(file, unread, before),
+            None if chosen.file_for(file) == Some(unread) => return chosen.usual(&tracks),
+            None => {}
+        }
+        chosen.shown(file, &tracks)
     }
 
     /// What would be heard of a clip that isn't open, if it was opened now.
@@ -188,7 +220,7 @@ impl Hearing {
             let audio = audio(tracks);
             let known = |again: &Vec<i64>| again.iter().all(|id| audio.iter().any(|t| t.id == *id));
             let mut heard = taste.again.take().filter(known).unwrap_or_else(|| taste.wanted(file, &audio));
-            let levels = taste.levels.get(file).map(Vec::as_slice).unwrap_or_default();
+            let levels = taste.levels.get(&spelled(file)).map(Vec::as_slice).unwrap_or_default();
             if heard.is_empty() && levels.first().is_some_and(|level| *level != 1.0) {
                 // left to itself, mpv would play it as it was recorded
                 heard.extend(audio.first().map(|t| t.id));
@@ -566,5 +598,37 @@ mod tests {
         assert_eq!(choose(moved, &clip).heard, [(1, 1.5)]);
         hearing.set_levels(moved, vec![1.0, 1.0]);
         assert_eq!(hearing.levels(moved), []);
+    }
+
+    #[test]
+    fn what_replaces_a_clip_is_only_as_loud_as_it_was_set_once() {
+        let (clip, new) = (Path::new("a.mkv"), Path::new("a - Upscaled.mp4"));
+        // how loud the clip is, how loud it was when the new file was made, and what is left to be done to that
+        let left = |now: &[f32], made_at: &[f32]| {
+            let hearing = Hearing::new(true);
+            hearing.set_levels(clip, now.to_vec());
+            hearing.replaced(clip, new, made_at);
+            hearing.levels(clip)
+        };
+        assert_eq!(left(&[1.0, 0.5], &[1.0, 0.5]), [], "it is in the file");
+        assert_eq!(left(&[1.0, 0.5], &[1.0, 1.0]), [1.0, 0.5], "set since");
+        assert_eq!(left(&[1.0, 0.25], &[1.0, 0.5]), [1.0, 0.5], "set again since");
+        assert_eq!(left(&[], &[1.0, 0.5]), [1.0, 2.0], "taken back since");
+        assert_eq!(left(&[], &[0.0, 0.1]), [1.0, 2.0], "there is a limit, and nothing to be made of silence");
+        assert_eq!((left(&[1.0, 0.5], &[1.0]), left(&[1.0, 0.5], &[])), (vec![], vec![]), "in one track now");
+        // the new one has been listened to by itself
+        let hearing = Hearing::new(true);
+        hearing.set_levels(clip, vec![1.0, 0.5]);
+        hearing.set_levels(new, vec![0.8, 1.0]);
+        hearing.replaced(clip, new, &[1.0, 1.0]);
+        assert_eq!((hearing.levels(clip), hearing.levels(new)), (vec![0.8, 1.0], vec![]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_clip_is_as_loud_in_other_letters() {
+        let hearing = Hearing::new(true);
+        hearing.set_levels(Path::new("C:\\Clips\\a.mp4"), vec![0.4]);
+        assert_eq!(hearing.levels(Path::new("c:\\clips\\A.mp4")), [0.4]);
     }
 }

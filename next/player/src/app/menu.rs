@@ -1,6 +1,7 @@
 //! The right-click menus. The one of the window: while a stretch is marked, it is about that stretch; before a clip is open,
 //! about the player. And the one of a clip in a list, which is about that file, whatever is open.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,8 +15,8 @@ use super::{dialogs::Panel, jobs::Do, picked, sound, Facts, Player};
 use crate::chrome::{speed_text, TITLE};
 use crate::clock::length;
 use crate::features::{Feature, Features};
-use crate::folder::Entry;
-use crate::icons::menu::{self as icon, Icon};
+use crate::folder::{Entry, Sort};
+use crate::icons::{self, menu::{self as icon, Icon}};
 use crate::input::{fresh, fresh_with};
 use crate::motion;
 use crate::mpv::Kind;
@@ -47,6 +48,7 @@ enum Choice {
     Recycle,
     Hear(sound::Choice),
     Subtitles(Option<i64>),
+    AddSubtitles,
     SubtitleLook,
     Speed(f64),
     Loop,
@@ -68,6 +70,12 @@ enum Choice {
     TrackVolume,
     NewFolder,
     ShowHidden,
+    /// the page of the last clips
+    Recent,
+    /// nothing but the favourites, or everything again
+    Favourites,
+    SortBy(Sort),
+    SortBack,
     /// into a folder, by a click on it
     Enter,
     Hide(bool),
@@ -77,7 +85,7 @@ impl Choice {
     /// None for the values of something: those have a tick at the one that is chosen.
     fn icon(&self, on: bool) -> Option<Icon> {
         Some(match self {
-            Choice::Hear(_) | Choice::Subtitles(_) | Choice::Speed(_) => return None,
+            Choice::Hear(_) | Choice::Subtitles(_) | Choice::Speed(_) | Choice::SortBy(_) | Choice::SortBack => return None,
             Choice::Trim => icon::trim,
             Choice::Cut => icon::cut,
             Choice::CutAndCopy => icon::cut_and_copy,
@@ -99,15 +107,16 @@ impl Choice {
             Choice::OnTop => icon::on_top,
             Choice::Open => icon::open,
             Choice::Directory => icon::directory,
-            Choice::Newest => icon::newest,
+            Choice::Newest | Choice::Recent => icon::newest,
             Choice::Uploads => icon::uploads,
             Choice::Shortcuts => icon::shortcuts,
             Choice::Settings => icon::settings,
-            Choice::Favourite if on => icon::star_full,
-            Choice::Favourite => icon::star,
+            Choice::Favourite | Choice::Favourites if on => icon::star_full,
+            Choice::Favourite | Choice::Favourites => icon::star,
             Choice::Merge | Choice::MergeAll => icon::merge,
             Choice::AddToMerge => icon::add_to_merge,
             Choice::Vertical => icon::vertical,
+            Choice::AddSubtitles => icon::open,
             Choice::SubtitleLook => icon::look,
             Choice::TrackVolume => icon::track_volume,
             Choice::NewFolder => icon::new_folder,
@@ -171,7 +180,8 @@ impl Player {
         let id = Id::unique("clip-menu");
         let asked = std::mem::take(&mut self.about.fresh);
         if asked {
-            self.about.by_key = key(ctx);
+            // the key itself has been taken already
+            self.about.by_key = !ctx.input(|i| i.pointer.secondary_clicked() || i.any_touches());
             ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
         } else if f.menu && self.about.what.is_some() && self.about.by_key && ctx.memory(|m| m.focused()).is_none() && !ctx.input(|i| i.pointer.is_moving()) {
             ctx.memory_mut(|m| m.move_focus(FocusDirection::Down));
@@ -310,7 +320,7 @@ impl Player {
             Choice::Rename => self.show_rename(file),
             Choice::Favourite => self.star(&[file], f.now),
             Choice::Recycle if self.clip.as_ref().is_some_and(|c| c.path == file) => self.recycle(ctx),
-            Choice::Recycle => self.put_away(ctx, file, None),
+            Choice::Recycle => self.put_all_away(ctx, vec![file]),
             what => self.choose(ctx, what, f),
         }
         ctx.request_repaint_after(Duration::from_millis(1));
@@ -359,7 +369,7 @@ impl Player {
         }
     }
 
-    /// How large the menu gets, beside Settings while that is being changed. Only to be looked at.
+    /// How the menu gets, beside Settings while its size or its icons are being changed. Only to be looked at.
     pub(super) fn menu_sample(&mut self, ctx: &Context, f: &Facts) {
         let (id, ghost) = (Id::unique("menu-sample"), Id::unique("menu-sample-ghost"));
         if f.down && f.now < self.sampled {
@@ -372,7 +382,8 @@ impl Player {
         let Some(left) = self.sheet.filter(|_| up).map(|sheet| (left(sheet), sheet)).filter(|(left, sheet)| left + whole < sheet.left() + 160.0) else {
             return motion::ghost(ctx, ghost, None, 0.14);
         };
-        ctx.request_repaint_after(Duration::from_secs_f64(self.sampled - f.now + 0.001));
+        let wait = if f.down { SAMPLED / 2.0 } else { self.sampled - f.now + 0.001 };
+        ctx.request_repaint_after(Duration::from_secs_f64(wait));
         let most = f.window.height() - 2.0 * (EDGE + 5.0);
         let area = Area::new(id).order(Order::Tooltip).interactable(false).constrain(false);
         let shown = area.pivot(Align2::LEFT_CENTER).fixed_pos(pos2(left.0, f.window.center().y)).show(ctx, |ui| {
@@ -417,8 +428,10 @@ impl Player {
         let now = self.transport.now();
         let trimming = self.trim.is_some();
         let mut choice = None;
+        // among rows that may have a tick in front, the words begin where those do, without icons as well
+        let (icons, ticks) = (self.settings.menu_icons, Cell::new(false));
         let mut item = |ui: &mut Ui, name: &str, key: &str, on: bool, what: Choice| {
-            if menu_row(ui, what.icon(on), name, key, on, true).clicked() {
+            if menu_row(ui, what.icon(on).filter(|_| icons || !ticks.get()), name, key, on, true).clicked() {
                 choice = Some(what);
             }
         };
@@ -439,13 +452,14 @@ impl Player {
             item(ui, "Cut And Copy", "Ctrl+C", false, Choice::CutAndCopy);
             item(ui, "Export", "E", false, Choice::Export);
             ui.add_space(4.0);
-            let top = ui.cursor().min;
+            let (top, wash) = (ui.cursor().min, ui.painter().add(eframe::egui::Shape::Noop));
             theme::menu_note(ui, "Selection Only", &self.trim.map_or(String::new(), |t| length(t.length())));
             on_the_clip(ui, with, &mut item);
             item(ui, "Loop Selection", "", self.settings.loop_playback, Choice::LoopSelection);
             // in the colour of the marks: these are about what lies between them
             let group = Rect::from_min_max(top, pos2(top.x + ui.min_rect().width(), ui.min_rect().bottom()));
-            ui.painter().rect_stroke(group, 7.0, Stroke::new(1.5, theme::MARKER), StrokeKind::Outside);
+            let edge = Stroke::new(1.0, theme::MARKER.gamma_multiply(0.36));
+            ui.painter().set(wash, eframe::egui::epaint::RectShape::new(group, 7.0, theme::MARKER.gamma_multiply(0.05), edge, StrokeKind::Inside));
             ui.add_space(4.0);
             item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
             if !added.is_empty() {
@@ -490,6 +504,29 @@ impl Player {
             menu_rule(ui);
         }
 
+        // what a small window has no room for in its title bar
+        let [recent, favourites, sort] = self.start.no_room.map(|gone| gone && self.clip.is_none() && self.error.is_none());
+        if recent {
+            item(ui, "Recent", "", false, Choice::Recent);
+        }
+        if favourites {
+            item(ui, "Favourites", "", self.start.starred, Choice::Favourites);
+        }
+        if sort {
+            let more = menu_more(ui, icons::sort, "Sort By", self.settings.sort.name());
+            SubMenu::new().config(config()).show(ui, &more, |ui| {
+                menu_list(ui, most, |ui| {
+                    for (sort, name) in Sort::ALL {
+                        item(ui, name, "", self.settings.sort == sort, Choice::SortBy(sort));
+                    }
+                    menu_rule(ui);
+                    item(ui, "Reverse Order", "", self.settings.sort_back, Choice::SortBack);
+                })
+            });
+        }
+        if recent || favourites || sort {
+            menu_rule(ui);
+        }
         if self.clip.is_none() && self.settings.browsing && self.error.is_none() && !self.start.starred {
             item(ui, "New Folder", "", false, Choice::NewFolder);
             item(ui, "Show Hidden Folders", "", self.settings.show_hidden, Choice::ShowHidden);
@@ -513,28 +550,33 @@ impl Player {
                         }
                         if with.has(Feature::Volume) {
                             menu_rule(ui);
+                            ticks.set(true);
                             item(ui, "Track Volume", "", set, Choice::TrackVolume);
+                            ticks.set(false);
                         }
                     })
                 });
             }
             let state = self.transport.mpv.state();
             let subtitles: Vec<_> = state.tracks.iter().filter(|t| t.kind == Kind::Subtitle).collect();
-            if !subtitles.is_empty() {
-                let names = sound::names(subtitles.iter().copied());
-                let chosen = subtitles.iter().position(|t| t.selected);
-                let more = menu_more(ui, icon::subtitles, "Subtitles", chosen.map_or("Off", |i| names[i].as_str()));
-                SubMenu::new().config(config()).show(ui, &more, |ui| {
-                    menu_list(ui, most, |ui| {
+            let names = sound::names(subtitles.iter().copied());
+            let chosen = subtitles.iter().position(|t| t.selected);
+            let more = menu_more(ui, icon::subtitles, "Subtitles", chosen.map_or(if subtitles.is_empty() { "" } else { "Off" }, |i| names[i].as_str()));
+            SubMenu::new().config(config()).show(ui, &more, |ui| {
+                menu_list(ui, most, |ui| {
+                    if !subtitles.is_empty() {
                         item(ui, "Off", "", chosen.is_none(), Choice::Subtitles(None));
                         for (track, name) in subtitles.iter().zip(&names) {
                             item(ui, name, "", track.selected, Choice::Subtitles(Some(track.id)));
                         }
                         menu_rule(ui);
-                        item(ui, "Visual Options", "", false, Choice::SubtitleLook);
-                    })
-                });
-            }
+                    }
+                    ticks.set(!subtitles.is_empty());
+                    item(ui, "Add File", "", false, Choice::AddSubtitles);
+                    item(ui, "Visual Options", "", false, Choice::SubtitleLook);
+                    ticks.set(false);
+                })
+            });
             let more = menu_more(ui, icon::speed, "Speed", &speed_text(now.speed));
             SubMenu::new().config(config()).show(ui, &more, |ui| {
                 menu_list(ui, most, |ui| {
@@ -589,6 +631,7 @@ impl Player {
             Choice::Recycle => self.recycle(ctx),
             Choice::Hear(choice) => self.hear_and_say(choice, f.now),
             Choice::Subtitles(id) => self.see(id),
+            Choice::AddSubtitles => self.pick_subtitles(ctx),
             Choice::SubtitleLook => self.show_look(),
             Choice::Speed(speed) => {
                 self.transport.mpv.set_speed(speed);
@@ -609,6 +652,10 @@ impl Player {
             }
             Choice::NewFolder => self.show_new_folder(),
             Choice::ShowHidden => self.settings.show_hidden = !self.settings.show_hidden,
+            Choice::Recent => self.go_to_page(false),
+            Choice::Favourites => self.turn_favourites(),
+            Choice::SortBy(sort) => self.settings.sort = sort,
+            Choice::SortBack => self.settings.sort_back = !self.settings.sort_back,
             // only what is in a list has these
             Choice::FitAll | Choice::MergeAll | Choice::Enter | Choice::Hide(_) => {}
             Choice::Newest => self.open_newest(ctx),

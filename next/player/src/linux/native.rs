@@ -18,7 +18,7 @@ use winit::window::{UserAttentionType, Window};
 
 use crate::bus::{self, Wish};
 use crate::desktop::fit;
-pub use crate::desktop::{Awake, Preferences, Progress, SMALLEST};
+pub use crate::desktop::{Awake, MediaButton, MediaButtons, Preferences, Progress, SMALLEST};
 use crate::drag::{self, Drags, Files};
 use crate::{outputs, x};
 
@@ -153,7 +153,7 @@ impl Native {
     /// Once, from the app's constructor, while the window is still hidden. Stays until the process ends.
     pub fn attach(window: Handle, ctx: &Context) -> &'static Native {
         let _ = WINDOW.set(window.clone());
-        let preferences = Arc::new(Mutex::new(Preferences { animations: true, message: 5.0, double_click: 0.4, high_contrast: false }));
+        let preferences = Arc::new(Mutex::new(Preferences { animations: true, message: 5.0, double_click: 0.4, lines: 3.0, high_contrast: false }));
         if !cfg!(feature = "robot") {
             bus::follow_preferences(ctx, Arc::clone(&preferences));
         }
@@ -338,6 +338,13 @@ impl Native {
         }
     }
 
+    /// Buttons under a window's preview are something of Windows'.
+    pub fn show_media_buttons(&self, _buttons: MediaButtons) {}
+
+    pub fn media_button(&self) -> Option<MediaButton> {
+        None
+    }
+
     /// Each time the app's logic runs. Lasts until told otherwise, or until the process ends.
     pub fn stay_awake(&self, awake: Awake) {
         let was = self.awake.replace(awake);
@@ -387,7 +394,7 @@ impl Native {
 /// The player's icon, which Windows takes from the exe.
 pub fn icon() -> egui::IconData {
     const SIZE: u32 = 64;
-    let place = crate::mark::SIZES.iter().find(|(size, _)| *size == SIZE).map_or([0.0; 5], |(_, place)| *place);
+    let place = crate::mark::SIZES.iter().find(|(size, _)| *size == SIZE).map_or([0.0; 6], |(_, place)| *place);
     egui::IconData { rgba: crate::mark::rgba(SIZE, place), width: SIZE, height: SIZE }
 }
 

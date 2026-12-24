@@ -70,7 +70,7 @@ const SESSION: Place = Place { name: "org.gnome.SessionManager", path: "/org/gno
 
 impl Hold {
     fn take(bus: &Connection, awake: Awake) -> Option<Hold> {
-        const WHO: &str = "Mvp";
+        const WHO: &str = "MVP";
         // the session manager's own numbers: not to suspend, and not to count as left alone
         const SUSPEND: u32 = 4;
         const IDLE: u32 = 8;
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn the_desktops_settings_are_understood() {
-        let mut p = Preferences { animations: true, message: 5.0, double_click: 0.4, high_contrast: false };
+        let mut p = Preferences { animations: true, message: 5.0, double_click: 0.4, lines: 3.0, high_contrast: false };
         learn(&mut p, ANIMATIONS, &Value::Value(Box::new(Value::Bool(false))));
         assert!(!p.animations);
         learn(&mut p, ANIMATIONS, &Value::Bool(true));

@@ -1,4 +1,4 @@
-//! Mvp: a player for game clips. The picture is the window; everything else comes when it is wanted, and what is
+//! MVP: a player for game clips. The picture is the window; everything else comes when it is wanted, and what is
 //! worth doing with a clip (cutting, fitting, sharing) is done without leaving it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -16,6 +16,7 @@ mod drag;
 mod features;
 mod ffi;
 mod folder;
+mod folder_art;
 #[cfg_attr(not(windows), path = "linux/fonts.rs")]
 mod fonts;
 mod icons;
@@ -48,6 +49,7 @@ mod shell;
 mod subtitles;
 mod theme;
 mod timeline;
+mod told;
 mod transport;
 mod trim;
 mod upload;

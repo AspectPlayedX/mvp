@@ -7,6 +7,7 @@
 //! `directory C:\\clips`: that one is selected; `leave`, `size 960 540`, `shot name.png`, `state`, `settle` (until nothing is under way, or for as many seconds), `say anything`, `close`;
 //! `sweep 900 2`: the pointer goes there evenly in two seconds, and what is shown over it is told for every frame;
 //! `tap Copy`: a click on what is written there, `menu Copy`: a right-click, `point Copy`: only the pointer goes there;
+//! `await Copied`: until that is written somewhere, for a minute at most;
 //! `with Ctrl` or `with Shift`: held during the clicks that follow, until `with`;
 //! `open fit`, or another dialog from the menu; `look name`: a picture, and what the frame in it is made of (see `write_look`); `over C:\\a.mp4`: a file is held over the window, or
 //! `over nothing`; `drop C:\\a.mp4`: it is dropped there; `away` and `here`: whether this is the window in use.
@@ -35,6 +36,8 @@ pub struct Robot {
     sent: Vec<Event>,
     /// waits for the player to come to rest, at most until then
     patient: Option<Instant>,
+    /// since when it has been looking for what is to be written somewhere
+    looking: Option<Instant>,
     /// the pointer is on its way: from, to, since, for so many seconds
     sweep: Option<(f32, f32, Instant, f32)>,
     /// where to write down what the frame is made of
@@ -45,8 +48,8 @@ pub struct Robot {
     open: Option<String>,
     /// as if it had been chosen in Windows' dialog
     directory: Option<PathBuf>,
-    /// a file to drop on the window
-    dropped: Option<PathBuf>,
+    /// files to drop on the window
+    dropped: Vec<PathBuf>,
     away: bool,
     /// held during a click
     with: Modifiers,
@@ -85,12 +88,13 @@ impl Robot {
             frames: 0,
             sent: Vec::new(),
             patient: None,
+            looking: None,
             sweep: None,
             look: None,
             held: None,
             open: None,
             directory: None,
-            dropped: None,
+            dropped: Vec::new(),
             away: false,
             with: Modifiers::NONE,
             texts: Vec::new(),
@@ -100,7 +104,7 @@ impl Robot {
     /// What the frame says, for a step that goes by what is written.
     pub fn read(&mut self, output: &egui::FullOutput) {
         self.sent.clear();
-        if !self.steps.front().is_some_and(|step| ["tap ", "point ", "menu "].iter().any(|what| step.starts_with(what))) {
+        if !self.steps.front().is_some_and(|step| ["tap ", "point ", "menu ", "await "].iter().any(|what| step.starts_with(what))) {
             return;
         }
         fn walk(shape: &egui::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
@@ -151,6 +155,14 @@ impl Robot {
         if Instant::now() < self.until || self.shots.load(std::sync::atomic::Ordering::Acquire) > 0 {
             return;
         }
+        // how long a job takes is up to the machine
+        if let Some(text) = self.steps.front().and_then(|step| step.strip_prefix("await ")) {
+            let there = self.find(text).is_some();
+            if !there && self.looking.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(60) {
+                return;
+            }
+            self.looking = None;
+        }
         let Some(step) = self.steps.pop_front() else { return };
         let mut words = step.split_whitespace();
         let what = words.next().unwrap_or_default();
@@ -179,7 +191,7 @@ impl Robot {
         match what {
             "wait" => self.until = Instant::now() + Duration::from_secs_f32(number(0).unwrap_or(0.1)),
             "settle" => self.patient = Some(Instant::now() + Duration::from_secs_f32(number(0).unwrap_or(15.0))),
-            "move" | "point" => {}
+            "move" | "point" | "await" => {}
             "sweep" => self.sweep = Some((self.at.x, number(0).unwrap_or(0.0), Instant::now(), number(1).unwrap_or(1.0))),
             "down" => raw.events.push(button(true, PointerButton::Primary, self.at)),
             "up" => raw.events.push(button(false, PointerButton::Primary, self.at)),
@@ -246,7 +258,7 @@ impl Robot {
             "open" => self.open = rest.first().map(|name| (*name).to_owned()),
             "over" => self.held = Some(PathBuf::from(rest.join(" "))).filter(|p| p.is_file()),
             "directory" => self.directory = Some(PathBuf::from(rest.join(" "))),
-            "drop" => self.dropped = Some(PathBuf::from(rest.join(" "))),
+            "drop" => self.dropped = rest.join(" ").split('|').map(PathBuf::from).collect(),
             "shot" | "look" => {
                 let path = self.folder.join(rest.first().copied().unwrap_or("shot.png"));
                 if what == "look" {
@@ -286,13 +298,13 @@ impl super::Player {
             && self.asked.is_empty();
         let Some(robot) = &mut self.robot else { return };
         if robot.sweep.is_some() {
-            eprintln!("OVER {{\"at\": {:.4}, {}, \"position\": {:.4}, \"shown\": {:.4}, \"drawn\": {}}}", robot.began.elapsed().as_secs_f64(), self.timeline.told_over(), self.transport.mpv.state().position, self.transport.now().position, crate::mpv::DRAWN.load(std::sync::atomic::Ordering::Relaxed));
+            eprintln!("OVER {{\"at\": {:.4}, {}, {}, \"position\": {:.4}, \"shown\": {:.4}, \"drawn\": {}}}", robot.began.elapsed().as_secs_f64(), self.timeline.told_over(), self.start.told_skim(), self.transport.mpv.state().position, self.transport.now().position, crate::mpv::DRAWN.load(std::sync::atomic::Ordering::Relaxed));
         }
         robot.play(ctx, raw, at_rest);
-        let (curious, open, dropped) = (std::mem::take(&mut robot.curious), robot.open.take(), robot.dropped.take());
+        let (curious, open, dropped) = (std::mem::take(&mut robot.curious), robot.open.take(), std::mem::take(&mut robot.dropped));
         let directory = robot.directory.take();
-        if let Some(file) = dropped {
-            self.dropped(ctx, file);
+        if !dropped.is_empty() {
+            self.dropped(ctx, dropped);
         }
         if let Some(dir) = directory {
             self.browse(dir);
@@ -331,7 +343,7 @@ impl super::Player {
         let listed: Vec<String> = listed.iter().map(|e| name(&e.path)).collect();
         let dirs: Vec<String> = if self.clip.is_none() && self.settings.browsing { self.start.browse.shown.dirs.iter().map(|dir| format!("{}{}", name(&dir.path), if dir.hidden { " (hidden)" } else { "" })).collect() } else { Vec::new() };
         eprintln!(
-            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"seen\": {seen:?}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"cursor\": {:?}, \"aim\": {:?}, \"picked\": {picked:?}, \"listed\": {listed:?}, \"dirs\": {dirs:?}, \"list\": {}, \"naming\": {}, \"inner\": {inner}, \"menu\": [{}, {}], \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
+            "STATE {{\"clip\": {:?}, \"loaded\": {}, \"position\": {:.4}, \"duration\": {:.4}, \"paused\": {}, \"ended\": {}, \"volume\": {}, \"muted\": {}, \"speed\": {}, \"trim\": {trim}, \"focus\": {focus}, \"heard\": {heard:?}, \"subtitles\": {subtitles}, \"seen\": {seen:?}, \"panel\": {:?}, \"toast\": {:?}, \"error\": {:?}, \"fullscreen\": {fullscreen}, \"cutting\": {}, \"jobs\": {:?}, \"dir\": {:?}, \"cursor\": {:?}, \"aim\": {:?}, \"picked\": {picked:?}, \"listed\": {listed:?}, \"dirs\": {dirs:?}, \"list\": {}, \"naming\": {}, \"inner\": {inner}, \"menu\": [{}, {}], \"size\": [{}, {}], \"at\": {at:.3}, \"frames\": {frames}, \"drawn\": {drawn}}}",
             self.clip.as_ref().map_or("", |c| c.name.as_str()),
             now.loaded,
             now.position,
@@ -353,6 +365,8 @@ impl super::Player {
             self.naming.is_some(),
             self.settings.menu_size,
             self.settings.menu_follows,
+            self.settings.start_size,
+            self.start.scrolled,
         );
     }
 }

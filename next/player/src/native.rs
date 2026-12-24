@@ -1,7 +1,7 @@
 //! The window as Windows sees it. winit leaves drawing the frame to us and then gets it wrong, so a window procedure of our own
 //! runs in front of winit's: it gives the window invisible borders to pull at, outside the picture, a fullscreen that covers the
 //! whole screen, snap layouts on the maximise button, and the clip's shape while resizing. Also here: where the window was last
-//! time, its menu, its taskbar button, keeping the computer awake, and what the user has set in Windows.
+//! time, its menu, its taskbar button and the buttons under its preview there, keeping the computer awake, and what the user has set in Windows.
 //!
 //! All of it belongs to the thread of the window. Almost every call made here runs the window procedure again before it returns,
 //! so nothing may stay borrowed across one. Windows checks the window handle itself: a call that fails changes nothing.
@@ -20,11 +20,12 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, ExcludeClipRect, GetMonitorInfoW, GetWindowDC, InvalidateRect, MonitorFromRect, PatBlt, ReleaseDC, ScreenToClient, BLACKNESS,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    ClientToScreen, ExcludeClipRect, GetMonitorInfoW, GetSysColor, GetWindowDC, InvalidateRect, MonitorFromRect, PatBlt, ReleaseDC, ScreenToClient, BLACKNESS,
+    COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -34,11 +35,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetDoubleClickTime
 use windows::Win32::UI::Shell::{
     DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, TaskbarList, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP,
     ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, TBPFLAG, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL,
+    THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::fit;
-pub use crate::desktop::{Awake, Preferences, Progress, SMALLEST};
+pub use crate::desktop::{Awake, MediaButton, MediaButtons, Preferences, Progress, SMALLEST};
 use crate::drag::{self, Drags, Files};
 use crate::shell;
 
@@ -88,18 +90,21 @@ pub fn go_first(first: bool) {
 impl Preferences {
     fn read() -> Preferences {
         // one that can't be read keeps Windows' own default
-        let (mut animations, mut message) = (1_i32, 5_u32);
+        let (mut animations, mut message, mut lines) = (1_i32, 5_u32, 3_u32);
         let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
         let ask = |what, size: u32, answer: *mut c_void| unsafe {
             let _ = SystemParametersInfoW(what, size, Some(answer), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         };
         ask(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animations).cast());
         ask(SPI_GETMESSAGEDURATION, 0, (&raw mut message).cast());
+        ask(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast());
         ask(SPI_GETHIGHCONTRAST, contrast.cbSize, (&raw mut contrast).cast());
         Preferences {
             animations: animations != 0,
             message: message as f32,
             double_click: unsafe { GetDoubleClickTime() } as f32 / 1000.0,
+            // a whole page at a time is the largest number there is
+            lines: lines.min(9) as f32,
             high_contrast: contrast.dwFlags.contains(HCF_HIGHCONTRASTON),
         }
     }
@@ -134,6 +139,63 @@ impl Place {
     }
 }
 
+/// The buttons under the window's preview, as far as Windows has them.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Bar {
+    /// the window has no button on the taskbar yet
+    #[default]
+    Missing,
+    /// a new one, without any under its preview
+    Empty,
+    /// they are there, and from now on can only be changed
+    Full,
+}
+
+/// What is drawn on them: an outline each, or two, in a square of 16 with its middle at 0. Straight sides are on whole pixels.
+const PLAY: Sign = &[&[(-4.0, -6.0), (6.0, 0.0), (-4.0, 6.0)]];
+const PAUSE: Sign = &[&[(-4.0, -5.0), (-1.0, -5.0), (-1.0, 5.0), (-4.0, 5.0)], &[(1.0, -5.0), (4.0, -5.0), (4.0, 5.0), (1.0, 5.0)]];
+const PREVIOUS: Sign = &[&[(-5.0, -5.0), (-3.0, -5.0), (-3.0, 5.0), (-5.0, 5.0)], &[(5.0, -5.0), (5.0, 5.0), (-3.0, 0.0)]];
+const NEXT: Sign = &[&[(3.0, -5.0), (5.0, -5.0), (5.0, 5.0), (3.0, 5.0)], &[(-5.0, -5.0), (3.0, 0.0), (-5.0, 5.0)]];
+const SIGNS: [Sign; 4] = [PREVIOUS, PLAY, PAUSE, NEXT];
+
+type Sign = &'static [&'static [(f32, f32)]];
+
+/// How much of each pixel it covers, 0 to 255, from the top row down.
+fn cover(sign: Sign, size: i32) -> Vec<u8> {
+    const SAMPLES: i32 = 8;
+    let within = |shape: &[(f32, f32)], (x, y): (f32, f32)| {
+        let sides = shape.iter().zip(shape.iter().cycle().skip(1));
+        sides.filter(|((ax, ay), (bx, by))| (*ay > y) != (*by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax).count() % 2 == 1
+    };
+    let at = |pixel: i32, step: i32| ((pixel as f32 + (step as f32 + 0.5) / SAMPLES as f32) / size as f32 - 0.5) * 16.0;
+    let pixel = |i: i32| {
+        let hits = (0..SAMPLES * SAMPLES).filter(|s| sign.iter().any(|shape| within(shape, (at(i % size, s % SAMPLES), at(i / size, s / SAMPLES))))).count();
+        (hits * 255 / (SAMPLES * SAMPLES) as usize) as u8
+    };
+    (0..size * size).map(pixel).collect()
+}
+
+/// `light`: it stands on a light ground.
+fn sign_icon(sign: Sign, size: i32, light: bool) -> Option<HICON> {
+    let ink = if light { 0x1B } else { 0xFF };
+    let colours: Vec<u8> = cover(sign, size).into_iter().flat_map(|alpha| [ink, ink, ink, alpha]).collect();
+    // nothing is cut out: how much shows is in the colours. Its rows are whole pairs of bytes
+    let mask = vec![0_u8; ((size + 15) / 16 * 2 * size) as usize];
+    unsafe { CreateIcon(None, size, size, 1, 32, mask.as_ptr(), colours.as_ptr()) }.ok()
+}
+
+/// Whether the taskbar is a light one, and with it what comes up over it.
+fn light_taskbar() -> bool {
+    if Preferences::read().high_contrast {
+        // a contrast theme has its own colours for it, whatever is set for the others: its green tells light from dark
+        return (unsafe { GetSysColor(COLOR_WINDOW) } >> 8) & 0xFF > 127;
+    }
+    let (mut light, mut size) = (0_u32, size_of::<u32>() as u32);
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("SystemUsesLightTheme"), RRF_RT_REG_DWORD, None, Some((&raw mut light).cast()), Some(&mut size)) };
+    read.is_ok() && light != 0
+}
+
 pub struct Native {
     window: HWND,
     ctx: Context,
@@ -158,6 +220,14 @@ pub struct Native {
     /// Windows sends this message when the window gets a taskbar button, again after Explorer has been restarted
     button_made: u32,
     progress: Cell<(TBPFLAG, u64)>,
+    bar: Cell<Bar>,
+    media: Cell<MediaButtons>,
+    /// they have to be shown anew, though nothing about them has changed
+    stale: Cell<bool>,
+    /// `SIGNS`, and the size and the ground they were drawn for
+    signs: Cell<((i32, bool), [HICON; 4])>,
+    /// which of the buttons were pressed since the player last asked
+    pressed: Cell<Vec<MediaButton>>,
     drags: Drags,
 }
 
@@ -182,11 +252,20 @@ impl Native {
             taskbar: OnceCell::new(),
             button_made: unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) },
             progress: Cell::new((TBPF_NOPROGRESS, 0)),
+            bar: Cell::default(),
+            media: Cell::default(),
+            stale: Cell::default(),
+            signs: Cell::default(),
+            pressed: Cell::default(),
             drags: Drags::default(),
         }));
         let size = picture(window);
         unsafe {
             let _ = SetWindowSubclass(window, Some(on_message), 1, native as *const Native as usize);
+            // to a player that runs as administrator the taskbar could say neither that it is there nor what was pressed
+            for message in [native.button_made, WM_COMMAND] {
+                let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
+            }
             let _ = SetWindowPos(window, None, 0, 0, 0, 0, STAY | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
         }
         if windowed(window) {
@@ -278,21 +357,79 @@ impl Native {
         }
     }
 
-    fn show_progress(&self) {
-        let taskbar = self.taskbar.get().cloned().or_else(|| {
+    fn taskbar(&self) -> Option<ITaskbarList3> {
+        self.taskbar.get().cloned().or_else(|| {
             let made: ITaskbarList3 = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }.ok()?;
             // fails while there is no taskbar, so it is tried again next time
             unsafe { made.HrInit() }.ok()?;
             let _ = self.taskbar.set(made.clone());
             Some(made)
-        });
-        let (Some(taskbar), (state, percent)) = (taskbar, self.progress.get()) else { return };
+        })
+    }
+
+    fn show_progress(&self) {
+        let (Some(taskbar), (state, percent)) = (self.taskbar(), self.progress.get()) else { return };
         unsafe {
             let _ = taskbar.SetProgressState(self.window, state);
             if state == TBPF_NORMAL || state == TBPF_ERROR {
                 let _ = taskbar.SetProgressValue(self.window, percent, 100);
             }
         }
+    }
+
+    /// Each time the app's logic runs, also while the window is minimised: the buttons under its preview on the taskbar.
+    pub fn show_media_buttons(&self, buttons: MediaButtons) {
+        let changed = self.media.replace(buttons) != buttons;
+        if (changed || self.stale.get()) && self.bar.get() != Bar::Missing {
+            self.stale.set(false);
+            self.fill_bar(buttons);
+        }
+    }
+
+    fn fill_bar(&self, buttons: MediaButtons) {
+        let Some(taskbar) = self.taskbar() else { return };
+        let look = (unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.window)) }.clamp(16, 256), light_taskbar());
+        let (was, mut signs) = self.signs.get();
+        let old = (was != look).then_some(signs);
+        if old.is_some() {
+            signs = SIGNS.map(|sign| sign_icon(sign, look.0, look.1).unwrap_or_default());
+            self.signs.set((look, signs));
+        }
+        let [previous, play, pause, next] = signs;
+        let middle = if buttons.playing { (pause, "Pause") } else { (play, "Play") };
+        let all = [
+            (MediaButton::Previous, (previous, "Previous"), buttons.previous),
+            (MediaButton::PlayPause, middle, buttons.play),
+            (MediaButton::Next, (next, "Next"), buttons.next),
+        ];
+        let all = all.map(|(button, (icon, name), usable)| {
+            let mut made = THUMBBUTTON {
+                dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
+                iId: button as u32 + 1,
+                hIcon: icon,
+                dwFlags: if usable { THBF_ENABLED } else { THBF_DISABLED },
+                ..Default::default()
+            };
+            made.szTip.iter_mut().zip(name.encode_utf16()).for_each(|(to, letter)| *to = letter);
+            made
+        });
+        // they can be added only once to each button on the taskbar
+        if self.bar.get() == Bar::Full {
+            let _ = unsafe { taskbar.ThumbBarUpdateButtons(self.window, &all) };
+        } else if unsafe { taskbar.ThumbBarAddButtons(self.window, &all) }.is_ok() {
+            self.bar.set(Bar::Full);
+        }
+        for icon in old.into_iter().flatten() {
+            let _ = unsafe { DestroyIcon(icon) };
+        }
+    }
+
+    /// The buttons that were pressed there, one after the other.
+    pub fn media_button(&self) -> Option<MediaButton> {
+        let mut pressed = self.pressed.take();
+        let first = (!pressed.is_empty()).then(|| pressed.remove(0));
+        self.pressed.set(pressed);
+        first
     }
 
     /// Each time the app's logic runs. Lasts until told otherwise, or until the process ends.
@@ -523,15 +660,28 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
                 move_to(window, wanted);
             }
             native.wear_icons();
+            native.stale.set(true);
             return done;
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
             let done = pass_on();
             let now = Preferences::read();
-            if native.preferences.replace(now) != now {
+            // the taskbar may be a light one now, or a dark one
+            let ((_, light), _) = native.signs.get();
+            let other = native.bar.get() == Bar::Full && light != light_taskbar();
+            native.stale.set(other || native.stale.get());
+            if native.preferences.replace(now) != now || other {
                 native.ctx.request_repaint();
             }
             return done;
+        }
+        WM_COMMAND if (w.0 >> 16) as u32 == THBN_CLICKED => {
+            let button = [MediaButton::Previous, MediaButton::PlayPause, MediaButton::Next].into_iter().find(|b| *b as usize + 1 == w.0 & 0xFFFF);
+            let mut pressed = native.pressed.take();
+            pressed.extend(button);
+            native.pressed.set(pressed);
+            native.ctx.request_repaint();
+            return LRESULT(0);
         }
         WM_DRAG_OUT => {
             drag::out(native);
@@ -548,7 +698,14 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
         WM_NCDESTROY => {
             let _ = unsafe { RemoveWindowSubclass(window, Some(on_message), 1) };
         }
-        _ if message == native.button_made && native.progress.get().0 != TBPF_NOPROGRESS => native.show_progress(),
+        _ if message == native.button_made => {
+            native.bar.set(Bar::Empty);
+            native.stale.set(true);
+            native.ctx.request_repaint();
+            if native.progress.get().0 != TBPF_NOPROGRESS {
+                native.show_progress();
+            }
+        }
         _ => {}
     }
     pass_on()
@@ -1164,6 +1321,34 @@ pub(crate) mod tests {
             assert_eq!(native.progress.get(), (TBPF_NORMAL, 100));
             unsafe { SendMessageW(window, native.button_made, None, None) };
         });
+    }
+
+    #[test]
+    fn the_buttons_under_the_preview_say_when_they_are_pressed() {
+        with_hidden_window(|window, native| {
+            let playing = MediaButtons { previous: false, play: true, next: true, playing: true };
+            native.show_media_buttons(playing);
+            assert!(native.bar.get() == Bar::Missing && native.signs.get().0 .0 == 0, "there is nothing to put them under yet");
+            unsafe { SendMessageW(window, native.button_made, None, None) };
+            native.show_media_buttons(playing);
+            assert!(!native.stale.get() && native.signs.get().1.iter().all(|icon| !icon.is_invalid()));
+            assert_eq!(native.media_button(), None);
+            for button in [3, 2, 7, 1] {
+                unsafe { SendMessageW(window, WM_COMMAND, Some(WPARAM((THBN_CLICKED as usize) << 16 | button)), None) };
+            }
+            let pressed: Vec<MediaButton> = std::iter::from_fn(|| native.media_button()).collect();
+            assert_eq!(pressed, [MediaButton::Next, MediaButton::PlayPause, MediaButton::Previous]);
+        });
+    }
+
+    #[test]
+    fn the_signs_on_them_are_sharp_at_their_own_size() {
+        let pause = cover(PAUSE, 16);
+        assert_eq!(pause.iter().filter(|alpha| **alpha == 255).count(), 2 * 3 * 10);
+        assert!(pause.iter().all(|alpha| [0, 255].contains(alpha)));
+        let (previous, next) = (cover(PREVIOUS, 24), cover(NEXT, 24));
+        let lit = |sign: &[u8]| sign.iter().map(|alpha| u32::from(*alpha)).sum::<u32>();
+        assert!(lit(&previous) > 0 && lit(&previous).abs_diff(lit(&next)) < 2000, "one is the other in a mirror");
     }
 
     #[test]

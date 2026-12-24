@@ -8,17 +8,19 @@ use crate::settings::UPSCALE_LINES;
 use crate::shader;
 
 pub struct UpscaleForm {
-    source: PathBuf,
+    pub source: PathBuf,
     /// only this much of it
     pub part: Option<CutOptions>,
     /// whether FSRCNNX is on this computer
     pub(super) has_shader: bool,
+    /// asked for each time, never remembered
+    replace: bool,
     download: Later<Result<(), String>>,
 }
 
 impl UpscaleForm {
     pub fn new(source: PathBuf) -> Self {
-        UpscaleForm { source, part: None, has_shader: shader::is_here(), download: Later::default() }
+        UpscaleForm { source, part: None, has_shader: shader::is_here(), replace: false, download: Later::default() }
     }
 
     pub fn of(self, part: Option<CutOptions>) -> Self {
@@ -28,8 +30,8 @@ impl UpscaleForm {
 
 pub enum UpscaleAction {
     Cancel,
-    /// With what is in the settings, into a new file.
-    Upscale,
+    /// With what is in the settings. `replace`: as for `RecodeAction::Convert`.
+    Upscale { replace: bool },
 }
 
 /// 4K and the like, by the shorter side.
@@ -106,6 +108,10 @@ pub fn upscale(ui: &mut Ui, form: &mut UpscaleForm, known: Known, settings: &mut
         }
         row(ui, "Codec", COLUMN, |ui| theme::segmented(ui, &mut settings.upscale_codec, &[(CodecKey::H264, "H.264"), (CodecKey::H265, "H.265")]));
         encoder_row(ui, &mut settings.upscale_gpu, settings.upscale_codec, encoders, None);
+        // a part of it can't stand in for all of it
+        if form.part.is_none() {
+            output_row(ui, &mut form.replace, REPLACE);
+        }
 
         let lines = settings.upscale_lines;
         let size = video.map(|v| (recoder::upscaled_size(v.width, v.height, lines), v));
@@ -127,7 +133,8 @@ pub fn upscale(ui: &mut Ui, form: &mut UpscaleForm, known: Known, settings: &mut
             }
         };
         let possible = problem.is_none() && !missing && !matches!(size, Some((None, _)));
-        Foot { enabled: possible, ..Foot::new("Upscale", outcome) }
+        let outcome = if form.replace && possible { outcome.warn(RECYCLES) } else { outcome };
+        Foot { enabled: possible, destructive: form.replace, ..Foot::new("Upscale", outcome) }
     });
-    pressed.map(|pressed| if pressed == Pressed::Bright { UpscaleAction::Upscale } else { UpscaleAction::Cancel })
+    pressed.map(|pressed| if pressed == Pressed::Bright { UpscaleAction::Upscale { replace: form.replace } } else { UpscaleAction::Cancel })
 }

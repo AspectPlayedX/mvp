@@ -1,6 +1,7 @@
 //! The picture, and the glass over it. mpv draws into a texture of ours; that is shown in the window, blurred once for
-//! every new frame, and seen through by every menu, dialog, strip and shade. Whatever fails here switches itself off and
-//! leaves the plain look: the video straight into the window, and a dark tint without blur.
+//! every new frame, and seen through by every menu, dialog and strip. Before a clip is open there is no picture; the
+//! start screen is then a dark room, lit by the newest clip of the page, and the glass sees that. Whatever fails here
+//! switches itself off and leaves the plain look: the video straight into the window, and a dark tint without blur.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -17,14 +18,37 @@ use crate::theme;
 const CELL: f32 = 4.0;
 /// Seconds the blur takes to follow the picture while playing, so a flash in the game doesn't flash in every menu.
 const SETTLE: f32 = 0.08;
-/// The glass: how much colours are boosted, how hard bright pictures are held down, the grain that hides banding.
+/// The glass: how much colours are boosted, how hard bright pictures are held down, the grain that hides banding. What has
+/// three values goes from the one to the next with `Wants::clear`: not see-through at all, as usual, and as clear as it gets.
 const SATURATION: f32 = 1.6;
-const SQUEEZE: f32 = 2.0;
+const SQUEEZE: [[f32; 1]; 3] = [[2.0], [2.0], [1.7]];
+/// How much of the picture is seen through it nearly sharp rather than blurred.
+const SHARP: [[f32; 1]; 3] = [[0.0], [0.0], [0.65]];
 const GRAIN: f32 = 2.4 / 255.0;
-/// Its tint, and the tint's share. With the two above, text of grey 236 keeps 8:1 over any picture.
-const TINT: [f32; 4] = [0.170, 0.175, 0.195, 0.45];
+/// Its tint, and the tint's share. With the two above, text of grey 236 keeps 8:1 over any picture, and 5.5:1 when it is
+/// at its clearest.
+const TINT: [[f32; 4]; 3] = [[0.114, 0.118, 0.133, 1.0], [0.170, 0.175, 0.195, 0.45], [0.170, 0.175, 0.195, 0.10]];
+/// The tint of the deeper kind, which lies over the other, and how much darker what is behind it is taken to be.
+const DEEP: [[f32; 4]; 3] = [[0.075, 0.078, 0.088, 1.0], [0.075, 0.078, 0.088, 0.62], [0.075, 0.078, 0.088, 0.30]];
+const DEEPER: f32 = 0.35;
 /// How far the picture's colours spill over the black bars under glass, in points.
 const SPILL: f32 = 60.0;
+/// Seconds the room takes to go from the light of one clip to that of another.
+const DUSK: f32 = 0.6;
+/// The picture that lights the room, smaller and smaller: at the last size a dot is a twentieth of the window, and the
+/// blur's sigma about the same.
+const LAMP: [[i32; 2]; 5] = [[320, 180], [160, 90], [80, 45], [40, 23], [20, 12]];
+/// How much of that light there is at the top of the room and at its foot, how much its colours are boosted, and how hard
+/// bright pictures are held down. The darkest text there, `theme::T3`, keeps 4.3:1 over any picture, and
+/// 3.5:1 with the most light. Bright ones are held down harder there, so it is the dark ones that gain the most.
+const LIGHT: [[f32; 4]; 3] = [[0.0, 0.0, 1.0, 1.6], [0.30, 0.14, 1.0, 1.6], [0.80, 0.48, 1.0, 4.0]];
+
+/// What has these values at 0, at one half and at 1 has this one at `at`.
+fn between<const N: usize>([none, half, all]: [[f32; N]; 3], at: f32) -> [f32; N] {
+    let at = at.clamp(0.0, 1.0) * 2.0;
+    let (from, to, share) = if at < 1.0 { (none, half, at) } else { (half, all, at - 1.0) };
+    std::array::from_fn(|i| from[i] + (to[i] - from[i]) * share)
+}
 
 /// What the window shows this frame besides the picture.
 #[derive(Clone, Copy, Default)]
@@ -40,6 +64,12 @@ pub struct Wants {
     pub lent: bool,
     /// Nothing is open or being opened: whatever picture is left must go.
     pub blank: bool,
+    /// The start screen is up, and is to be a room with a light in it.
+    pub room: bool,
+    /// The light: a clip's picture. Without one it stays as it is.
+    pub lamp: Option<egui::TextureId>,
+    /// How see-through the glass is and how bright that light, 0-1. Half is the usual look.
+    pub clear: f32,
     /// How brightly the picture lights the black bars, 0-1.
     pub ambient: f32,
     /// Playing, so the blur may follow the picture softly.
@@ -58,7 +88,7 @@ pub struct Scene {
 struct State {
     stage: Stage,
     wants: Wants,
-    /// glass or a shade is on screen this frame
+    /// glass is on screen this frame
     glass: bool,
     /// mpv must draw again even if it has no new frame
     stale: bool,
@@ -79,7 +109,7 @@ impl Scene {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Say what this frame needs. Once per frame, before `shade`.
+    /// Say what this frame needs. Once per frame, before `glaze`.
     pub fn begin(&self, wants: Wants) {
         let mut s = self.state();
         s.wants = wants;
@@ -148,20 +178,18 @@ impl Scene {
         callback(rect, move |info, painter| scene.paint_video(&info, painter))
     }
 
-    /// The fade behind the title (`at_top`) and the controls: towards the window's edge the picture goes out of focus and
-    /// darkens, no further than text needs to be read over snow. The controls have quieter text than the title, so their
-    /// side is darker. Without glass, a plain dark fade.
-    pub fn shade(self: &Arc<Self>, painter: &egui::Painter, rect: Rect, at_top: bool, alpha: f32, glass: bool) {
-        let ready = glass && {
-            let mut s = self.state();
-            s.glass = true;
-            matches!(s.stage, Stage::Ready(_))
+    /// The start screen's ground, over what is there already: all of it down to `from`, then less and less, and nothing
+    /// from `to` on. A plain dark one until the light is ready, and where there is none.
+    pub fn room(self: &Arc<Self>, painter: &egui::Painter, rect: Rect, from: f32, to: f32) {
+        let ready = {
+            let s = self.state();
+            s.wants.room && matches!(&s.stage, Stage::Ready(gpu) if gpu.lamp.is_some())
         };
         if ready {
             let scene = Arc::clone(self);
-            painter.add(callback(rect, move |info, painter| scene.paint_shade(&info, painter.gl(), at_top, alpha)));
+            painter.add(callback(rect, move |info, painter| scene.paint_room(&info, painter.gl(), [from, to])));
         } else {
-            theme::fade(painter, rect, at_top, alpha);
+            theme::ground(painter, rect, from, to);
         }
     }
 
@@ -184,7 +212,8 @@ impl Scene {
                 _ => continue,
             };
             let [r, g, b, a] = frame.fill.to_array();
-            if frame.stroke.width != theme::GLASS_EDGE {
+            let deep = frame.stroke.width == theme::DEEP_EDGE;
+            if frame.stroke.width != theme::GLASS_EDGE && !deep {
                 if (r, g, b) == (0, 0, 0) && frame.rect.contains_rect(window) {
                     light *= 1.0 - f32::from(a) / 255.0;
                 }
@@ -196,12 +225,13 @@ impl Scene {
             s.glass = true;
             if ready {
                 let opacity = f32::from(a) / f32::from(theme::GLASS.a());
-                let pane = Pane::new(frame, shadow, opacity.min(1.0), 1.0 - light);
+                let pane = Pane::new(frame, shadow, opacity.min(1.0), 1.0 - light * if deep { 1.0 - DEEPER } else { 1.0 }, deep);
                 let scene = Arc::clone(self);
                 clipped.shape = callback(pane.reach, move |info, painter| scene.paint_glass(&info, painter.gl(), &pane));
             }
         }
-        if s.glass && !ready && !matches!(s.stage, Stage::Off) {
+        let dawning = matches!(&s.stage, Stage::Ready(gpu) if s.wants.room && s.wants.clear > 0.0 && gpu.is_changing(s.wants.lamp));
+        if ((s.glass || s.wants.room) && !ready && !matches!(s.stage, Stage::Off)) || dawning {
             ctx.request_repaint();
         }
     }
@@ -228,6 +258,19 @@ impl Scene {
         (s.shown, s.size) = (true, size);
         unsafe { to_defaults(gl) };
         if let Stage::Ready(gpu) = &mut s.stage {
+            if s.wants.room {
+                if self.renderer.has_new_frame() {
+                    self.renderer.skip();
+                }
+                let lamp = s.wants.lamp.and_then(|id| Some((id, painter.texture(id)?)));
+                let lit = unsafe { gpu.light(gl, lamp, size, info.pixels_per_point) };
+                unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo()) };
+                if let Err(why) = lit {
+                    unsafe { gpu.delete(gl) };
+                    s.stage = off(why);
+                }
+                return;
+            }
             let job = Job {
                 gl,
                 renderer: &self.renderer,
@@ -258,8 +301,8 @@ impl Scene {
         unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, painter.intermediate_fbo()) };
     }
 
-    // The two below run after `paint_video` in the same frame: the video is the first shape of the lowest layer. egui has
-    // set blending, the viewport and the clip rectangle, and puts back whatever they change.
+    // The two below run after `paint_video` in the same frame: the video is the first shape of the lowest layer. egui has set blending, the
+    // viewport and the clip rectangle, and puts back whatever is changed here.
 
     fn paint_glass(&self, info: &PaintCallbackInfo, gl: &glow::Context, pane: &Pane) {
         let guard = self.state();
@@ -284,26 +327,25 @@ impl Scene {
             [pane.radius * scale, hairline, pane.opacity, pane.dim],
             [x, y, w, h],
             [gpu.size[1] as f32, (sigma * scale).max(0.01), drop * scale, strength],
-            TINT,
-            [SATURATION, SQUEEZE, GRAIN, 1.0 / (SPILL * info.pixels_per_point)],
+            between(if pane.deep { DEEP } else { TINT }, guard.wants.clear),
+            [SATURATION, between(SQUEEZE, guard.wants.clear)[0], GRAIN, 1.0 / (SPILL * info.pixels_per_point)],
+            // the room is nothing but light, there is no picture behind it
+            [if guard.wants.room { 0.0 } else { between(SHARP, guard.wants.clear)[0] }, 0.0, 0.0, 0.0],
         ];
         unsafe { gpu.fill(gl, &gpu.glass, &gpu.soft, &gpu.levels[0], u.as_flattened()) };
     }
 
-    fn paint_shade(&self, info: &PaintCallbackInfo, gl: &glow::Context, at_top: bool, alpha: f32) {
+    fn paint_room(&self, info: &PaintCallbackInfo, gl: &glow::Context, ends: [f32; 2]) {
         let guard = self.state();
         let Stage::Ready(gpu) = &guard.stage else { return };
         if !gpu.blurred {
             return;
         }
-        let points = info.pixels_per_point;
-        let (top, bottom) = (info.viewport.top() * points, info.viewport.bottom() * points);
-        let (start, edge) = if at_top { (bottom, top) } else { (top, bottom) };
-        let [x, y, w, h] = gpu.area.map(|v| v as f32);
-        // white text reads on the one, grey text and the two tones of the seek bar on the other, also over snow
-        let most = if at_top { 0.34 } else { 0.20 };
-        let u = [[x, y, w, h], [gpu.size[1] as f32, start, edge, alpha], [most, 0.0, 0.0, 0.0]];
-        unsafe { gpu.fill(gl, &gpu.shade, &gpu.soft, &gpu.levels[0], u.as_flattened()) };
+        let [w, h] = gpu.size.map(|v| v as f32);
+        let [from, to] = ends.map(|y| y * info.pixels_per_point);
+        let [r, g, b, _] = theme::PAGE.to_normalized_gamma_f32();
+        let u = [[w, h, from, to.max(from + 0.01)], [r, g, b, 0.0], between(LIGHT, guard.wants.clear)];
+        unsafe { gpu.fill(gl, &gpu.room, &gpu.soft, &gpu.soft, u.as_flattened()) };
     }
 }
 
@@ -323,10 +365,12 @@ struct Pane {
     dim: f32,
     /// its sigma, how far it drops, how dark it is
     shadow: [f32; 3],
+    /// of the darker kind
+    deep: bool,
 }
 
 impl Pane {
-    fn new(frame: &RectShape, shadow: Option<&RectShape>, opacity: f32, dim: f32) -> Self {
+    fn new(frame: &RectShape, shadow: Option<&RectShape>, opacity: f32, dim: f32, deep: bool) -> Self {
         let shadow = shadow.map_or([0.0; 3], |s| {
             // the frame's opacity is in the shadow's colour already, and the shader applies it to both
             [s.blur_width / 2.0, s.rect.top() - frame.rect.top(), f32::from(s.fill.a()) / 255.0 / opacity]
@@ -338,6 +382,7 @@ impl Pane {
             opacity,
             dim,
             shadow,
+            deep,
         }
     }
 }
@@ -382,7 +427,7 @@ impl Building {
         }
         let mut b = Building { shaders: Vec::new(), programs: Vec::new() };
         let vertex = b.shader(gl, glow::VERTEX_SHADER, VERTEX)?;
-        for source in [REDUCE, DOWN, UP, SHOW, GLASS, SHADE] {
+        for source in [REDUCE, DOWN, UP, SHOW, GLASS, TAKE, MIX, ROOM] {
             let fragment = b.shader(gl, glow::FRAGMENT_SHADER, &format!("{COMMON}{source}"))?;
             let program = gl.create_program()?;
             gl.attach_shader(program, vertex);
@@ -417,7 +462,7 @@ impl Building {
         for shader in self.shaders {
             gl.delete_shader(shader);
         }
-        let Ok([reduce, down, up, show, glass, shade]) = <[Program; 6]>::try_from(programs) else {
+        let Ok([reduce, down, up, show, glass, take, mix, room]) = <[Program; 8]>::try_from(programs) else {
             return Err("a shader is missing".into());
         };
         let level = || Target::new(gl, glow::RGB10_A2);
@@ -428,7 +473,10 @@ impl Building {
             up,
             show,
             glass,
-            shade,
+            take,
+            mix,
+            room,
+            lamp: None,
             picture: Target::new(gl, glow::RGBA8)?,
             levels: [level()?, level()?, level()?, level()?],
             soft: level()?,
@@ -438,6 +486,7 @@ impl Building {
             video: None,
             current: false,
             blurred: false,
+            lit: false,
             eased: false,
             blurred_at: None,
         })
@@ -532,7 +581,11 @@ struct Gpu {
     up: Program,
     show: Program,
     glass: Program,
-    shade: Program,
+    take: Program,
+    mix: Program,
+    room: Program,
+    /// what lights the start screen, once there has been anything
+    lamp: Option<Lamp>,
     /// the window's content as mpv draws it, in the texture's bottom left corner
     picture: Target,
     /// the video alone at 4, 8, 16 and 32 points a texel
@@ -548,14 +601,123 @@ struct Gpu {
     video: Option<[i32; 2]>,
     /// `picture` is what mpv would draw now
     current: bool,
-    /// `soft` was made from `picture`
+    /// `soft` was made from `picture`, or is the light of the room
     blurred: bool,
+    lit: bool,
     /// by mixing it into the blur before
     eased: bool,
     blurred_at: Option<Instant>,
 }
 
+/// The light of the start screen: from the clip before to the one it is now.
+struct Lamp {
+    levels: [Target; 5],
+    /// both finished, at the second of those sizes
+    ends: [Target; 2],
+    now: egui::TextureId,
+    since: Instant,
+    /// `soft` holds the end of it
+    done: bool,
+}
+
+impl Lamp {
+    unsafe fn new(gl: &glow::Context, now: egui::TextureId) -> Result<Lamp, String> {
+        let target = |size| {
+            let mut target = Target::new(gl, glow::RGB10_A2)?;
+            target.resize(gl, size)?;
+            Ok::<_, String>(target)
+        };
+        let [a, b, c, d, e] = LAMP;
+        let lamp = Lamp {
+            levels: [target(a)?, target(b)?, target(c)?, target(d)?, target(e)?],
+            ends: [target(b)?, target(b)?],
+            now,
+            since: Instant::now(),
+            done: false,
+        };
+        // the first one comes up out of the dark
+        for end in &lamp.ends {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(end.framebuffer));
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        Ok(lamp)
+    }
+}
+
 impl Gpu {
+    /// Whether the light is still on its way to that of this clip.
+    fn is_changing(&self, to: Option<egui::TextureId>) -> bool {
+        self.lamp.as_ref().map_or(to.is_some(), |lamp| !lamp.done || to.is_some_and(|to| to != lamp.now))
+    }
+
+    /// The room's light, as it is in this frame, to where the glass looks for its blur.
+    unsafe fn light(&mut self, gl: &glow::Context, to: Option<(egui::TextureId, glow::Texture)>, size: [i32; 2], points: f32) -> Result<(), String> {
+        (self.current, self.video) = (false, None);
+        let another = to.filter(|(id, _)| self.lamp.as_ref().is_none_or(|lamp| lamp.now != *id));
+        if let Some((id, texture)) = another {
+            let lamp = match self.lamp.take() {
+                Some(mut lamp) => {
+                    // from what is to be seen now, also half-way between two
+                    if self.lit {
+                        self.copy(gl, &self.soft, &lamp.ends[0]);
+                    } else {
+                        lamp.ends.swap(0, 1);
+                    }
+                    (lamp.now, lamp.since, lamp.done) = (id, Instant::now(), false);
+                    lamp
+                }
+                None => Lamp::new(gl, id)?,
+            };
+            let first = &lamp.levels[0];
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(first.framebuffer));
+            gl.viewport(0, 0, first.size[0], first.size[1]);
+            self.fill_with(gl, &self.take, texture, texture, &[1.0 / first.size[0] as f32, 1.0 / first.size[1] as f32, 0.0, 0.0]);
+            for i in 1..lamp.levels.len() {
+                let (from, to) = (&lamp.levels[i - 1], &lamp.levels[i]);
+                self.pass(gl, &self.down, from, to, &texels(from, to));
+            }
+            for i in (2..lamp.levels.len()).rev() {
+                let from = &lamp.levels[i];
+                let to = if i == 2 { &lamp.ends[1] } else { &lamp.levels[i - 1] };
+                self.pass(gl, &self.up, from, to, &texels(from, to));
+            }
+            self.lamp = Some(lamp);
+        }
+        if self.soft.size != LAMP[1] {
+            self.soft.resize(gl, LAMP[1])?;
+            self.lit = false;
+        }
+        (self.size, self.points, self.area) = (size, points, [0, 0, size[0], size[1]]);
+        let Some(mut lamp) = self.lamp.take() else {
+            // nothing has given any light yet: the glass is over the dark
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.soft.framebuffer));
+            gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            (self.lit, self.blurred, self.eased) = (false, true, false);
+            return Ok(());
+        };
+        if !lamp.done || !self.lit {
+            let t = (lamp.since.elapsed().as_secs_f32() / DUSK).min(1.0);
+            let u = [1.0 / LAMP[1][0] as f32, 1.0 / LAMP[1][1] as f32, t * t * (3.0 - 2.0 * t), 0.0];
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.soft.framebuffer));
+            gl.viewport(0, 0, LAMP[1][0], LAMP[1][1]);
+            self.fill(gl, &self.mix, &lamp.ends[0], &lamp.ends[1], &u);
+            lamp.done = t >= 1.0;
+        }
+        self.lamp = Some(lamp);
+        (self.lit, self.blurred, self.eased) = (true, true, false);
+        gl.viewport(0, 0, size[0], size[1]);
+        Ok(())
+    }
+
+    unsafe fn copy(&self, gl: &glow::Context, from: &Target, to: &Target) {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from.framebuffer));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to.framebuffer));
+        gl.blit_framebuffer(0, 0, from.size[0], from.size[1], 0, 0, to.size[0], to.size[1], glow::COLOR_BUFFER_BIT, glow::NEAREST);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    }
+
     /// The picture into the window, by way of the texture. False when nothing this frame needs that.
     unsafe fn paint(&mut self, job: &Job) -> Result<bool, String> {
         let Job { gl, size, points, wants, .. } = *job;
@@ -635,14 +797,7 @@ impl Gpu {
         let [tw, th] = self.picture.size.map(|v| 1.0 / v as f32);
         let from_bottom = (self.size[1] - y - h) as f32;
         let u = [x as f32, from_bottom, w as f32, h as f32, across, down, taps, 0.0, tw, th, 0.0, 0.0];
-        self.pass(gl, &self.reduce, &self.picture, &self.levels[0], &u);
-        for i in 1..4 {
-            let (from, to) = (&self.levels[i - 1], &self.levels[i]);
-            self.pass(gl, &self.down, from, to, &texels(from, to));
-        }
-        let (from, to) = (&self.levels[3], &self.levels[2]);
-        self.pass(gl, &self.up, from, to, &texels(from, to));
-
+        // the first one follows the picture softly, and everything made from it as well: clear glass shows some of both
         let share = match self.blurred_at {
             Some(last) if playing && !resized => 1.0 - (-last.elapsed().as_secs_f32() / SETTLE).exp(),
             _ => 1.0,
@@ -653,12 +808,20 @@ impl Gpu {
             gl.blend_func(glow::CONSTANT_ALPHA, glow::ONE_MINUS_CONSTANT_ALPHA);
             gl.blend_color(0.0, 0.0, 0.0, share);
         }
+        self.pass(gl, &self.reduce, &self.picture, &self.levels[0], &u);
+        gl.disable(glow::BLEND);
+        for i in 1..4 {
+            let (from, to) = (&self.levels[i - 1], &self.levels[i]);
+            self.pass(gl, &self.down, from, to, &texels(from, to));
+        }
+        let (from, to) = (&self.levels[3], &self.levels[2]);
+        self.pass(gl, &self.up, from, to, &texels(from, to));
+
         let (from, to) = (&self.levels[2], &self.soft);
         self.pass(gl, &self.up, from, to, &texels(from, to));
-        gl.disable(glow::BLEND);
 
         self.eased = eased;
-        self.blurred = true;
+        (self.blurred, self.lit) = (true, false);
         self.blurred_at = Some(Instant::now());
         Ok(())
     }
@@ -671,21 +834,26 @@ impl Gpu {
 
     /// Run a shader over the whole viewport.
     unsafe fn fill(&self, gl: &glow::Context, program: &Program, image: &Target, other: &Target, u: &[f32]) {
+        self.fill_with(gl, program, image.texture, other.texture, u);
+    }
+
+    unsafe fn fill_with(&self, gl: &glow::Context, program: &Program, image: glow::Texture, other: glow::Texture, u: &[f32]) {
         gl.use_program(Some(program.id));
         gl.uniform_4_f32_slice(program.u.as_ref(), u);
         gl.active_texture(glow::TEXTURE1);
-        gl.bind_texture(glow::TEXTURE_2D, Some(other.texture));
+        gl.bind_texture(glow::TEXTURE_2D, Some(other));
         gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(image.texture));
+        gl.bind_texture(glow::TEXTURE_2D, Some(image));
         gl.bind_vertex_array(Some(self.vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
     }
 
     unsafe fn delete(&self, gl: &glow::Context) {
-        for program in [&self.reduce, &self.down, &self.up, &self.show, &self.glass, &self.shade] {
+        for program in [&self.reduce, &self.down, &self.up, &self.show, &self.glass, &self.take, &self.mix, &self.room] {
             gl.delete_program(program.id);
         }
-        for target in self.levels.iter().chain([&self.picture, &self.soft]) {
+        let lamp = self.lamp.iter().flat_map(|lamp| lamp.levels.iter().chain(&lamp.ends));
+        for target in self.levels.iter().chain([&self.picture, &self.soft]).chain(lamp) {
             gl.delete_framebuffer(target.framebuffer);
             gl.delete_texture(target.texture);
         }
@@ -739,7 +907,7 @@ void main() {
 const COMMON: &str = "#version 330 core
 uniform sampler2D image;
 uniform sampler2D other;
-uniform vec4 u[6];
+uniform vec4 u[7];
 out vec4 color;
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 float grain(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5; }
@@ -805,7 +973,7 @@ void main() {
 const GLASS: &str = "
 // u[0]: the panel: left, top, right, bottom; u[1]: corner radius, hairline, opacity, how much what is behind is dimmed
 // u[2]: the video: left, top, width, height; u[3]: window height, then the shadow: sigma, drop, strength
-// u[4]: tint, its share; u[5]: saturation, squeeze, grain, 1 / spill
+// u[4]: tint, its share; u[5]: saturation, squeeze, grain, 1 / spill; u[6]: the share of the sharper picture
 float cover(float d) { return clamp(0.5 - d, 0.0, 1.0); }
 vec4 bell(vec4 x) {
     // the error function, to 0.0005
@@ -822,7 +990,18 @@ void main() {
     vec3 c = vec3(0.0);
     if (inside > 0.0) {
         vec2 at = clamp((p - u[2].xy) / u[2].zw, 0.0, 1.0), out_by = max(max(u[2].xy - p, p - u[2].xy - u[2].zw), 0.0);
-        c = textureLod(image, vec2(at.x, 1.0 - at.y), 0.0).rgb * (1.0 - u[1].w) * exp(-max(out_by.x, out_by.y) * u[5].w);
+        at.y = 1.0 - at.y;
+        float away = max(out_by.x, out_by.y) * u[5].w;
+        c = textureLod(image, at, 0.0).rgb;
+        if (u[6].x > 0.0) {
+            // four reads, or its texels would be seen
+            vec2 texel = 0.5 / vec2(textureSize(other, 0));
+            vec3 near = textureLod(other, at + texel, 0.0).rgb + textureLod(other, at - texel, 0.0).rgb;
+            near += textureLod(other, at + vec2(texel.x, -texel.y), 0.0).rgb + textureLod(other, at + vec2(-texel.x, texel.y), 0.0).rgb;
+            // over the black bars it would be nothing but stripes
+            c = mix(c, near * 0.25, u[6].x * exp(-8.0 * away));
+        }
+        c *= (1.0 - u[1].w) * exp(-away);
         c = boost(c, u[5].x);
         c = mix(c / (1.0 + u[5].y * dot(c, LUMA)), u[4].rgb, u[4].a);
         // a hairline of light just inside the edge, brightest on top
@@ -840,18 +1019,33 @@ void main() {
 }
 ";
 
-const SHADE: &str = "
-// u[0]: the video: left, top, width, height; u[1]: window height, where the shade starts, the window's edge, opacity
-// u[2].x: how bright the picture may still be at the window's edge
+const TAKE: &str = "
+// u[0].xy: 1 / size of this level. image is one of egui's textures, which begin at the top
 void main() {
-    vec2 p = vec2(gl_FragCoord.x, u[1].x - gl_FragCoord.y), at = clamp((p - u[0].xy) / u[0].zw, 0.0, 1.0);
-    at.y = 1.0 - at.y;
-    vec3 c = textureLod(image, at, 0.0).rgb;
+    vec2 at = gl_FragCoord.xy * u[0].xy;
+    color = vec4(textureLod(image, vec2(at.x, 1.0 - at.y), 0.0).rgb, 1.0);
+}
+";
+
+const MIX: &str = "
+// u[0]: 1 / size of this level, the share of other
+void main() {
+    vec2 at = gl_FragCoord.xy * u[0].xy;
+    color = vec4(mix(textureLod(image, at, 0.0).rgb, textureLod(other, at, 0.0).rgb, u[0].z), 1.0);
+}
+";
+
+const ROOM: &str = "
+// u[0]: the window's width and height, where the ground begins to go and where it is gone; u[1]: its colour in the dark
+// u[2]: how much light there is at the top and at the foot, saturation, squeeze
+void main() {
+    vec2 p = vec2(gl_FragCoord.x, u[0].y - gl_FragCoord.y), at = p / u[0].xy;
+    vec3 c = boost(textureLod(image, vec2(at.x, 1.0 - at.y), 0.0).rgb, u[2].z);
     // a strong blue or red is bright too, whatever its luminance says
-    float bright = max(dot(c, LUMA), 0.6 * max(c.r, max(c.g, c.b)));
-    float t = clamp((p.y - u[1].y) / (u[1].z - u[1].y), 0.0, 1.0);
-    float dark = smoothstep(0.0, 1.0, t) * (1.0 - min(1.0, u[2].x / max(bright, 0.001)));
-    color = vec4(0.0, 0.0, 0.0, clamp(dark * u[1].w + grain(p) / 255.0, 0.0, 1.0));
+    c /= 1.0 + u[2].w * max(dot(c, LUMA), 0.6 * max(c.r, max(c.g, c.b)));
+    c = u[1].rgb + c * mix(u[2].x, u[2].y, smoothstep(0.0, 1.0, at.y)) + grain(p) / 255.0;
+    float a = 1.0 - smoothstep(u[0].z, u[0].w, p.y);
+    color = vec4(c * a, a);
 }
 ";
 
@@ -868,5 +1062,51 @@ mod tests {
         assert_eq!(picture_area([1140, 540], hd), [91, 0, 958, 540]);
         assert_eq!(picture_area([2560, 1440], Some([2560, 1072])), [0, 185, 2560, 1070]);
         assert_eq!(picture_area([960, 540], None), [0, 0, 960, 540]);
+    }
+
+    /// How text of this colour stands out on this ground, as a ratio.
+    fn contrast(text: egui::Color32, ground: [f32; 3]) -> f32 {
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let bright = |[r, g, b]: [f32; 3]| 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+        let [r, g, b, _] = text.to_normalized_gamma_f32();
+        (bright([r, g, b]) + 0.05) / (bright(ground) + 0.05)
+    }
+
+    fn luma([r, g, b]: [f32; 3]) -> f32 {
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn boosted(c: [f32; 3], by: f32) -> [f32; 3] {
+        c.map(|v| (luma(c) + (v - luma(c)) * by).clamp(0.0, 1.0))
+    }
+
+    /// Over what the shaders make of a picture that is all of one colour; on the page at the top of the window.
+    #[test]
+    fn text_can_be_read_however_clear_the_glass_is() {
+        let steps = || (0..=8).map(|i| i as f32 / 8.0);
+        let colours: Vec<[f32; 3]> = steps().flat_map(|r| steps().flat_map(move |g| steps().map(move |b| [r, g, b]))).collect();
+        for clear in (0..=20).map(|i| i as f32 / 20.0) {
+            let [top, _, by, squeeze] = between(LIGHT, clear);
+            let page = theme::PAGE.to_normalized_gamma_f32();
+            let room = |c: &[f32; 3]| {
+                let c = boosted(*c, by);
+                let held = 1.0 + squeeze * luma(c).max(0.6 * c[0].max(c[1]).max(c[2]));
+                contrast(theme::T3, std::array::from_fn(|i| page[i] + c[i] / held * top))
+            };
+            let [r, g, b, share] = between(TINT, clear);
+            let pane = |c: &[f32; 3]| {
+                let c = boosted(*c, SATURATION);
+                let held = 1.0 + between(SQUEEZE, clear)[0] * luma(c);
+                let ground = std::array::from_fn(|i| c[i] / held + ([r, g, b][i] - c[i] / held) * share);
+                // the white text stands out more than this
+                contrast(theme::T2, ground)
+            };
+            let least = |all: &dyn Fn(&[f32; 3]) -> f32| colours.iter().map(all).fold(f32::MAX, f32::min);
+            let (room, pane) = (least(&room), least(&pane));
+            let enough = if clear > 0.5 { [3.5, 3.4] } else { [4.3, 5.0] };
+            assert!(room > enough[0] && pane > enough[1], "{clear}: {room} on the page, {pane} on a pane");
+        }
+        // the usual look is the one in the middle, and with none of it there is nothing to see through
+        assert_eq!((between(LIGHT, 0.5), between(TINT, 0.5), between(TINT, 0.0)[3]), (LIGHT[1], TINT[1], 1.0));
     }
 }

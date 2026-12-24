@@ -60,6 +60,10 @@ impl MergeForm {
         self.pieces.iter().map(|(_, piece)| piece.clone()).collect()
     }
 
+    pub fn sources(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        self.pieces.iter_mut().map(|(_, piece)| &mut piece.source)
+    }
+
     pub fn target(&self) -> PathBuf {
         self.dir.join(recoder::file_name(&self.name, ".mp4"))
     }
