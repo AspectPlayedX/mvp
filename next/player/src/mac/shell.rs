@@ -1,4 +1,6 @@
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -19,6 +21,8 @@ pub use trash_bin::{restore, trash, Trashed};
 pub const BIN: &str = "Trash";
 pub const RECYCLE: &str = "Trash";
 pub const NOT_RECYCLED: &str = "Not Moved To Trash";
+pub const SHOW: &str = "Show in Finder";
+pub const DOWNLOAD: &str = "macos-arm64.dmg";
 
 fn is_a_video(ending: &str) -> bool {
     ending != "gif"
@@ -66,8 +70,50 @@ fn is_installed(bundle: &Path) -> bool {
     !on_disk_image && !moved_by_gatekeeper
 }
 
+pub fn installed() -> Option<PathBuf> {
+    own_bundle().filter(|bundle| is_installed(bundle))
+}
+
+pub fn install(disk_image: &Path, player: &Path) -> Result<(), String> {
+    let volume = disk_image.with_extension("volume");
+    fs::create_dir(&volume).map_err(|e| why(&e))?;
+    let attach = ["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"];
+    run(Command::new("/usr/bin/hdiutil").args(attach).arg(&volume).arg(disk_image), "Can't Open Download")?;
+    let done = replace_bundle(&volume.join("MVP.app"), player);
+    let _ = run(Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(&volume), "");
+    done
+}
+
+fn replace_bundle(new: &Path, player: &Path) -> Result<(), String> {
+    let beside = |ending: &str| player.with_file_name(format!(".MVP-{}.{ending}", std::process::id()));
+    let (copy, old) = (beside("new"), beside("old"));
+    let done = run(Command::new("/usr/bin/ditto").arg(new).arg(&copy), "Can't Write To The Folder Of MVP")
+        .and_then(|()| run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R=identifier \"com.mvp.player\""]).arg(&copy), "Download Is Damaged"))
+        .and_then(|()| fs::rename(player, &old).map_err(|e| why(&e)))
+        .and_then(|()| {
+            fs::rename(&copy, player).map_err(|e| {
+                let _ = fs::rename(&old, player);
+                why(&e)
+            })
+        });
+    let _ = fs::remove_dir_all(&copy);
+    if done.is_ok() {
+        let _ = fs::remove_dir_all(&old);
+    }
+    done
+}
+
+fn run(command: &mut Command, otherwise: &str) -> Result<(), String> {
+    let ran = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if ran.is_ok_and(|status| status.success()) { Ok(()) } else { Err(otherwise.into()) }
+}
+
+pub fn start_again(player: &Path) {
+    let _ = run(Command::new("/usr/bin/open").arg("-n").arg(player), "");
+}
+
 pub fn become_default() -> Result<(), String> {
-    let player = own_bundle().filter(|bundle| is_installed(bundle)).and_then(NSURL::from_file_path).ok_or("Move MVP To Applications First")?;
+    let player = installed().and_then(NSURL::from_file_path).ok_or("Move MVP To Applications First")?;
     let (tx, answers) = channel();
     let video_types = video_types();
     for kind in &video_types {
@@ -136,7 +182,7 @@ mod tests {
     use super::*;
     use crate::moving::tests::Scratch;
     use objc2_app_kit::NSPasteboardTypeFileURL;
-    use std::{fs, io};
+    use std::io;
 
     #[test]
     fn the_bundle_names_every_kind_of_video_the_system_does_not_know() {
@@ -147,6 +193,19 @@ mod tests {
             assert!(kind.is_some_and(|kind| !kind.isDynamic()) || script.contains(&format!("<string>{ending}</string>")), "{ending}");
         }
         assert!(video_types().len() > 5 && video_types().iter().all(|kind| kind.conformsToType(video)));
+    }
+
+    #[test]
+    fn a_damaged_update_leaves_the_player_as_it_was() {
+        let scratch = Scratch::new("update");
+        let (new, player) = (scratch.0.join("new.app"), scratch.0.join("MVP.app"));
+        for (bundle, text) in [(&new, "new"), (&player, "old")] {
+            fs::create_dir(bundle).unwrap();
+            fs::write(bundle.join("file"), text).unwrap();
+        }
+        assert_eq!(replace_bundle(&new, &player), Err("Download Is Damaged".into()));
+        assert_eq!(fs::read_to_string(player.join("file")).unwrap(), "old");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
     }
 
     #[test]

@@ -13,7 +13,8 @@ mod chrome;
 mod cinema;
 mod clock;
 mod desktop;
-#[cfg_attr(not(windows), path = "linux/drag.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/drag.rs")]
+#[cfg_attr(target_os = "macos", path = "mac/drag.rs")]
 mod drag;
 mod features;
 mod ffi;
@@ -62,6 +63,7 @@ mod timeline;
 mod told;
 mod transport;
 mod trim;
+mod update;
 mod upload;
 mod wake;
 mod watched;

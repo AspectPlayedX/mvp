@@ -63,6 +63,14 @@ fn main() {
         }
         return;
     }
+    // --update: how the player has a newer version put in its place, without a window and while it runs
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--update") {
+        if let Err(why) = window::update() {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if window::run().is_err() {
         std::process::exit(1);
     }

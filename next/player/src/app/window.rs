@@ -64,8 +64,8 @@ impl Player {
         }
     }
 
-    /// Previous, Play or Pause and Next under the window's preview on the taskbar. They do what the keys do, and like those
-    /// leave the clip alone that is being trimmed or that a dialog is about. Also while the window is minimised.
+    /// Previous, Play or Pause and Next under the window's preview on the taskbar, or a Mac's media keys. They do what the keys do, and like those
+    /// leave the clip alone that is being trimmed or that a dialog is about. Also while the window is minimised or covered.
     pub(super) fn media_buttons(&mut self, ctx: &Context) {
         let at = ctx.input(|i| i.time);
         // a dialog with a player of its own: both would be heard together
@@ -89,13 +89,21 @@ impl Player {
                 self.flip(ctx, by, at);
             }
         }
-        if native::is_minimised() {
+        if native::is_minimised() || ctx.input(|i| i.viewport().visible() == Some(false)) {
             // nothing is drawn then, and drawing is what jumps are otherwise passed on with: playing again from the start is one
             self.transport.run(ctx, false);
         }
         let (now, [previous, next]) = (self.transport.now(), self.neighbours());
         let play = !own && (now.loaded || self.transport.is_opening());
         self.native.show_media_buttons(MediaButtons { previous, play, next, playing: play && !now.paused && !now.ended });
+        #[cfg(target_os = "macos")]
+        self.native.now_playing(self.clip.as_ref().filter(|_| play).map(|clip| native::NowPlaying {
+            title: clip.name.clone(),
+            duration: now.duration,
+            position: now.position,
+            speed: now.speed,
+            playing: !now.paused && !now.ended,
+        }));
     }
 
     /// Whether there is a clip to go to on either side. Asked at every frame of the clip, so a long list is searched only

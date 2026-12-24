@@ -868,7 +868,7 @@ impl Player {
                 }
                 return false;
             }
-            Panel::Features => return panels::features(ui, &mut self.settings.features),
+            Panel::Features => return panels::features(ui, &mut self.settings.features, &mut self.settings.updates),
             Panel::Shortcuts => return panels::shortcuts(ui, self.settings.features),
             Panel::Rename(form, file) => match panels::rename(ui, form) {
                 None => return false,
@@ -890,6 +890,8 @@ impl Player {
                 if close {
                     self.leaving = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    self.next = None;
                 }
             }
         }

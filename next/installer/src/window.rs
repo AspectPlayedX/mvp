@@ -181,9 +181,7 @@ pub fn run() -> eframe::Result {
         Err(_) if removing => (Stage::Ready, 0, 0),
         Err(e) => (Stage::Failed(e.to_string()), 0, 0),
     };
-    // what was chosen before, here or in the player's settings, is chosen again
-    let settings = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(NAME).join("settings.txt");
-    let features = chosen_before(&fs::read_to_string(settings).unwrap_or_default());
+    let features = chosen_in_settings();
     let update = folder().join(PLAYER).is_file() || folder().with_file_name("mvp-next").join("mvp-next.exe").is_file();
     let setup = Setup { removing, update, size, tools, features, ready: Some(ready), ..Setup::new(stage) };
 
@@ -284,6 +282,19 @@ fn expect_closed() -> Result<(), String> {
 fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<(), String> {
     let _alone = alone()?;
     expect_closed()?;
+    put_in_place(desktop, features, progress)?;
+    // the player knows best how to write that down
+    let kept = Command::new(folder().join(PLAYER)).args(["--without", &features.without()]).status();
+    if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, But The Choice Of Tools Wasn't Saved".into()) }
+}
+
+/// The same tools again. The player may be open: the script moves its files aside, and nothing is written to its settings.
+pub fn update() -> Result<(), String> {
+    let _alone = alone()?;
+    put_in_place(false, chosen_in_settings(), |_| {})
+}
+
+fn put_in_place(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<(), String> {
     let mut pack = std::env::current_exe().and_then(|me| Pack::open(&me)).map_err(|e| e.to_string())?;
     let staging = std::env::temp_dir().join(format!("mvp-setup-{}", std::process::id()));
     let unpacked = (|| -> io::Result<()> {
@@ -298,10 +309,7 @@ fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<
         let mut arguments = vec!["-Source", &source, "-Update"];
         arguments.extend(desktop.then_some("-Desktop"));
         arguments.extend((!features.has(Feature::Trim)).then_some("-PlayerOnly"));
-        script(&staging.join(SCRIPT), &arguments)?;
-        // the player knows best how to write that down
-        let kept = Command::new(folder().join(PLAYER)).args(["--without", &features.without()]).status();
-        if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, But The Choice Of Tools Wasn't Saved".into()) }
+        script(&staging.join(SCRIPT), &arguments)
     });
     let _ = fs::remove_dir_all(&staging);
     done
@@ -326,6 +334,12 @@ fn uninstall() -> Result<(), String> {
 }
 
 // What comes along
+
+/// What was chosen before, here or in the player's settings, is chosen again.
+fn chosen_in_settings() -> Features {
+    let settings = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(NAME).join("settings.txt");
+    chosen_before(&fs::read_to_string(settings).unwrap_or_default())
+}
 
 /// As it is in the player's settings. Without ffmpeg there is nothing but the volume of the tracks to choose.
 fn chosen_before(settings: &str) -> Features {

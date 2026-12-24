@@ -258,6 +258,21 @@ pub fn get(url: &str, host: &str, patience: Duration, most: u64) -> Result<Strin
     response.body_mut().with_config().limit(most).read_to_string().map_err(|e| reason(&e, host))
 }
 
+/// The file at an address. However long it takes, as long as something comes.
+pub fn fetch(url: &str, host: &str, to: &Path) -> Result<(), String> {
+    let patience = Some(Duration::from_secs(30));
+    let request = agent(None).get(url).config().timeout_recv_body(None).timeout_per_read(patience).build();
+    let mut response = request.call().map_err(|e| reason(&e, host))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("{host} Error {status}"));
+    }
+    let size = response.body().content_length();
+    let mut file = File::create(to).map_err(|_| "Can't Save Download")?;
+    let got = io::copy(&mut response.body_mut().as_reader(), &mut file).map_err(|_| "Download Broke Off")?;
+    if size.is_some_and(|size| size != got) { Err("Download Broke Off".into()) } else { Ok(()) }
+}
+
 /// "Catbox: No files given", or just the number where the answer is a whole page.
 fn complaint(status: u16, text: &str, host: &str) -> String {
     let line = text.lines().next().unwrap_or_default().trim_end_matches('.');

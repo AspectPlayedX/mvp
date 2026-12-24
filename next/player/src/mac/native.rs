@@ -9,16 +9,19 @@ use block2::RcBlock;
 use eframe::egui::{Context, Event, PointerButton, Pos2, RawInput, Rect};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Imp, ProtocolObject, Sel};
-use objc2::{ffi, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{ffi, sel, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSMenu, NSMenuItem, NSView, NSWindow, NSWindowButton,
-    NSWindowDidExitFullScreenNotification, NSWindowStyleMask, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSEvent, NSFloatingWindowLevel, NSView, NSWindow, NSWindowButton, NSWindowDidExitFullScreenNotification,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_foundation::{ns_string, NSActivityOptions, NSNotificationCenter, NSObjectProtocol, NSProcessInfo, NSString};
+use objc2_foundation::{NSActivityOptions, NSNotificationCenter, NSObjectProtocol, NSProcessInfo, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::Window;
 
+mod dock;
+mod media;
+mod menu_bar;
 mod screens;
 
 use crate::desktop::fit;
@@ -27,9 +30,14 @@ use crate::drag::{self, Drags, Files};
 use crate::instance;
 pub use crate::place::Place;
 use crate::place::{inside, Spot};
+use dock::Dock;
+use media::Media;
+pub use media::NowPlaying;
+use menu_bar::MenuBar;
+pub use menu_bar::{MenuChoice, MenuState};
 use screens::{screens, usable_area};
 
-pub const DRAGS_OUT: bool = false;
+pub const DRAGS_OUT: bool = true;
 
 const PLACE_SETTLES_AFTER: Duration = Duration::from_millis(500);
 const DPI: u32 = 96;
@@ -85,12 +93,16 @@ pub struct Native {
     on_top: Rc<Cell<bool>>,
     control_click: Cell<bool>,
     drags: Drags,
+    dock: Dock,
+    media: Rc<Media>,
+    menu_bar: Option<MenuBar>,
 }
 
 impl Native {
     pub fn attach(window: Handle, ctx: &Context) -> &'static Native {
         let main = MainThreadMarker::new().expect("the interface runs on the main thread");
         let _ = WINDOW.set(window.clone());
+        let media = Rc::new(Media::default());
         let native: &'static Native = Box::leak(Box::new(Native {
             window,
             ctx: ctx.clone(),
@@ -101,16 +113,19 @@ impl Native {
             awake: RefCell::default(),
             on_top: Rc::default(),
             control_click: Cell::default(),
-            drags: Drags,
+            drags: Drags::default(),
+            dock: Dock::default(),
+            menu_bar: MenuBar::install(main, Rc::clone(&media), ctx),
+            media,
         }));
         NSWindow::setAllowsAutomaticWindowTabbing(false, main);
         if let Some(view) = content_view(&native.window()) {
             stop_clicks_from_dragging_the_window(&view);
         }
-        add_window_menu(main);
         native.keep_on_top_after_full_screen();
         if !cfg!(feature = "robot") {
             native.watch_preferences();
+            native.media.listen(ctx);
         }
         native
     }
@@ -207,6 +222,7 @@ impl Native {
     pub fn maximise_button(&self, _at: Option<Rect>) {}
 
     pub fn complete(&self, raw: &mut RawInput) {
+        self.drags.complete(raw);
         if let Some(window) = system_window() {
             let facts = raw.viewports.entry(raw.viewport_id).or_default();
             (facts.maximized, facts.minimized) = (Some(window.isZoomed()), Some(window.isMiniaturized()));
@@ -237,12 +253,32 @@ impl Native {
         }
     }
 
-    pub fn progress(&self, _progress: Progress) {}
+    pub fn progress(&self, progress: Progress) {
+        self.dock.show(progress);
+    }
 
-    pub fn show_media_buttons(&self, _buttons: MediaButtons) {}
+    pub fn show_media_buttons(&self, buttons: MediaButtons) {
+        self.media.allow(buttons);
+    }
 
     pub fn media_button(&self) -> Option<MediaButton> {
-        None
+        self.media.pressed()
+    }
+
+    pub fn now_playing(&self, now: Option<NowPlaying>) {
+        if !cfg!(feature = "robot") {
+            self.media.tell(now);
+        }
+    }
+
+    pub fn show_menu(&self, state: MenuState) {
+        if let Some(menu_bar) = &self.menu_bar {
+            menu_bar.show(state);
+        }
+    }
+
+    pub fn menu_choice(&self) -> Option<MenuChoice> {
+        self.menu_bar.as_ref()?.chosen()
     }
 
     pub fn stay_awake(&self, awake: Awake) {
@@ -267,10 +303,14 @@ impl Native {
         self.preferences.get()
     }
 
-    pub fn drag_out(&self, _files: &[PathBuf]) {}
+    pub fn drag_out(&self, files: &[PathBuf]) {
+        if let Some(view) = content_view(&self.window()) {
+            self.drags.out(view, &self.ctx, files);
+        }
+    }
 
     pub fn dragging(&self) -> bool {
-        false
+        self.drags.dragging()
     }
 
     pub fn system_menu(&self, _at: Pos2) -> bool {
@@ -322,28 +362,6 @@ fn stop_clicks_from_dragging_the_window(view: &NSView) {
     }
 }
 
-fn add_window_menu(main: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(main);
-    let Some(bar) = app.mainMenu() else { return };
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(main), ns_string!("Window"));
-    let (command, control) = (NSEventModifierFlags::Command, NSEventModifierFlags::Control);
-    let items = [
-        ("Minimise", sel!(performMiniaturize:), "m", command),
-        ("Zoom", sel!(performZoom:), "", command),
-        ("Enter Full Screen", sel!(toggleFullScreen:), "f", command | control),
-        ("Close", sel!(performClose:), "w", command),
-    ];
-    for (name, does, key, held) in items {
-        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(main), &NSString::from_str(name), Some(does), &NSString::from_str(key)) };
-        item.setKeyEquivalentModifierMask(held);
-        menu.addItem(&item);
-    }
-    let head = NSMenuItem::new(main);
-    head.setSubmenu(Some(&menu));
-    bar.addItem(&head);
-    app.setWindowsMenu(Some(&menu));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,7 +379,10 @@ mod tests {
             awake: RefCell::default(),
             on_top: Rc::default(),
             control_click: Cell::default(),
-            drags: Drags,
+            drags: Drags::default(),
+            dock: Dock::default(),
+            media: Rc::default(),
+            menu_bar: None,
         };
         let control = Modifiers { ctrl: true, ..Default::default() };
         let pressed = |button, down, modifiers| {

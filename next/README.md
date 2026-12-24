@@ -60,7 +60,10 @@ What differs from Windows:
 
 - <kbd>⌘</kbd> takes the place of Ctrl, and ⌘⌫ recycles a clip as well.
 - Settings are in `~/Library/Application Support/MVP`, deleted clips go to the Trash.
-- Clips can be dragged onto folders inside the player, but not out of the window: use Copy instead.
+- The menu bar has what is done most: opening, the open clip's file, playback, settings and shortcuts.
+- The media keys, headphones and Control Center play, pause and change clips.
+- The icon in the Dock shows how far an export is, and `!` when it failed.
+- `Choose Folder` is what `Select Directory` is elsewhere, and `Show in Finder` what `Show In Folder` is.
 - `Set As Default` works once MVP is in Applications.
 - H.264 and H.265 are encoded by the Mac's own encoder when `GPU` is chosen.
 
@@ -70,7 +73,11 @@ What only the Mac needs is in `player/src/mac`; `main.rs` puts these files in th
 
 | File | What it does |
 |---|---|
-| `native.rs` | The window, its three buttons and menu, keeping the Mac awake, the user's preferences |
+| `native.rs` | The window, its three buttons, keeping the Mac awake, the user's preferences |
+| `menu_bar.rs` | The menus, and which of their items can be chosen |
+| `media.rs` | Media keys, and what Control Center shows |
+| `dock.rs` | Progress on the icon in the Dock |
+| `drag.rs` | Files dragged in and out |
 | `screens.rs` | Where screens are, and what the menu bar and the Dock leave of them |
 | `instance.rs` | One player at a time, files from Finder, quitting |
 | `shell.rs` | Clipboard, Finder, links, `Set As Default` |
@@ -82,6 +89,10 @@ Worth knowing before changing them:
 - AppKit may only be called on the main thread, which is where the interface runs.
 - The window's buttons are made nearly invisible, not hidden: ⌘W and ⌘M press them.
 - winit's application delegate knows nothing of files, so it is given a class of ours, made from its own. AppKit looks at what a delegate can do only when it is set, so it is set again.
+- Files dragged out of the window and back look to winit like files from another program. `drag.rs` takes them away from it, until a moment after they are let go of: the last events come late.
+- macOS keeps the release of the button to itself when a drag begins, so the interface is given one.
+- AppKit's own progress bar doesn't move in the Dock, so `dock.rs` draws one.
+- Space, M and other keys without ⌘ are not in the menus: as shortcuts there they couldn't be typed into a name any more.
 - macOS may keep a program from reading the Trash, even what it put there. Such a clip is kept open, so that Undo can bring it back. Finder can't empty the Trash of it meanwhile, so at most 48 are.
 - A disk without clones, such as exFAT, gets a whole copy on the way back.
 - `scripts/pack-mac.sh` has to run in bash 3.2, which comes with macOS. The types of video in it and in `shell.rs` belong together; a test compares them.
@@ -169,6 +180,24 @@ Fit For Discord, Vertical Crop and Merge mix the audio tracks into one, so a rec
 The setup program asks how much of MVP is wanted: **Everything**, or **Player Only**, which has no tools but Track Volume, no trimming and no Copy Frame, and comes without ffmpeg, some 200 MB less. A click on a tool's name leaves it out or brings it back.
 
 What is left out is in no menu and has no key. The same list is under `Features` in the settings, so any of it can be brought back; from Player Only it takes the setup program, for ffmpeg. The choice is the line `without=` in `settings.txt`, and `mvp.exe --without blur,fit` writes it down.
+
+## Updates
+
+At every start an installed MVP asks GitHub for the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). If that is newer, `Update` puts it in the place of this one, and `Restart` starts it. Nothing is installed without a click. `Look For Updates`, under `Features` in the settings, or `updates=false` in `settings.txt` turns it off.
+
+- **Windows** runs the new `MVP-Setup.exe --update`, which has no window and keeps the choice of tools.
+- **Linux** runs the `install.sh` in the download, which says what is missing.
+- **macOS** checks the signature of the app in the disk image, then swaps the two. The user has to be allowed to write to the folder MVP is in.
+
+A player that was only built, or installed on Windows without the setup program, doesn't look.
+
+For a release to be found:
+
+- its tag is the version in `player/Cargo.toml`, such as `1.1.0`, higher than the one before, and it is neither a draft nor a pre-release
+- its files end in `MVP-Setup.exe`, `linux-x86_64.tar.gz` and `macOS-arm64.dmg`; capitals don't matter
+- on macOS the app is called `MVP.app` and keeps the identifier `com.mvp.player`
+
+The files aren't signed by a known developer: whoever can publish a release here can update every player.
 
 ## Tests
 

@@ -400,7 +400,7 @@ impl Player {
         self.wake.show_row(now);
     }
 
-    fn show_volume(&mut self, now: f64) {
+    pub(super) fn show_volume(&mut self, now: f64) {
         if self.trim.is_some() {
             // its place in the row is taken
             let playback = self.transport.now();

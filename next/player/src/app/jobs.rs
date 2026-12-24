@@ -7,11 +7,12 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::RectShape;
-use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, Ui, ViewportCommand};
 use recoder::{BlurConfig, Canceller, CutOptions, Part};
 
 use super::picked::clips;
 use super::sound::Heard;
+use super::files::Answer;
 use super::{files, Facts, Player};
 use crate::chosen::same_file;
 use crate::clock::{clock, length, Detail};
@@ -24,6 +25,7 @@ use crate::theme::{self, Fill, Pane, T1, T2};
 use crate::transport::Now;
 use crate::trim::Trim;
 use crate::upload::Shared;
+use crate::update::{self, Update};
 use crate::work::{self, Made, Msg, Step, Swap};
 use crate::{icons, motion, panels, shell};
 
@@ -44,7 +46,6 @@ const LANDED: Duration = Duration::from_millis(500);
 /// The picture in the strip is a small one, and changes this seldom.
 const GLANCE: Duration = Duration::from_millis(250);
 
-const SHOW_IN_FOLDER: &str = "Show In Folder";
 const CUT_FAILED: &str = "Cut Failed";
 const FIT_FAILED: &str = "Fit Failed";
 const LATER: &str = "Original Still Needed · Replaced Later";
@@ -311,6 +312,10 @@ pub enum Do {
     Merge,
     /// take an upload off the list
     Forget(String),
+    /// put a newer version in the place of this one
+    Update(Update),
+    /// close, and start this
+    Restart(PathBuf),
 }
 
 /// The clip that was cut last.
@@ -828,6 +833,14 @@ impl Player {
             Do::CopyAll(files) => self.copy_files(ctx, files),
             Do::Merge => self.show_merge(ctx),
             Do::Forget(url) => self.forget_upload(&url),
+            Do::Update(update) => self.ask(ctx, "Updating", move || {
+                let done = update::install(&update);
+                Answer::Updated(update, done)
+            }),
+            Do::Restart(player) => {
+                self.next = Some(player);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
     }
 
@@ -1077,7 +1090,7 @@ impl Player {
                 let play = ("Play", Do::Play(made.file.clone()));
                 let (title, first) = match then {
                     Then::Fit => ("Fitted", ("Copy", Do::Copy(made.file.clone(), Heard::default()))),
-                    Then::Recode => ("Re-encoded", (SHOW_IN_FOLDER, Do::Show(made.file.clone()))),
+                    Then::Recode => ("Re-encoded", (shell::SHOW, Do::Show(made.file.clone()))),
                     Then::Blur => ("Blurred", play),
                     Then::Upscale => ("Upscaled", play),
                     Then::Merge => ("Merged", play),
@@ -1382,7 +1395,7 @@ impl Player {
         let play = done.file.as_deref().filter(|_| shows).or(self.playable(done)).filter(|_| !tight).map(|file| (place(28.0, 4.0), file));
         right -= 6.0;
         let (mut over, mut chosen) = (false, None);
-        let folder = |ui: &mut Ui, at| theme::tip(theme::icon_button(ui, at, Id::unique("job-folder"), SHOW_IN_FOLDER, icons::folder), SHOW_IN_FOLDER, "").clicked();
+        let folder = |ui: &mut Ui, at| theme::tip(theme::icon_button(ui, at, Id::unique("job-folder"), shell::SHOW, icons::folder), shell::SHOW, "").clicked();
         if let Some((at, file)) = play {
             if shows {
                 if folder(ui, at) {

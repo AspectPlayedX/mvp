@@ -7,6 +7,7 @@ use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -38,6 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 pub const BIN: &str = "Recycle Bin";
 pub const RECYCLE: &str = "Recycle";
 pub const NOT_RECYCLED: &str = "Recycling Failed";
+pub const SHOW: &str = "Show In Folder";
+/// How the file for this system ends in a release, see `update`.
+pub const DOWNLOAD: &str = "mvp-setup.exe";
 
 /// The player's window, which anything that Windows has to ask belongs to.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -168,6 +172,24 @@ pub fn open_link(url: &str) {
     if url.starts_with("https://") {
         run(HSTRING::from(url));
     }
+}
+
+/// This player, if the setup program has put it here.
+pub fn installed() -> Option<PathBuf> {
+    let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("mvp");
+    let me = std::env::current_exe().ok()?;
+    (me.parent()?.canonicalize().ok()? == folder.canonicalize().ok()? && folder.join("uninstall.exe").is_file()).then_some(me)
+}
+
+/// The setup program does it, without its window. What runs can't be overwritten but renamed, see scripts/install.ps1.
+pub fn install(setup: &Path, _: &Path) -> Result<(), String> {
+    let ran = Command::new(setup).arg("--update").output().map_err(|e| why(&e))?;
+    let said = String::from_utf8_lossy(&ran.stderr);
+    if ran.status.success() { Ok(()) } else { Err(said.lines().next().unwrap_or("The Setup Stopped").into()) }
+}
+
+pub fn start_again(player: &Path) {
+    let _ = Command::new(player).spawn();
 }
 
 /// Windows' page for choosing default apps: only the user can pick one there. The name is the one install.ps1 registers.

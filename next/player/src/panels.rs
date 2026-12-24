@@ -1185,7 +1185,7 @@ pub fn after_export(ui: &mut Ui, form: &mut AfterExport, settings: &mut Settings
             row(ui, "Clip", COLUMN, |ui| theme::check(ui, &mut form.recode, "Re-encode"));
             when(ui, form.recode, |ui| codec_rows(ui, settings, encoders));
         }
-        let (aside, enabled) = (Aside::Button("Show In Folder"), form.recycle || form.recode);
+        let (aside, enabled) = (Aside::Button(crate::shell::SHOW), form.recycle || form.recode);
         Foot { aside, enabled, destructive: form.recycle, ..Foot::new("Finish", Outcome::UNKNOWN) }
     });
     pressed.map(|pressed| match pressed {
@@ -2064,8 +2064,8 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool
 
 // Features
 
-/// Which tools there are. True when it was closed.
-pub fn features(ui: &mut Ui, with: &mut Features) -> bool {
+/// Which tools there are, and whether newer versions are looked for. True when it was closed.
+pub fn features(ui: &mut Ui, with: &mut Features, updates: &mut bool) -> bool {
     // there is no ffmpeg then
     let only = !with.has(Feature::Trim);
     let second = only.then_some(("Player Only · Run The Setup Again To Add The Others", "", T2));
@@ -2078,6 +2078,7 @@ pub fn features(ui: &mut Ui, with: &mut Features) -> bool {
                 }
             });
         }
+        theme::check(ui, updates, "Look For Updates");
         Foot::close(Aside::Nothing)
     })
     .is_some()
@@ -2521,7 +2522,7 @@ mod tests {
         }));
         for mut with in [Features::default(), Features::player_only()] {
             look("Features", Room::new(window, Width::Usual, |ui| {
-                super::features(ui, &mut with);
+                super::features(ui, &mut with, &mut true);
             }));
         }
         let mut form = RenameForm::new(&source());
