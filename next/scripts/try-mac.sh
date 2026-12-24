@@ -157,6 +157,8 @@ settle
 wait 2.5
 look folder
 state
+$(if [ "$(find "$clips" -mindepth 1 -maxdepth 1 -type d)" ]; then echo 'key ArrowDown'; else echo 'wait 0.1'; fi)
+wait 0.4
 key ArrowDown
 wait 0.4
 look focus
@@ -350,6 +352,8 @@ launched() {
     mkdir -p "$folder"
     { cat; echo close; } > "$folder/steps.txt"
     touch "$folder/out.txt" "$folder/said.txt"
+    # one picture of the whole screen, where the script says SCREEN
+    { until_true 50 grep -q '^SCREEN' "$folder/said.txt" && screen "$name/screen"; } &
     within 60 open -n -W --env MVP_ROBOT="$folder/steps.txt" --env MVP_PLACE=40,60,960,540 --env RUST_BACKTRACE=1 --stdout "$folder/out.txt" --stderr "$folder/said.txt" -a "$robot" "$@" >> "$log" 2>&1
     check "$name: it ends by itself" test "$?" = 0
     pkill -9 -f "$robot"
@@ -372,7 +376,9 @@ state
 open settings
 wait 1
 tap Set As Default
-wait 5
+wait 4
+say SCREEN
+wait 4
 look default
 state
 END
@@ -485,7 +491,7 @@ if runs; then kill -9 "$(player)"; fi
 check 'and has written down where its window was' grep -q '^window=' "$settings"
 
 check 'it starts without a file' within 30 open -a "$app"
-sleep 5
+sleep 12
 screen mvp-start
 used() { ps -o cputime= -p "$(player)" | awk -F '[:.]' '{ print ($1 * 60 + $2) * 100 + $3 }'; }
 from=$(used)
@@ -493,6 +499,7 @@ sleep 5
 to=$(used)
 say "        at rest it used $((to - from)) hundredths of a second in five"
 note 'at rest it does nothing' test $((to - from)) -le 10
+within 20 sample "$(player)" 5 -file "$out/rest.txt" >> "$log" 2>&1
 note 'Command-Q is typed' type_in 'keystroke "q" using command down'
 check 'and quits it' until_true 10 is_gone
 if runs; then kill -9 "$(player)"; fi

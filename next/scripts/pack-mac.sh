@@ -172,9 +172,11 @@ brew info --json=v2 --formula $formulas |
     jq -r '.formulae[] | "\(.name) \(.installed[0].version // .versions.stable)\n  \(.license)\n  \(.homepage)\n  \(.urls.stable.url)\n"' \
         > "$inside/Resources/Licences/Libraries.txt"
 
-system=$(for file in "$inside"/MacOS/* "$libraries"/*; do oldest "$file"; done | sort -t . -k 1,1n -k 2,2n | tail -n 1)
+# Homebrew builds for a version as a whole, 15 for one. A library that wasn't told so names the very machine it was built on, 15.8.2
+system=$(for file in "$inside"/MacOS/* "$libraries"/*; do oldest "$file"; done | sort -n | tail -n 1)
 version=$(awk -F '"' '/^version/ { print $2; exit }' player/Cargo.toml)
 [ "$system" ] && [ "$version" ] || fail 'No version found'
+system=${system%%.*}.0
 
 # What a Mac may not have a name for yet: its type, the end of its name, and in words
 imported() {

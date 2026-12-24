@@ -1712,7 +1712,7 @@ mod tests {
         let twice = merge(vec![part("C:\\Clips\\a.mp4", None), part("c:\\clips\\A.mp4", None)]);
         let swap = exchange(&["C:\\CLIPS\\a.mp4"], "b.mp4");
         let known = (twice.sources().0.len(), twice.disturbs(&swap), swap.takes(Path::new("c:\\clips\\a.mp4")));
-        assert_eq!(known, if cfg!(windows) { (1, true, true) } else { (2, false, false) });
+        assert_eq!(known, if cfg!(target_os = "linux") { (2, false, false) } else { (1, true, true) });
     }
 
     #[test]
