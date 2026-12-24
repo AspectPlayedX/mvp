@@ -1,10 +1,11 @@
-# Makes target\release\Mvp-Setup.exe: the setup program with the player, libmpv, ffmpeg and install.ps1 in it.
+# Makes target\release\MVP-Setup.exe: the setup program with the player, libmpv, ffmpeg and install.ps1 in it.
 # -Ffmpeg names a folder with ffmpeg.exe and ffprobe.exe, and the DLLs beside them if it is a shared build, which is much smaller.
 param([Parameter(Mandatory)][string]$Ffmpeg)
 $ErrorActionPreference = 'Stop'
 
 $next = Split-Path $PSScriptRoot
-$release = Join-Path $next 'target\release'
+# where cargo builds, which may be told to do that elsewhere
+$release = [IO.Path]::Combine($next, $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }), 'release')
 Push-Location $next
 try { cargo build --release -p player -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location }
 
@@ -28,7 +29,7 @@ try {
     }
 } finally { Remove-Item -LiteralPath $alone -Recurse -Force }
 
-$setup = Join-Path $release 'Mvp-Setup.exe'
+$setup = Join-Path $release 'MVP-Setup.exe'
 $arguments = @('--pack', $setup) + $files.FullName | ForEach-Object { '"' + $_ + '"' }
 $packed = Start-Process (Join-Path $release 'setup-stub.exe') $arguments -Wait -PassThru
 if ($packed.ExitCode) { throw 'Packing failed' }

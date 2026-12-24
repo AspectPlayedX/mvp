@@ -1,5 +1,5 @@
 # Installs the release build for the current user and registers it with Windows as a video player. It takes the place of the first
-# version, and of this one under its earlier name. Windows does not let an app make itself the default: this lists Mvp under
+# version, and of this one under its earlier name. Windows does not let an app make itself the default: this lists MVP under
 # Settings > Apps > Default apps and opens that page, where "Set default" finishes the job. -Update leaves that page closed.
 # -Desktop adds a shortcut there. The setup program (see pack.ps1) runs this one with its own files as -Source.
 # -PlayerOnly leaves ffmpeg out, and takes away what is there of it.
@@ -7,7 +7,7 @@
 param([string]$Source, [switch]$Update, [switch]$Desktop, [switch]$PlayerOnly, [switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 
-$name = 'Mvp'
+$name = 'MVP'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\mvp'
 $exe = Join-Path $dest 'mvp.exe'
 $script = Join-Path $dest 'install.ps1'
@@ -110,6 +110,11 @@ foreach ($ext in $extensions) {
 Write-RegValue $registered 'mvp' 'Software\mvp\Capabilities'
 Send-AssociationsChanged
 
+# Saved over an older one, a shortcut keeps the name that has: "Mvp" would stay on the screen. Only a list of the folder tells how it
+# is really written
+foreach ($folder in (Split-Path $shortcut), (Split-Path $onDesktop) | Where-Object { Test-Path -LiteralPath $_ }) {
+    Get-ChildItem -LiteralPath $folder -File -Filter "$name.lnk" | Where-Object Name -CNE "$name.lnk" | Rename-Item -NewName "$name.lnk" -ErrorAction SilentlyContinue
+}
 foreach ($path in @($shortcut) + @($onDesktop | Where-Object { $Desktop })) {
     $link = $shell.CreateShortcut($path)
     $link.TargetPath = $exe

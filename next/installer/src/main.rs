@@ -8,6 +8,10 @@
 #[path = "../../player/src/features.rs"]
 mod features;
 #[cfg(windows)]
+mod frame;
+#[cfg(windows)]
+mod ground;
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../player/src/icons.rs"]
 mod icons;
@@ -22,11 +26,19 @@ mod motion;
 #[cfg(windows)]
 mod pack;
 #[cfg(windows)]
+mod picture;
+#[cfg(all(windows, feature = "robot"))]
+mod robot;
+#[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../../player/src/theme.rs"]
 mod theme;
 #[cfg(windows)]
+mod turn;
+#[cfg(windows)]
 mod window;
+#[cfg(windows)]
+mod words;
 
 #[cfg(windows)]
 fn main() {

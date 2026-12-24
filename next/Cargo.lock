@@ -2566,8 +2566,10 @@ name = "setup"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "png",
  "raw-window-handle",
  "windows",
+ "zune-jpeg",
 ]
 
 [[package]]

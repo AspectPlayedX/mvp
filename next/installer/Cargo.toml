@@ -6,14 +6,27 @@ edition = "2021"
 build = "../player/build.rs"
 
 [[bin]]
-# scripts/pack.ps1 makes Mvp-Setup.exe out of it
+# scripts/pack.ps1 makes MVP-Setup.exe out of it
 name = "setup-stub"
 path = "src/main.rs"
 
+[features]
+# for testing only: plays a script of clicks and keys, takes pictures, and leaves Windows alone
+robot = ["dep:png"]
+
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+png = { version = "0.18", optional = true }
 raw-window-handle = "0.6"
+zune-jpeg = "0.5"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
-features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_Compression"]
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Compression",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
