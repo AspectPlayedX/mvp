@@ -1,3 +1,6 @@
+MVP is free software under the GNU General Public License, version 3; its text is at the end of this file. It comes without any
+warranty. Its source code: https://github.com/AspectPlayedX/mvp
+
 MVP is made with the work of others. This file names it, with the terms it comes under.
 
 ------------------------------------------------------------------------------

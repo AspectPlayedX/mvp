@@ -45,6 +45,8 @@ foreach ($crate in $crates.Values | Sort-Object name, version) {
 
 $line = '-' * 78
 $out = @(
+    'MVP is free software under the GNU General Public License, version 3; its text is at the end of this file. It comes without any',
+    'warranty. Its source code: https://github.com/AspectPlayedX/mvp', '',
     'MVP is made with the work of others. This file names it, with the terms it comes under.', '', $line, 'mpv and FFmpeg', $line, '',
     'The downloads for Windows and macOS contain mpv (libmpv) and FFmpeg with the libraries built into them. Those builds are under the',
     'GNU General Public License, version 3 or later; its text is at the end of this file. MVP changes nothing in them. Their source code:', '',

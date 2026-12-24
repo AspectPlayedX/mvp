@@ -231,4 +231,8 @@ Made by [shujaly](https://github.com/shujaly) and [AspectPlayedX](https://github
 
 </details>
 
+## Licence
+
+MVP is free software under the [GNU General Public License, version 3](LICENSE): use it, change it and pass it on. Whoever passes on a changed version shares its source under the same licence. It comes without any warranty.
+
 MVP is an independent project and isn't affiliated with Discord, YouTube or any other service named here.
