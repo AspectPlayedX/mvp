@@ -1,19 +1,23 @@
-# Makes target\release\MVP-Setup.exe: the setup program with the player, libmpv, ffmpeg and install.ps1 in it.
+# Makes target\release\MVP-Setup.exe: the setup program with the player, libmpv, ffmpeg, install.ps1 and licences.txt in it.
 # -Ffmpeg names a folder with ffmpeg.exe and ffprobe.exe, and the DLLs beside them if it is a shared build, which is much smaller.
 param([Parameter(Mandatory)][string]$Ffmpeg)
 $ErrorActionPreference = 'Stop'
 
 $next = Split-Path $PSScriptRoot
 # where cargo builds, which may be told to do that elsewhere
-$release = [IO.Path]::Combine($next, $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }), 'release')
+$target = [IO.Path]::Combine($next, $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }))
+$release = Join-Path $target 'release'
+# a program names the sources it was made from where it says what went wrong: not with the folders of whoever builds it
+$flags = $env:CARGO_ENCODED_RUSTFLAGS
+$env:CARGO_ENCODED_RUSTFLAGS = @("$env:USERPROFILE=~", "$target=target", "$next=next" | ForEach-Object { "--remap-path-prefix=$_" }) -join [char]0x1f
 Push-Location $next
-try { cargo build --release -p player -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location }
+try { cargo build --release -p player -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $flags }
 
 $files = @('mvp.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $release $_) })
 $files += 'ffmpeg.exe', 'ffprobe.exe' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Ffmpeg $_) }
 # keep in step with $ffmpeg in install.ps1
 $files += Get-ChildItem -LiteralPath $Ffmpeg -File | Where-Object Name -Match '^(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll$'
-$files += Get-Item -LiteralPath (Join-Path $PSScriptRoot 'install.ps1')
+$files += 'install.ps1', 'licences.txt' | ForEach-Object { Get-Item -LiteralPath (Join-Path $PSScriptRoot $_) }
 
 # does ffmpeg start with nothing but these beside it? A newer one may need a DLL that isn't in the list
 # what is started from here inherits this: fail at once, without a message box that waits for somebody

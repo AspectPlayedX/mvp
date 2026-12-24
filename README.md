@@ -72,7 +72,7 @@ It plays films too, with subtitles, several audio tracks and the place where you
 | --- | --- | --- |
 | Windows | `MVP-Setup.exe` | Windows 10 or 11, 64-bit. mpv and FFmpeg are included. |
 | Linux | `MVP-1.0.0-linux-x86_64.tar.gz` | A system as new as Ubuntu 24.04, X11 or Wayland, with mpv and FFmpeg installed |
-| macOS (experimental) | `MVP-1.0.0-macos-arm64.zip` | Apple silicon. mpv and FFmpeg are included. |
+| macOS (experimental) | `MVP-1.0.0-macos-arm64.dmg` | Apple silicon, macOS 15 or newer. mpv and FFmpeg are included. |
 
 Get the files from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). The Windows setup needs no administrator rights, lets you leave out tools you don't want, and comes with an uninstaller. It isn't code-signed yet, so SmartScreen may ask you to confirm the first start.
 
@@ -101,9 +101,13 @@ On Linux, clips can't be dragged out of the window, so use Copy instead. Encodin
 </details>
 
 <details>
-<summary>Opening it on macOS</summary>
+<summary>Installing on macOS</summary>
 
-The app isn't notarised, so macOS refuses it at first. Open it once, then go to System Settings, Privacy & Security, and choose **Open Anyway**. The macOS version is new and has had far less testing than the others: please [report](https://github.com/AspectPlayedX/mvp/issues/new) what doesn't work.
+Open the disk image and drag MVP to Applications. The app isn't notarised, so macOS refuses it at first. Open it once, go to System Settings, Privacy & Security, and choose **Open Anyway** beside MVP. After that it opens like any other app.
+
+<kbd>⌘</kbd> takes the place of <kbd>Ctrl</kbd>, and deleted clips go to the Trash. As on Linux, clips can't be dragged out of the window. To open every video with MVP, choose Set As Default in the settings.
+
+The macOS version is new and has had far less testing than the others: please [report](https://github.com/AspectPlayedX/mvp/issues/new) what doesn't work.
 
 </details>
 
@@ -117,7 +121,7 @@ The app isn't notarised, so macOS refuses it at first. Open it once, then go to 
 
 **Sharing.** Upload to Catbox, which keeps a file for good, or to Litterbox, which deletes it after an hour, 12 hours, a day or three days. The link is copied for you. With the userhash of a Catbox account you can also delete an upload from the player.
 
-**Editing.** Merge several clips into one video, cut a vertical video out of a wide one, or make a single audio track louder or quieter, for playback and everything you export. Re-encode turns whole files into H.265, H.264, AV1 or VP9, on the graphics card if it can.
+**Editing.** Merge several clips into one video, cut a vertical video out of a wide one, or make a single audio track louder or quieter, for playback and everything you export. Re-encode turns whole files into H.265, H.264, AV1 or VP9, on the graphics card if it can. Whatever you make from a clip can take its place: Replace Original gives the new file the clip's name and date and moves the old one to the Recycle Bin.
 
 **Blur and upscaling.** Motion blur has every option of [Blur](https://github.com/f0e/blur), which has to be installed, and its preview follows the render. CTT Upscale enlarges a clip so that YouTube gives it a higher bitrate.
 
@@ -194,6 +198,15 @@ cargo build --release -p player
 ./scripts/install.sh
 ```
 
+**macOS**, on Apple silicon with [Homebrew](https://brew.sh):
+
+```bash
+brew install mpv ffmpeg-full
+git clone https://github.com/AspectPlayedX/mvp.git
+cd mvp/next
+./scripts/pack-mac.sh    # makes target/release/MVP-macOS-arm64.dmg
+```
+
 Run the tests with `cargo test`. On Windows they need `libmpv-2.dll` in `target\debug` as well. The same tests run on every push, on Windows and Linux. The [full guide](next/README.md) has the details.
 
 </details>
@@ -214,6 +227,7 @@ Made by [shujaly](https://github.com/shujaly) and [AspectPlayedX](https://github
 - Motion blur is rendered by [Blur](https://github.com/f0e/blur).
 - CTT Upscale follows the [upscaler](https://ctt.cx/video/ffmpeg/upscaling/) of Couleur Tweak Tips and can use [FSRCNNX](https://github.com/igv/FSRCNN-TensorFlow).
 - Uploads go to [Catbox](https://catbox.moe) and [Litterbox](https://litterbox.catbox.moe).
+- [`licences.txt`](next/scripts/licences.txt), which every download contains, has the licences of all that is built in.
 
 </details>
 

@@ -1,6 +1,6 @@
 [package]
 name = "recoder"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Batch re-encoding of whole video files to H.265, H.264, AV1 or VP9 with ffmpeg"
 

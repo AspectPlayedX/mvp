@@ -44,6 +44,26 @@ What differs from Windows:
 - On a Wayland desktop it runs through XWayland. Only where that would be blurry, on an enlarged screen, does it use Wayland itself, which has no dropping of files on the window and no `Always On Top`.
 - Encoding on the graphics card works with NVIDIA and Intel, not with AMD.
 
+## macOS
+
+Needs Apple silicon and macOS 15 or newer. It is new, and has been tried on GitHub's Macs only.
+
+```sh
+brew install mpv ffmpeg-full
+cd next
+cargo build --release -p player
+```
+
+`scripts/pack-mac.sh` makes the disk image, with the player, libmpv, ffmpeg and all their libraries in one app. `.github/workflows/release.yml`, which is started by hand, does the same on GitHub and tries the result.
+
+What differs from Windows:
+
+- <kbd>⌘</kbd> takes the place of Ctrl, and ⌘⌫ recycles a clip as well.
+- Settings are in `~/Library/Application Support/MVP`, deleted clips go to the Trash.
+- Clips can be dragged onto folders inside the player, but not out of the window: use Copy instead.
+- `Set As Default` works once MVP is in Applications.
+- H.264 and H.265 are encoded by the Mac's own encoder when `GPU` is chosen.
+
 ## Shortcuts
 
 | Playback | | Trim | |
@@ -112,12 +132,18 @@ A right-click on a folder hides it, with its clips, in this player only. A right
 
 Both are in the right-click menu, next to Fit For Discord, Share and Re-encode. While trimming, the entries with a yellow outline work on the selection only.
 
-- **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. When it is done, `Replace Original` puts the result in the clip's place. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\MVP\blur`, readable by Blur itself.
+- **Blur** has all options of [Blur](https://github.com/f0e/blur), with a preview, which follows the render while the dialog is open. Once that is closed, `Show` beside the progress opens it again. It renders with Blur as installed (`Get Blur` opens its download page). Configs can be pasted, copied and saved as presets: one `.cfg` each in `%APPDATA%\MVP\blur`, readable by Blur itself.
 - **CTT Upscale** does what the upscaler of [Couleur Tweak Tips](https://ctt.cx/video/ffmpeg/upscaling/) does, for a higher bitrate on YouTube. FSRCNNX needs a shader, which the dialog downloads from [its GitHub page](https://github.com/igv/FSRCNN-TensorFlow).
+
+## Replacing the original
+
+Whatever makes a file out of a clip (Fit For Discord, Blur, CTT Upscale, Vertical Crop, Re-encode) offers `Replace Original` when it is done, and `Replace Originals` after a merge or a fit of several. The new file gets the clip's place, name and date, and the original goes to the Recycle Bin. For all but Blur and Merge it can also be chosen beforehand, under `Output`. If something else still needs the clip, that is done first.
+
+Fit For Discord, Vertical Crop and Merge mix the audio tracks into one, so a recording with separate tracks keeps them only in the original.
 
 ## Leaving things out
 
-The setup program asks how much of MVP is wanted: **Everything**; **Choose**, to leave out Fit For Discord, Blur, CTT Upscale, Vertical Crop, Share, Re-encode, Merge or Track Volume; or **Player Only**, which has none of them but Track Volume, no trimming and no Copy Frame, and comes without ffmpeg, some 200 MB less.
+The setup program asks how much of MVP is wanted: **Everything**, or **Player Only**, which has no tools but Track Volume, no trimming and no Copy Frame, and comes without ffmpeg, some 200 MB less. A click on a tool's name leaves it out or brings it back.
 
 What is left out is in no menu and has no key. The same list is under `Features` in the settings, so any of it can be brought back; from Player Only it takes the setup program, for ffmpeg. The choice is the line `without=` in `settings.txt`, and `mvp.exe --without blur,fit` writes it down.
 

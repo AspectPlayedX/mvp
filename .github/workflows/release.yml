@@ -211,7 +211,7 @@ jobs:
           folder=MVP-$version-linux-x86_64
           mkdir "$folder"
           install -m 755 target/release/mvp scripts/install.sh "$folder/"
-          install -m 644 scripts/mvp.svg "$folder/"
+          install -m 644 scripts/mvp.svg scripts/licences.txt "$folder/"
           tar -czf "$folder.tar.gz" --owner=0 --group=0 "$folder"
 
       - uses: actions/upload-artifact@v6

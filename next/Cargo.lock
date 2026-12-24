@@ -2209,7 +2209,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "player"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "recoder"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "redox_syscall"
@@ -2569,7 +2569,7 @@ dependencies = [
 
 [[package]]
 name = "setup"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "png",
