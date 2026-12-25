@@ -735,12 +735,18 @@ fn folder_tile(ui: &mut Ui, rect: Rect, size: Folders, dir: &Dir, paint: impl Fn
     let open = motion::spring(ui.ctx(), response.id.with("open"), open, 0.2);
     let (p, hidden) = (ui.painter(), dir.hidden);
     p.rect_filled(rect, 8.0, theme::veiled(ui, &response, if look.lit { 8.0 } else { 0.0 }, 8.0, 14.0));
-    paint(p, rect.min + Vec2::splat(AROUND), open, if hidden { 0.4 } else { 1.0 });
     let words = Rect::from_x_y_ranges(rect.left() + size.indent()..=rect.right() - AROUND, rect.top() + AROUND + size.art().y..=rect.bottom() - AROUND);
     let (line, font) = (words.with_max_y(words.top() + 22.0), theme::strong(14.0));
+    let named = theme::wide(p, &name, &font);
+    let cut = named > line.width();
+    // the bin is narrower than a folder: it and the words under it have one middle
+    let middle = in_bin(&dir.path).then(|| words.left() + named.min(line.width()).max(Bin::WIDE * size.0) / 2.0);
+    let left = middle.map_or(rect.left() + AROUND, |middle| middle - Bin::MIDDLE * size.0);
+    paint(p, pos2(left, rect.top() + AROUND), open, if hidden { 0.4 } else { 1.0 });
+    let line = middle.filter(|_| !cut).map_or(line, |middle| line.with_min_x(middle - named / 2.0));
     theme::fading_text(p, line, &name, font.clone(), if hidden { theme::T3 } else { T1 });
-    p.text(pos2(words.left(), words.bottom() - 8.0), Align2::LEFT_CENTER, &inside, theme::text(12.0), if hidden { theme::T3 } else { T2 });
-    let cut = theme::wide(p, &name, &font) > line.width();
+    let (at, align) = middle.map_or((words.left(), Align2::LEFT_CENTER), |middle| (middle, Align2::CENTER_CENTER));
+    p.text(pos2(at, words.bottom() - 8.0), align, &inside, theme::text(12.0), if hidden { theme::T3 } else { T2 });
     theme::focus_ring(ui, &response, rect, 8.0);
     if takes {
         welcome(ui, rect);

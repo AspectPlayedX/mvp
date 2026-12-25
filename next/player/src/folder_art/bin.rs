@@ -8,7 +8,7 @@ use eframe::egui::{pos2, vec2, Color32, Context, Mesh, Painter, Pos2, Rect, Shap
 
 use super::{between, cover, draw, hair, inner, inset, outer, shadow, solid, to_box, to_shape, Part, Shades, EDGE, FOOT, SIZE};
 
-/// The lid when it is shut. It is narrower than a folder, and begins where that does, over the name.
+/// The lid when it is shut. It is narrower than a folder.
 const LID: Rect = Rect::from_min_max(pos2(EDGE, 19.0), pos2(94.0, 31.0));
 const MIDDLE: f32 = (LID.min.x + LID.max.x) / 2.0;
 /// How far down the back and the front begin.
@@ -35,6 +35,10 @@ pub struct Bin {
 }
 
 impl Bin {
+    /// How wide it is, and where its middle is: the words under it are centred on that.
+    pub const WIDE: f32 = LID.max.x - LID.min.x;
+    pub const MIDDLE: f32 = MIDDLE;
+
     pub fn new(ctx: &Context, zoom: f32, color: [u8; 3]) -> Bin {
         let (scale, shades) = (ctx.pixels_per_point() * zoom, Shades::of(color));
         let load = |name: &str, scale: f32, part: Part| ctx.load_texture(name, draw(scale, &shades, part), TextureOptions::LINEAR);
