@@ -1,5 +1,6 @@
 //! What the player wants of the desktop, whichever one it runs on. How each does it is in its own `native`.
 
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::library::rebased;
@@ -97,6 +98,36 @@ pub fn may_touch(deleted: &Path) -> bool {
     true
 }
 
+/// Said of a clip whose drive isn't there: it is still in the bin of that, and nothing can be done with it until then.
+pub const NO_DRIVE: &str = "Drive Not Found";
+
+/// The folders that had to be made for deleted files to come back to.
+#[derive(Default)]
+pub struct Made(Vec<PathBuf>);
+
+impl Made {
+    /// Has this folder be there. `reason` puts into words why it can't.
+    pub fn folder(&mut self, dir: &Path, reason: impl Fn(&io::Error) -> String) -> Result<(), String> {
+        let missing: Vec<&Path> = dir.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !dir.is_dir()).collect();
+        for dir in missing.into_iter().rev() {
+            match std::fs::create_dir(dir) {
+                Ok(()) => self.0.push(dir.to_path_buf()),
+                // somebody else was faster, and it isn't ours
+                Err(_) if dir.is_dir() => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err("Folder Name Taken".into()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err("Folder Not Found".into()),
+                Err(e) => return Err(reason(&e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The files didn't come: it is as if nobody had made them, but for one that something else has been put into.
+    pub fn take_back(self) {
+        self.0.iter().rev().for_each(|dir| _ = std::fs::remove_dir(dir));
+    }
+}
+
 /// For tests: a path as Windows writes it, the way this system does.
 #[cfg(test)]
 pub fn native_path(windows: &str) -> PathBuf {
@@ -114,6 +145,27 @@ mod tests {
         for other in ["C:\\Clips\\a.mp4", "C:\\Temp\\mvp undo 0\\a.mp4", "C:\\mvp\\a.mp4"] {
             assert!(!may_touch(&native_path(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn only_folders_that_were_made_for_it_go_again() {
+        let top = std::env::temp_dir().join(format!("mvp-made-{}", std::process::id()));
+        let there = top.join("there");
+        std::fs::create_dir_all(&there).unwrap();
+        let ask = |made: &mut Made, dir: &Path| made.folder(dir, |e| e.to_string());
+        let mut made = Made::default();
+        assert_eq!([&there, &there.join("a/b"), &there.join("a/c"), &top.join("d")].map(|dir| ask(&mut made, dir)), [const { Ok(()) }; 4]);
+        std::fs::write(top.join("d/new.txt"), "somebody else's").unwrap();
+        made.take_back();
+        assert!(there.is_dir() && !there.join("a").exists() && top.join("d/new.txt").exists());
+        // a file has the name, of the folder or of one it is in
+        let mut made = Made::default();
+        let taken = top.join("d/new.txt");
+        for dir in [taken.clone(), taken.join("e/f")] {
+            assert_eq!(ask(&mut made, &dir), Err("Folder Name Taken".into()));
+        }
+        assert!(made.0.is_empty() && taken.is_file());
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

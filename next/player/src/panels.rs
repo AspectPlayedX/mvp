@@ -391,11 +391,15 @@ fn page_with<S>(
         if beside {
             pressed = foot.aside.show(ui, id, line.with_max_x(line.right() - width - APART));
         }
+        // what can't be taken back takes a click that was meant for it
+        let unread = if foot.destructive || foot.hold { input::read_after(ui.ctx()) - up_for.unwrap_or(0.0) } else { 0.0 };
+        wake_when_read(ui, unread);
         for (button, name, x) in placed {
             let fill = if (button == Pressed::Bright) != foot.hold && !foot.only_closes { Fill::Light } else { Fill::Quiet };
             let enabled = foot.enabled || button != Pressed::Bright;
             let rect = Rect::from_min_size(line.min + vec2(x.min, 0.0), vec2(x.span(), ROW));
-            if theme::button_at(ui, rect, id.with(button as u8), name, fill, enabled).clicked() {
+            let read = unread <= 0.0 || button != Pressed::Bright;
+            if theme::answer_at(ui, rect, id.with(button as u8), name, fill, enabled, read).clicked() {
                 pressed = Some(button);
             }
         }
@@ -432,6 +436,13 @@ fn buttons(ui: &Ui, foot: &Foot, width: f32) -> (Vec<(Pressed, &'static str, egu
         }
     }
     (placed, width - x - 8.0)
+}
+
+/// In so many seconds the button that answers a question takes a click, and only a frame makes it so.
+fn wake_when_read(ui: &Ui, unread: f64) {
+    if unread > 0.0 {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(unread) + Duration::from_millis(1));
+    }
 }
 
 /// How long the dialog has been up, in seconds; None the first time. Not being drawn once starts it over.
@@ -1872,8 +1883,6 @@ pub fn shared(ui: &mut Ui, list: &[Shared], userhash: &str, now: u64) -> Option<
 const COPIED: f64 = 1.5;
 /// For so many it asks for a second click before a link or a file is gone for good.
 const ASKING: f64 = 3.0;
-/// Two clicks closer together than this are a double click and count as one.
-const DOUBLE: f64 = 0.3;
 
 fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> Option<SharedChoice> {
     let expires = item.expires_in(now);
@@ -1912,7 +1921,10 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
         if since < lasts {
             ui.ctx().request_repaint_after(Duration::from_secs_f64(lasts - since));
         }
-        let mut button = theme::button_at(ui, Rect::from_min_size(at, vec2(width, 28.0)), id, shown, fill, true);
+        let asks = name == last && since < ASKING;
+        let unread = if asks { input::read_after(ui.ctx()) - since } else { 0.0 };
+        wake_when_read(ui, unread);
+        let mut button = theme::answer_at(ui, Rect::from_min_size(at, vec2(width, 28.0)), id, shown, fill, true, unread <= 0.0);
         if name == "Copy Link" {
             button = theme::tip(button, &item.url, "");
         }
@@ -1922,7 +1934,7 @@ fn upload_row(ui: &mut Ui, id: Id, item: &Shared, userhash: &str, now: u64) -> O
                 "Copy Link" => Some(SharedChoice::Copy(url)),
                 "Open" => Some(SharedChoice::Open(url)),
                 // an expired link is no loss, but any other can't be found again
-                _ if !gone && !(DOUBLE..ASKING).contains(&since) => None,
+                _ if !gone && !asks => None,
                 _ => {
                     clicked = f64::NEG_INFINITY;
                     Some(if name == "Delete" { SharedChoice::Delete(url) } else { SharedChoice::Forget(url) })
@@ -2650,6 +2662,83 @@ mod tests {
     }
 
     #[test]
+    fn the_second_click_of_a_double_click_deletes_nothing() {
+        let (all, answer) = (vec![Trashed::at(&native_path("C:\\v\\a.mp4"), Path::new("$R0.mp4"))], Cell::new(None));
+        let at = Room::new(HIGH, Width::Usual, |ui| _ = purge(ui, &all, false)).find("Delete").rect.center();
+        // the first one was on "Delete" in the menu, which lay there
+        let mut room = Room::open(HIGH, Width::Usual, |ui| answer.set(purge(ui, &all, false).or(answer.get())));
+        room.click_at(at);
+        assert_eq!(answer.take(), None, "nobody has read the question yet");
+    }
+
+    #[test]
+    fn what_cannot_be_undone_waits_until_it_can_have_been_read() {
+        let (all, answer) = (vec![Trashed::at(&native_path("C:\\v\\a.mp4"), Path::new("$R0.mp4"))], Cell::new(None));
+        type Question<'a> = Box<dyn Fn(&mut Ui) -> Option<bool> + 'a>;
+        let mut form = AfterExport::new("a.mp4".into(), "b.mp4".into(), "12.4 MB".into(), &Settings::default());
+        form.recycle = true;
+        let (form, settings) = (RefCell::new(form), RefCell::new(Settings::default()));
+        let questions: [(&str, Question); 3] = [
+            ("Delete", Box::new(|ui| purge(ui, &all, false))),
+            ("Stop And Close", Box::new(|ui| leaving(ui, "Uploading"))),
+            ("Finish", Box::new(|ui| after_export(ui, &mut form.borrow_mut(), &mut settings.borrow_mut(), None).map(|_| true))),
+        ];
+        for (yes, ask) in &questions {
+            let at = Room::new(HIGH, Width::Usual, |ui| _ = ask(ui)).find(yes).rect.center();
+            let mut room = Room::open(HIGH, Width::Usual, |ui| answer.set(ask(ui).or(answer.get())));
+            // whoever has set Windows to a slower double-click
+            input::set_double_click(&room.ctx, 0.9);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            room.frame(vec![Event::PointerMoved(at)], 0.6);
+            room.frame(vec![button(true)], 0.02);
+            room.frame(vec![button(false)], 0.02);
+            // it begins too early, and ends when a yes would count
+            room.frame(vec![button(true)], 0.2);
+            room.frame(vec![], 0.3);
+            room.frame(vec![button(false)], 0.02);
+            // all of it at once, right after a frame that took long
+            assert_eq!((answer.take(), room.closed), (None, false), "{yes}");
+            room.frame(vec![button(true), button(false)], 0.02);
+            assert_eq!(answer.take(), Some(true), "{yes}");
+        }
+    }
+
+    #[test]
+    fn a_click_that_waited_for_a_slow_frame_is_none() {
+        let (all, answer) = (vec![Trashed::at(&native_path("C:\\v\\a.mp4"), Path::new("$R0.mp4"))], Cell::new(None));
+        let at = Room::new(HIGH, Width::Usual, |ui| _ = purge(ui, &all, false)).find("Delete").rect.center();
+        let mut room = Room::open(HIGH, Width::Usual, |ui| answer.set(purge(ui, &all, false).or(answer.get())));
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // the window has been busy for two seconds, and nobody has seen the question
+        room.frame(vec![], 0.02);
+        room.frame(vec![Event::PointerMoved(at), button(true), button(false)], 2.0);
+        assert_eq!(answer.take(), None);
+        room.click_at(at);
+        assert_eq!(answer.take(), Some(true));
+    }
+
+    #[test]
+    fn a_button_looks_the_same_before_it_takes_a_click() {
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(80.0, ROW));
+        for (fill, over) in [(Fill::Quiet, false), (Fill::Quiet, true), (Fill::Light, false), (Fill::Light, true)] {
+            let looks = [true, false].map(|read| {
+                let ctx = Context::default();
+                theme::install(&ctx);
+                let pointer = if over { Event::PointerMoved(rect.center()) } else { Event::PointerGone };
+                let frame = |n: u32| {
+                    let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0)));
+                    let input = RawInput { screen_rect, time: Some(f64::from(n)), events: vec![pointer.clone()], focused: true, ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| _ = theme::answer_at(ui, rect, Id::unique("button"), "Delete", fill, true, read));
+                    out.textures_delta.clear();
+                    format!("{:?}", out.shapes)
+                };
+                (0..4).map(frame).next_back().unwrap()
+            });
+            assert!(looks[0].contains("Delete") && looks[0] == looks[1], "{looks:?}");
+        }
+    }
+
+    #[test]
     fn deleting_for_good_takes_a_click() {
         let (all, answer) = (vec![Trashed::at(&native_path("C:\\v\\a.mp4"), Path::new("$R0.mp4")); 2], Cell::new(None));
         let mut room = Room::new(HIGH, Width::Usual, |ui| answer.set(purge(ui, &all, false).or(answer.get())));
@@ -3123,7 +3212,11 @@ mod tests {
         assert_eq!(room.find("Confirm").rect, place);
         room.wait(3.0);
         assert!(!room.has("Confirm"));
-        room.click("Delete");
+        // a slow double-click is one, too
+        room.click_at(place.center());
+        room.click_at(place.center());
+        assert!(last.take().is_none() && room.has("Confirm"));
+        room.wait(0.1);
         room.click("Confirm");
         assert!(matches!(last.take(), Some(SharedChoice::Delete(url)) if url.ends_with("a.mp4")));
         assert!(!room.has("Confirm"));

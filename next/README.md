@@ -168,7 +168,7 @@ A right-click on a folder hides it, with its clips, in this player only. A right
 
 ### Recycle Bin
 
-Before the folders of the chosen directory is the Recycle Bin, or the Trash on Linux and macOS. It shows the videos that were deleted, from whichever disk and by whatever program, under the days on which that was, with their names and the folders they were in. They can be looked through and played; to cut, copy or rename one, restore it first.
+Before the folders of the chosen directory is the Recycle Bin, or the Trash on Linux and macOS. It shows the videos that were deleted, from whichever disk and by whatever program, under the days on which that was, with their names and the folders they were in. GIFs aren't among them, as most are pictures, nor is a file that only ends like a video, such as a program's `index.ts`. They can be looked through and played; to cut, copy or rename one, restore it first.
 
 - **Restore**, or R, puts clips back where they were, also while one plays. A folder that is gone is made again, and a clip whose name is taken gets a number.
 - **Delete** deletes clips for good, and `Empty` all that are listed. Both ask first. Any other file in the bin stays, and so does a folder that was deleted as a whole.

@@ -43,8 +43,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::desktop::{may_touch, Closed};
-use crate::folder::{in_bin, is_video, spelled};
+use crate::desktop::{may_touch, Closed, Made, NO_DRIVE};
+use crate::folder::{in_bin, is_clip, is_video, spelled};
 use crate::library::rebased;
 
 /// What the place for deleted files is called here, and what is written on the way there.
@@ -465,10 +465,28 @@ impl Trashed {
         self.data.exists()
     }
 
-    /// Out of the bin, which keeps its note about the file.
-    fn leave(&self) -> Result<(), String> {
-        let _ = self.file.parent().map(std::fs::create_dir_all);
-        unsafe { MoveFileExW(&HSTRING::from(self.data.as_path()), &HSTRING::from(self.place().as_path()), MOVEFILE_COPY_ALLOWED) }.map_err(|e| reason(e.code()))
+    /// Whether somebody else has taken it out of the bin, or emptied that. One whose drive isn't there is in it still.
+    pub fn is_gone(&self) -> bool {
+        !self.data.try_exists().unwrap_or(true) && !self.is_away()
+    }
+
+    /// Whether the drive isn't there that has this bin, or the folder on a server.
+    fn is_away(&self) -> bool {
+        let _quiet = Quiet::new();
+        let Some(top) = self.data.ancestors().find(|dir| !in_bin(dir)).filter(|_| in_bin(&self.data)) else { return false };
+        // a drive that has no letter but a folder leaves that behind
+        let is_drive = || top.parent().is_none() || is_far(top) || disks().iter().flatten().any(|root| spelled(root) == spelled(&top.join("")));
+        !(top.is_dir() && is_drive())
+    }
+
+    /// Out of the bin, which keeps its note about the file. Its folder may have to be made again.
+    fn leave(&self, made: &mut Made) -> Result<(), String> {
+        let folder = self.file.parent().map_or(Ok(()), |dir| made.folder(dir, reason_of));
+        let left = folder.and_then(|()| {
+            let (from, to) = (HSTRING::from(self.data.as_path()), HSTRING::from(self.place().as_path()));
+            unsafe { MoveFileExW(&from, &to, MOVEFILE_COPY_ALLOWED) }.map_err(|e| reason(e.code()))
+        });
+        left.map_err(|why| if self.is_away() { NO_DRIVE.into() } else { why })
     }
 
     /// And in again, under the same note.
@@ -496,8 +514,13 @@ pub fn restore(trashed: &Trashed) -> Result<(), String> {
 
 /// The same for several: all of them or none.
 pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
+    let mut made = Made::default();
     for (i, trashed) in all.iter().enumerate() {
-        trashed.leave().inspect_err(|_| all[..i].iter().for_each(Trashed::go_back))?;
+        if let Err(why) = trashed.leave(&mut made) {
+            all[..i].iter().for_each(Trashed::go_back);
+            made.take_back();
+            return Err(why);
+        }
     }
     for note in all.iter().filter_map(|trashed| note_about(&trashed.data)) {
         let _ = std::fs::remove_file(note);
@@ -627,7 +650,8 @@ fn is_plain(path: &Path) -> bool {
     let mut parts = path.components();
     let disk = matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)));
     let is_name = |name: &str| !name.ends_with(['.', ' ']) && !name.contains(|c: char| c.is_control() || "<>:\"/|?*".contains(c));
-    let named = |part: Component| matches!(part, Component::Normal(name) if name.to_str().is_none_or(is_name));
+    // half a letter may be in a name, but nothing else that may not be in one goes by beside it
+    let named = |part: Component| matches!(part, Component::Normal(name) if is_name(&name.to_string_lossy()));
     disk && parts.next() == Some(Component::RootDir) && parts.clone().next().is_some() && parts.all(named)
 }
 
@@ -663,7 +687,7 @@ impl Bin {
     }
 
     /// What lies there and what its note says of it, if both go together. A folder that was deleted as a whole is none of ours, nor is
-    /// anything in it.
+    /// anything in it. One that is said to have been in the bin would go back to where nobody finds it.
     fn look_at(&self, data: &Path) -> Option<Trashed> {
         /// more than the longest path takes
         const MOST: u64 = 70_000;
@@ -678,7 +702,7 @@ impl Bin {
         if ending(&note.file) != ending(data) {
             return None;
         }
-        let file = on_this_disk(&note.file, &self.roots).filter(|file| may_touch(file))?;
+        let file = on_this_disk(&note.file, &self.roots).filter(|file| !in_bin(file) && may_touch(file) && is_clip(file, data))?;
         Some(Trashed { file, data: data.to_path_buf(), when: note.when, made: meta.modified().ok()?, size: meta.len() })
     }
 
@@ -736,14 +760,15 @@ fn find_in(bins: Vec<Bin>, data: &Path) -> Option<Trashed> {
 /// Deletes it for good: this very file, and not another one that has its name in the bin since. The file goes first, so that one that
 /// can't still has its note. Nobody may have it open.
 pub fn purge(trashed: &Trashed) -> Result<(), String> {
+    let _quiet = Quiet::new();
     let data = &trashed.data;
-    if !data.try_exists().unwrap_or(true) {
-        // somebody else has emptied the bin
+    if trashed.is_gone() {
         return Ok(());
     }
+    let because = |why: String| if trashed.is_away() { NO_DRIVE.into() } else { why };
     let known = |t: &Trashed| (t.data.clone(), spelled(&t.file), t.when, t.made, t.size);
     if find(data).is_none_or(|now| known(&now) != known(trashed)) {
-        return Err("File Not Found".into());
+        return Err(because("File Not Found".into()));
     }
     let gone = std::fs::remove_file(data).or_else(|why| {
         // a disk that isn't NTFS keeps what can only be read
@@ -757,7 +782,7 @@ pub fn purge(trashed: &Trashed) -> Result<(), String> {
         std::fs::set_permissions(data, may)?;
         std::fs::remove_file(data).inspect_err(|_| _ = std::fs::set_permissions(data, before))
     });
-    gone.map_err(|e| reason(HRESULT::from_win32(e.raw_os_error().unwrap_or_default() as u32)))?;
+    gone.map_err(|e| because(reason_of(&e)))?;
     if let Some(note) = note_about(data) {
         let _ = std::fs::remove_file(note);
     }
@@ -791,6 +816,10 @@ fn reason(code: HRESULT) -> String {
     } else {
         format!("Windows Error {:#010x}", code.0)
     }
+}
+
+fn reason_of(error: &std::io::Error) -> String {
+    reason(HRESULT::from_win32(error.raw_os_error().unwrap_or_default() as u32))
 }
 
 /// Is told how the deletion went, and what the file is called inside the bin.
@@ -1244,6 +1273,126 @@ mod tests {
         let trashed = listed(&trash(&file).unwrap().unwrap()).unwrap();
         assert_eq!(purge(&trashed), Ok(()));
         assert_eq!(is_whole(&trashed), [false; 2]);
+    }
+
+    #[test]
+    fn a_text_whose_name_ends_like_a_video_is_no_clip() {
+        let scratch = Scratch::new("source");
+        for name in ["index.ts", "vite.config.mts"] {
+            let file = scratch.0.join(name);
+            std::fs::write(&file, "export const answer = 42;\n").unwrap();
+            let trashed = trash(&file).unwrap().unwrap();
+            let there = listed(&trashed);
+            restore(&trashed).unwrap();
+            assert_eq!(there, None, "{name} would go for good with the clips");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_moves_comes_back_but_is_no_clip_in_the_bin() {
+        let scratch = Scratch::new("picture");
+        let file = scratch.0.join("logo.gif");
+        std::fs::write(&file, "GIF89a").unwrap();
+        let trashed = trash(&file).unwrap().unwrap();
+        assert_eq!((listed(&trashed), purge(&trashed)), (None, Err("File Not Found".into())));
+        assert_eq!(is_whole(&trashed), [true; 2]);
+        assert_eq!((restore(&trashed), file.exists()), (Ok(()), true));
+    }
+
+    #[test]
+    fn a_recording_goes_for_good_but_not_what_is_in_its_place_since() {
+        let scratch = Scratch::new("stream");
+        let stream: Vec<u8> = (0..188 * 8).map(|i| if i % 188 == 0 { 0x47 } else { 0xFF }).collect();
+        let [first, second] = ["clip.ts", "clip.MTS"].map(|name| {
+            let file = scratch.0.join(name);
+            std::fs::write(&file, &stream).unwrap();
+            listed(&trash(&file).unwrap().unwrap()).unwrap_or_else(|| panic!("{name} is a clip"))
+        });
+        assert_eq!((purge(&first), is_whole(&first)), (Ok(()), [false; 2]));
+        // as long and as old as the clip was when it was asked about
+        std::fs::write(&second.data, "G".repeat(188) + &"x".repeat(188 * 7)).unwrap();
+        std::fs::File::options().write(true).open(&second.data).unwrap().set_modified(second.made).unwrap();
+        assert_eq!((listed(&second), purge(&second)), (None, Err("File Not Found".into())));
+        assert_eq!(is_whole(&second), [true; 2]);
+        restore(&second).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_is_gone_has_deleted_nothing() {
+        let is_gone = |disk: &String| unsafe { GetDriveTypeW(&HSTRING::from(disk.as_str())) } == 1;
+        let disk = ('A'..='Z').rev().map(|letter| format!("{letter}:\\")).find(is_gone).unwrap();
+        let data = Path::new(&disk).join("$Recycle.Bin").join(own_number().unwrap()).join("$RAAAAAA.mp4");
+        let trashed = Trashed::at(&Path::new(&disk).join("a.mp4"), &data);
+        assert!(purge(&trashed).is_err(), "it comes back with the disk");
+        assert_eq!((purge(&trashed), restore(&trashed), trashed.is_gone()), (Err(NO_DRIVE.into()), Err(NO_DRIVE.into()), false));
+        // this one is there, so somebody else has taken it out
+        let data = Path::new("C:\\$RECYCLE.BIN").join(own_number().unwrap()).join("$RMVPTEST.mp4");
+        let trashed = Trashed::at(&std::env::temp_dir().join("a.mp4"), &data);
+        assert_eq!((purge(&trashed), restore(&trashed), trashed.is_gone()), (Ok(()), Err("File Not Found".into()), true));
+    }
+
+    #[test]
+    fn a_note_that_leads_into_the_bin_says_nothing() {
+        let scratch = Scratch::new("within");
+        let trashed = listed(&trash(&scratch.file("kept")).unwrap().unwrap()).unwrap();
+        let about = note_about(&trashed.data).unwrap();
+        let says = std::fs::read(&about).unwrap();
+        let own = scratch.0.file_name().unwrap().to_str().unwrap();
+        std::fs::write(&about, note(2, &format!("C:\\$RECYCLE.BIN\\{own}\\a.mp4"))).unwrap();
+        let found = (listed(&trashed), find(&trashed.data));
+        std::fs::write(&about, says).unwrap();
+        assert_eq!((found, restore(&trashed)), ((None, None), Ok(())));
+    }
+
+    #[test]
+    fn half_a_letter_in_a_name_hides_nothing_else_that_is_in_it() {
+        let name = |rest: &str| OsString::from_wide(&[0xD800].into_iter().chain(rest.encode_utf16()).collect::<Vec<u16>>());
+        assert!(!is_plain(&Path::new("C:\\").join(name(":b.mp4"))) && !is_plain(&Path::new("C:\\").join(name("?")).join("a.mp4")));
+        // Windows lets a file be called that
+        let scratch = Scratch::new("half");
+        let file = scratch.0.join(name(" a.mp4"));
+        std::fs::write(&file, "half").unwrap();
+        let trashed = trash(&file).unwrap().unwrap();
+        let there = listed(&trashed);
+        assert_eq!((restore(&trashed), file.exists()), (Ok(()), true));
+        assert_eq!(there.map(|there| there.file.file_name().map(ToOwned::to_owned)), Some(file.file_name().map(ToOwned::to_owned)));
+    }
+
+    #[test]
+    fn a_folder_that_was_made_for_nothing_goes_again() {
+        let scratch = Scratch::new("for nothing");
+        let all = ["Best\\Old\\a.mp4", "Kept\\b.mp4", "New\\c.mp4"].map(|name| {
+            let file = scratch.0.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, name).unwrap();
+            trash(&file).unwrap().unwrap()
+        });
+        let there = || ["Best", "Kept", "New"].map(|name| scratch.0.join(name).exists());
+        ["Best\\Old", "Best", "New"].iter().for_each(|dir| std::fs::remove_dir(scratch.0.join(dir)).unwrap());
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&all[2].data).unwrap();
+        assert_eq!((restore(&all[2]), there()), (Err("File In Use".into()), [false, true, false]));
+        assert_eq!((restore_all(&all), there()), (Err("File In Use".into()), [false, true, false]), "nor those of the others");
+        assert!(all.iter().all(Trashed::is_there));
+        drop(open);
+        assert_eq!((restore_all(&all), there()), (Ok(()), [true; 3]));
+        assert!(all.iter().all(|trashed| trashed.file.exists()));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_again_is_what_is_said() {
+        let scratch = Scratch::new("in the way");
+        let folder = scratch.0.join("Best");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.mp4"), "a").unwrap();
+        let trashed = trash(&folder.join("a.mp4")).unwrap().unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::write(&folder, "a file has its name now").unwrap();
+        let restored = restore(&trashed);
+        let is_there = trashed.is_there();
+        std::fs::remove_file(&folder).unwrap();
+        restore(&trashed).unwrap();
+        assert!(is_there && restored != Err("File Not Found".into()), "the file is where it was");
+        assert_eq!(restored, Err("Folder Name Taken".into()));
     }
 
     #[test]

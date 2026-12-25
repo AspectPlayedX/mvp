@@ -603,7 +603,17 @@ pub fn button_width(ui: &Ui, string: &str, at_least: f32) -> f32 {
 }
 
 pub fn button_at(ui: &mut Ui, rect: Rect, id: Id, string: &str, fill: Fill, enabled: bool) -> Response {
-    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    answer_at(ui, rect, id, string, fill, enabled, true)
+}
+
+/// One that answers a question. Before anybody can have `read` that it looks no different, but a click that begins by then is none.
+pub fn answer_at(ui: &mut Ui, rect: Rect, id: Id, string: &str, fill: Fill, enabled: bool, read: bool) -> Response {
+    let sense = match (enabled, read) {
+        (true, true) => Sense::click(),
+        (true, false) => Sense::focusable_noninteractive(),
+        (false, _) => Sense::hover(),
+    };
+    let response = ui.interact(rect, id, sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, string));
     let (color, font, back) = match fill {
         Fill::Quiet => (T1, text(13.0), veiled(ui, &response, 11.0, 18.0, 24.0)),

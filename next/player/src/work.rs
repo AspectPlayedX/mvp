@@ -23,6 +23,7 @@ use recoder::{
 };
 
 use crate::chosen::same_file;
+use crate::desktop::NO_DRIVE;
 use crate::folder::Paths;
 use crate::library::rebased;
 use crate::shell::{self, Trashed};
@@ -699,8 +700,11 @@ impl Job<'_> {
             return Err(IN_USE.into());
         }
         let never = |why: String| Stays { why, again: false };
-        if !binned.iter().all(Trashed::is_there) {
+        if binned.iter().any(Trashed::is_gone) {
             return Err(never(format!("Not In {}", shell::BIN)));
+        }
+        if !binned.iter().all(Trashed::is_there) {
+            return Err(NO_DRIVE.into());
         }
         // it may have been deleted since, which leaves only the originals to see to
         let is_there = there.exists();
@@ -1554,6 +1558,23 @@ mod tests {
         fs::remove_dir_all(room.folder.join("bin")).unwrap();
         assert_eq!(undo(&room, WORLD, &[back]), [format!("0 stays: Not In {}", shell::BIN)]);
         assert_eq!((room.files(), fs::read(&room.clip).unwrap()), (vec!["clip.mp4".into()], b"blurred".to_vec()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_original_on_a_drive_that_is_gone_can_be_waited_for() {
+        let Some(room) = Room::new("no-drive") else { return };
+        let blurred = room.folder.join("clip - Blur.mp4");
+        fs::write(&blurred, "blurred").unwrap();
+        let mut back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+        let there = back.binned.clone();
+        let drive = ('A'..='Z').rev().map(|letter| PathBuf::from(format!("{letter}:\\"))).find(|drive| !drive.exists()).unwrap();
+        back.binned = vec![Trashed::at(&room.clip, &drive.join("$RECYCLE.BIN\\S-1-5-21\\$RABC123.mp4"))];
+        let before = all_of(&room.folder);
+        assert_eq!(undo(&room, WORLD, std::slice::from_ref(&back)), ["0 stays: Drive Not Found, try again"]);
+        assert!(all_of(&room.folder) == before);
+        back.binned = there;
+        assert_eq!(undo(&room, WORLD, &[back]), ["0 is back, clip - Blur.mp4"]);
     }
 
     #[test]

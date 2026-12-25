@@ -4,6 +4,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -28,6 +30,44 @@ pub struct Entry {
 pub fn is_video(path: &Path) -> bool {
     let known = |e: &str| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e));
     path.extension().and_then(|e| e.to_str()).is_some_and(known) && !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+}
+
+/// Whether a deleted file is a video by more than its name: what is listed of the bin may be deleted for good, and other files have some
+/// of these endings, too. `was`: what it was called, `data`: where it is now.
+pub fn is_clip(was: &Path, data: &Path) -> bool {
+    let ends = |all: &[&str]| was.extension().is_some_and(|ending| all.iter().any(|e| ending.eq_ignore_ascii_case(e)));
+    // most of the first are pictures, and most of the others the source of a program
+    is_video(was) && !ends(&["gif"]) && (!ends(&["ts", "mts", "m2ts"]) || is_stream(data))
+}
+
+/// Whether an MPEG transport stream is in it. That comes in packets of 188 bytes, or of 192 where the time stands before each, and every
+/// packet begins with the same byte. One that is too short to tell, or would have to be downloaded first, is none.
+fn is_stream(file: &Path) -> bool {
+    const PACKETS: usize = 5;
+    let mut start = Vec::new();
+    let read = is_here(file) && File::open(file).and_then(|file| file.take(192 * PACKETS as u64).read_to_end(&mut start)).is_ok();
+    read && [(0, 188), (4, 192)].iter().any(|(first, length)| (0..PACKETS).all(|n| start.get(first + n * length) == Some(&0x47)))
+}
+
+/// Whether all of it is on this computer, and not only online: reading that would bring it here.
+fn is_here(file: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(file) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+        meta.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS).0 == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.st_flags() & SF_DATALESS == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        meta.is_file()
+    }
 }
 
 /// Whether it lies in the system's bin, or is that. By its path alone, so that it can be asked anywhere and in every frame.
@@ -620,6 +660,51 @@ mod tests {
         assert_eq!(under(&dir.join("Apex"), library.hidden()), ["a", "b"]);
         assert_eq!(numbers(&dir, library.hidden()), [1, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_clip_in_the_bin_is_one_by_what_is_in_it() {
+        let dir = std::env::temp_dir().join(format!("mvp-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("data");
+        let stream = |first: usize, length: usize, count: usize| (0..first + length * count).map(|i| if i >= first && (i - first).is_multiple_of(length) { 0x47 } else { 0xFF }).collect::<Vec<u8>>();
+        let is = |name: &str, content: &[u8]| {
+            std::fs::write(&data, content).unwrap();
+            is_clip(Path::new(name), &data)
+        };
+        for name in ["a.ts", "a.MTS", "a.m2ts"] {
+            assert!(is(name, &stream(0, 188, 9)) && is(name, &stream(4, 192, 9)), "{name}");
+            // of the last packet only the beginning is there, or not even that
+            assert!(is(name, &stream(0, 188, 9)[..4 * 188 + 1]) && !is(name, &stream(0, 188, 9)[..4 * 188]), "{name}");
+            let text = "Go on: export const answer = 42;\n".repeat(90);
+            for other in [text.as_bytes(), b"G", b"", &stream(1, 188, 9), &stream(0, 187, 9)] {
+                assert!(!is(name, other), "{name}");
+            }
+        }
+        // the others go by their names, as everywhere, but pictures are none of them
+        assert!(is("a.mp4", b"") && is("a.MKV", b"text"));
+        for name in ["a.gif", "a.GIF", "a.txt", "a", ".a.mp4"] {
+            assert!(!is(name, &stream(0, 188, 9)), "{name}");
+        }
+        assert!(!is_clip(Path::new("a.ts"), &dir) && !is_clip(Path::new("a.ts"), &dir.join("gone")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_only_online_is_not_looked_into() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_OFFLINE;
+        let file = std::env::temp_dir().join(format!("mvp-online-{}", std::process::id()));
+        let stream = [0x47; 188 * 5];
+        for (attributes, clip) in [(0, true), (FILE_ATTRIBUTE_OFFLINE.0, false)] {
+            let _ = std::fs::remove_file(&file);
+            let mut made = std::fs::OpenOptions::new().write(true).create_new(true).attributes(attributes).open(&file).unwrap();
+            std::io::Write::write_all(&mut made, &stream).unwrap();
+            drop(made);
+            assert_eq!(is_clip(Path::new("a.ts"), &file), clip);
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// As the system has it on a disk of its own.

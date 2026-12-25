@@ -19,6 +19,24 @@ pub fn double_click(windows: f32) -> f64 {
     DOUBLE * f64::from(windows).clamp(0.2, 2.0) / 0.5
 }
 
+/// Nobody has read a question in less than this many seconds.
+const READ: f64 = 0.5;
+
+fn double_click_id() -> egui::Id {
+    egui::Id::unique("double-click")
+}
+
+/// Every question knows from this how long Windows has a double-click last, at most.
+pub fn set_double_click(ctx: &egui::Context, windows: f32) {
+    ctx.data_mut(|d| d.insert_temp(double_click_id(), f64::from(windows)));
+}
+
+/// How many seconds a question about something that can't be undone has to be up before a yes counts. All of Windows' time, and not the
+/// stricter one above: until then it may be the second click of a double-click on what led to the question.
+pub fn read_after(ctx: &egui::Context) -> f64 {
+    ctx.data(|d| d.get_temp::<f64>(double_click_id())).unwrap_or(READ).max(READ)
+}
+
 /// Clicks on one surface: the picture or the title strip.
 #[derive(Default)]
 pub struct Clicks {
@@ -196,6 +214,16 @@ mod tests {
         c.press(1.0, HERE, true, LONG_AGO, double_click(0.9));
         c.click(1.05, HERE);
         assert_eq!(c.press(1.45, HERE, true, 0.4, double_click(0.9)), Does::Double);
+    }
+
+    #[test]
+    fn a_question_is_up_for_a_whole_double_click_before_a_yes_counts() {
+        let ctx = egui::Context::default();
+        assert_eq!(read_after(&ctx), 0.5);
+        for (windows, least) in [(0.2, 0.5), (0.5, 0.5), (0.9, f64::from(0.9_f32))] {
+            set_double_click(&ctx, windows);
+            assert_eq!(read_after(&ctx), least);
+        }
     }
 
     #[test]

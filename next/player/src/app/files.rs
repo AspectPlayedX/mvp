@@ -399,6 +399,8 @@ impl Player {
                 self.start.gone(&files);
                 self.deeds.forget(&files);
                 self.withdraw_undone();
+                // Ctrl+Z may have been pressed meanwhile, and this is what it was meant for
+                self.call_off_undo();
                 self.look_again(ctx);
                 match (all.len(), all.iter().find_map(|(_, result)| result.as_ref().err())) {
                     (1, None) => self.tell("Deleted"),
@@ -722,10 +724,8 @@ impl Player {
                     let _ = wait.recv();
                     let restore = |binned: Binned| {
                         wait_until_free(binned.trashed.data());
-                        let restored = shell::restore(&binned.trashed);
-                        // somebody else may have emptied the bin
-                        let left = restored.is_err() && binned.trashed.is_there();
-                        (binned, restored.map_err(|why| if left { why } else { format!("Not In {BIN}") }), left)
+                        let (restored, left) = bring_back(&binned.trashed);
+                        (binned, restored, left)
                     };
                     Answer::Restored(when, all.into_iter().map(restore).collect())
                 });
@@ -998,6 +998,14 @@ impl Player {
     }
 }
 
+/// Out of the bin again. If it can't, also whether it can be tried once more: not if somebody else has emptied the bin, but a drive that
+/// isn't there may come back.
+fn bring_back(trashed: &Trashed) -> (Result<(), String>, bool) {
+    let restored = shell::restore(trashed);
+    let failed = restored.is_err();
+    if failed && trashed.is_gone() { (Err(format!("Not In {BIN}")), false) } else { (restored, failed) }
+}
+
 /// Until it works, or has been in the way of somebody for too long.
 fn patiently(mut attempt: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     let until = Instant::now() + Duration::from_secs(3);
@@ -1122,6 +1130,20 @@ mod tests {
         assert!(DELETING.iter().chain(&[RECYCLING, RESTORING, MOVING]).all(|what| is_about_clips(what)));
         // a preset, or an upload
         assert!(!is_about_clips("Deleting") && !is_about_clips("Copying"));
+    }
+
+    #[test]
+    fn a_clip_that_did_not_come_back_can_be_asked_for_again_unless_it_is_gone() {
+        // somebody else has emptied the bin
+        let temp = std::env::temp_dir();
+        let top = if cfg!(windows) { temp.ancestors().last().unwrap() } else { &temp };
+        let emptied = Trashed::at(&temp.join("clip.mp4"), &top.join(folder::bin()).join("mvp-emptied.mp4"));
+        assert_eq!(bring_back(&emptied), (Err(format!("Not In {BIN}")), false));
+        // the drive was pulled out, and comes back with everything on it
+        let bin = if cfg!(windows) { "$RECYCLE.BIN/S-1-5-21" } else if cfg!(target_os = "macos") { ".Trashes/501" } else { ".Trash-1000/files" };
+        let letters = || ('A'..='Z').rev().map(|letter| PathBuf::from(format!("{letter}:\\"))).find(|drive| !drive.exists()).unwrap();
+        let drive = if cfg!(windows) { letters() } else { "/Volumes/nowhere".into() };
+        assert_eq!(bring_back(&Trashed::at(&drive.join("clip.mp4"), &drive.join(bin).join("clip.mp4"))), (Err("Drive Not Found".into()), true));
     }
 
     #[cfg(windows)]

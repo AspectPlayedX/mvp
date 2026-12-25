@@ -1231,6 +1231,7 @@ impl eframe::App for Player {
         }
         let preferences = self.native.preferences();
         motion::set_reduced(&ctx, !preferences.animations);
+        input::set_double_click(&ctx, preferences.double_click);
         // as far as it goes in other programs; three lines are what is usual
         ctx.options_mut(|o| o.input_options.line_scroll_speed = NOTCH * preferences.lines / 3.0);
         theme::set_menu(&ctx, self.settings.menu_size, self.settings.menu_follows, self.settings.menu_icons);

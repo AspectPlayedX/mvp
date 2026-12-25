@@ -16,8 +16,8 @@ use objc2_foundation::{
     NSFileWriteNoPermissionError, NSFileWriteOutOfSpaceError, NSFileWriteVolumeReadOnlyError, NSURLAddedToDirectoryDateKey, NSURL,
 };
 
-use crate::desktop::{may_touch, Closed};
-use crate::folder::{in_bin, is_video};
+use crate::desktop::{may_touch, Closed, Made, NO_DRIVE};
+use crate::folder::{in_bin, is_clip};
 use crate::moving::{home, move_to, reason, whole};
 use crate::settings;
 
@@ -117,11 +117,21 @@ impl Trashed {
         self.still_open.is_some() || self.in_trash.exists()
     }
 
-    fn leave(&self) -> Result<(), String> {
-        let _ = self.file.parent().map(fs::create_dir_all);
+    /// Whether somebody else has taken it out of the Trash, or emptied that. One whose drive isn't there is in it still.
+    pub fn is_gone(&self) -> bool {
+        self.still_open.is_none() && !self.in_trash.try_exists().unwrap_or(true) && !self.is_away()
+    }
+
+    fn is_away(&self) -> bool {
+        self.in_trash.starts_with("/Volumes") && !local_volumes().iter().any(|volume| self.in_trash.starts_with(volume))
+    }
+
+    /// Its folder may have to be made again.
+    fn leave(&self, made: &mut Made) -> Result<(), String> {
+        self.file.parent().map_or(Ok(()), |dir| made.folder(dir, reason))?;
         match &self.still_open {
             Some(still_open) => still_open.bring_to(&self.file).map_err(|e| reason(&e)),
-            None => move_to(&self.in_trash, &self.file),
+            None => move_to(&self.in_trash, &self.file).map_err(|why| if self.is_away() { NO_DRIVE.into() } else { why }),
         }
     }
 
@@ -149,8 +159,13 @@ pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
     if !all.iter().all(|trashed| trashed.file.is_absolute()) {
         return Err("Folder Unknown".into());
     }
+    let mut made = Made::default();
     for (i, trashed) in all.iter().enumerate() {
-        trashed.leave().inspect_err(|_| all[..i].iter().for_each(Trashed::go_back))?;
+        if let Err(why) = trashed.leave(&mut made) {
+            all[..i].iter().for_each(Trashed::go_back);
+            made.take_back();
+            return Err(why);
+        }
     }
     Ok(())
 }
@@ -233,11 +248,25 @@ fn local_volumes() -> Vec<PathBuf> {
     list.iter().filter(is_local).map(path).filter(|path| path.starts_with("/Volumes")).collect()
 }
 
+/// The Trash at home, which may be a link, and the user's own of every other disk, where one could lead to files that nobody has deleted.
+fn trashes() -> Vec<PathBuf> {
+    let user = unsafe { libc::getuid() }.to_string();
+    let is_real = |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
+    let others = local_volumes().into_iter().map(|disk| disk.join(".Trashes").join(&user)).filter(|trash| trash.ancestors().take(2).all(is_real));
+    home().map(|home| home.join(".Trash")).into_iter().chain(others).collect()
+}
+
+/// Whether it lies in the Trash itself, and not in a folder there: that was deleted as a whole.
+fn is_in_trash(file: &Path) -> bool {
+    let is_own = |trash: &Path| trashes().iter().any(|own| own == trash) || cfg!(test) && trash.ends_with(".Trash");
+    in_bin(file) && file.parent().is_some_and(is_own)
+}
+
 fn look_at(in_trash: &Path, origins: &HashMap<PathBuf, Origin>) -> Option<Trashed> {
     let meta = fs::symlink_metadata(in_trash).ok().filter(fs::Metadata::is_file)?;
     let moved = moved_there(in_trash);
     let was = origins.get(in_trash).filter(|origin| origin.is_of(moved)).map(|origin| origin.was.clone());
-    let file = was.or_else(|| in_trash.file_name().map(PathBuf::from)).filter(|file| is_video(file) && may_touch(file))?;
+    let file = was.or_else(|| in_trash.file_name().map(PathBuf::from)).filter(|file| !in_bin(file) && may_touch(file) && is_clip(file, in_trash))?;
     let made = meta.modified().ok()?;
     Some(Trashed { file, in_trash: in_trash.to_path_buf(), still_open: None, when: moved.unwrap_or(made), made, size: meta.len() })
 }
@@ -257,27 +286,31 @@ pub fn list() -> Result<Vec<Trashed>, Closed> {
         return Ok(Vec::new());
     }
     let origins = remembered();
-    let mut found = videos_in(&home().ok_or(Closed)?.join(".Trash"), &origins)?;
-    let user = unsafe { libc::getuid() }.to_string();
-    for disk in local_volumes() {
-        found.extend(videos_in(&disk.join(".Trashes").join(&user), &origins).unwrap_or_default());
+    let own = home().ok_or(Closed)?.join(".Trash");
+    let mut found = videos_in(&own, &origins)?;
+    for trash in trashes().into_iter().filter(|trash| *trash != own) {
+        found.extend(videos_in(&trash, &origins).unwrap_or_default());
     }
     found.sort_by_key(|trashed| std::cmp::Reverse(trashed.when));
     Ok(found)
 }
 
 pub fn find(in_trash: &Path) -> Option<Trashed> {
-    in_bin(in_trash).then(|| look_at(in_trash, &remembered())).flatten()
+    is_in_trash(in_trash).then(|| look_at(in_trash, &remembered())).flatten()
 }
 
 /// Deletes this very file for good, and not another one that has its name in the Trash since.
 pub fn purge(trashed: &Trashed) -> Result<(), String> {
-    match fs::symlink_metadata(&trashed.in_trash) {
+    let Trashed { file, in_trash, .. } = trashed;
+    if trashed.is_away() {
+        return Err(NO_DRIVE.into());
+    }
+    match fs::symlink_metadata(in_trash) {
         Err(why) if why.kind() == ErrorKind::NotFound => return Ok(()),
-        Ok(meta) if meta.is_file() && in_bin(&trashed.in_trash) && may_touch(&trashed.file) && (meta.len(), meta.modified().ok()) == (trashed.size, Some(trashed.made)) => {}
+        Ok(meta) if meta.is_file() && (meta.len(), meta.modified().ok()) == (trashed.size, Some(trashed.made)) && is_in_trash(in_trash) && may_touch(file) && is_clip(file, in_trash) => {}
         _ => return Err("File Not Found".into()),
     }
-    fs::remove_file(&trashed.in_trash).map_err(|e| reason(&e))
+    fs::remove_file(in_trash).map_err(|e| reason(&e))
 }
 
 /// In Finder, where the player may not look into it.
@@ -432,6 +465,31 @@ mod tests {
         let closed = videos_in(&trash, &HashMap::new()).unwrap_err();
         fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(closed, Closed);
+    }
+
+    #[test]
+    fn what_only_ends_like_a_video_or_lies_deeper_is_no_clip() {
+        let scratch = Scratch::new("source");
+        let trash = scratch.0.join(".Trash");
+        fs::create_dir_all(trash.join("folder")).unwrap();
+        let mut was = HashMap::new();
+        for name in ["index.ts", "logo.gif", "folder/a.mp4", "b.mp4"] {
+            fs::write(trash.join(name), "export const answer = 42;\n").unwrap();
+            was.insert(trash.join(name), scratch.0.join(name));
+        }
+        let found = videos_in(&trash, &was).unwrap();
+        assert_eq!(found.iter().map(|t| t.file.clone()).collect::<Vec<_>>(), [scratch.0.join("b.mp4")]);
+        for name in ["index.ts", "logo.gif", "folder/a.mp4"] {
+            let (data, meta) = (trash.join(name), trash.join(name).metadata().unwrap());
+            let trashed = Trashed { made: meta.modified().unwrap(), size: meta.len(), ..Trashed::at(&scratch.0.join(name), &data) };
+            assert_eq!((purge(&trashed), data.exists()), (Err("File Not Found".into()), true), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_disk_that_is_gone_has_deleted_nothing() {
+        let trashed = Trashed::at(Path::new("/Volumes/nowhere/a.mp4"), Path::new("/Volumes/nowhere/.Trashes/501/a.mp4"));
+        assert_eq!((purge(&trashed), trashed.is_gone()), (Err(NO_DRIVE.into()), false));
     }
 
     #[test]

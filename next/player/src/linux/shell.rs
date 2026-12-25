@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 use eframe::egui::ColorImage;
 
 use crate::clock;
-use crate::desktop::{may_touch, Closed};
-use crate::folder::{in_bin, is_video};
+use crate::desktop::{may_touch, Closed, Made, NO_DRIVE};
+use crate::folder::{in_bin, is_clip};
 use crate::moving::{reason, rename_only};
 pub use crate::moving::{bring_to, home, is_free, move_into, move_to, on_thread, rename, why};
 
@@ -318,10 +318,26 @@ impl Trashed {
         self.data.exists()
     }
 
-    /// Out of the trash, which keeps its note about the file.
-    fn leave(&self) -> Result<(), String> {
-        let _ = self.file.parent().map(fs::create_dir_all);
-        move_to(&self.data, &self.file)
+    /// Whether somebody else has taken it out of the trash, or emptied that. One whose disk isn't there is in it still.
+    pub fn is_gone(&self) -> bool {
+        !self.data.try_exists().unwrap_or(true) && !self.is_away()
+    }
+
+    /// Whether the disk isn't there that has this trash.
+    fn is_away(&self) -> bool {
+        let Some(trash) = self.data.ancestors().nth(2).filter(|trash| in_bin(&self.data) && !trash.join("files").is_dir()) else { return false };
+        if trash.ends_with("Trash") {
+            // the one at home may be a link to another disk
+            return trash.is_symlink() && !trash.is_dir();
+        }
+        let is_on = |top: &PathBuf| trash.strip_prefix(top).is_ok_and(|rest| rest.iter().next().is_some_and(|first| first.as_bytes().starts_with(b".Trash")));
+        !mounted_disks(&fs::read("/proc/self/mountinfo").unwrap_or_default()).iter().any(is_on)
+    }
+
+    /// Out of the trash, which keeps its note about the file. Its folder may have to be made again.
+    fn leave(&self, made: &mut Made) -> Result<(), String> {
+        let folder = self.file.parent().map_or(Ok(()), |dir| made.folder(dir, reason));
+        folder.and_then(|()| move_to(&self.data, &self.file)).map_err(|why| if self.is_away() { NO_DRIVE.into() } else { why })
     }
 
     /// And in again, under the same note.
@@ -343,8 +359,13 @@ pub fn restore(trashed: &Trashed) -> Result<(), String> {
 
 /// The same for several: all of them or none.
 pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
+    let mut made = Made::default();
     for (i, trashed) in all.iter().enumerate() {
-        trashed.leave().inspect_err(|_| all[..i].iter().for_each(Trashed::go_back))?;
+        if let Err(why) = trashed.leave(&mut made) {
+            all[..i].iter().for_each(Trashed::go_back);
+            made.take_back();
+            return Err(why);
+        }
     }
     for note in all.iter().filter_map(|trashed| note_about(&trashed.data)) {
         let _ = fs::remove_file(note);
@@ -411,8 +432,13 @@ fn bins_with(home: Option<PathBuf>) -> Vec<Bin> {
         dirs.into_iter().flatten().map(move |dir| Bin { dir, top: top.clone(), at_home: false })
     };
     let mut seen = HashSet::new();
-    // somebody else may have put a link there
-    let mut is_new = |bin: &Bin| fs::symlink_metadata(&bin.dir).is_ok_and(|m| m.is_dir() && seen.insert((m.dev(), m.ino())));
+    // Somebody else may have put a link there, to files that nobody has deleted. Only the one at home may be one itself: whoever has
+    // little room there keeps it on another disk
+    let is_real = |dir: &Path| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    let mut is_new = |bin: &Bin| {
+        let is_own = (bin.at_home || is_real(&bin.dir)) && ["files", "info"].iter().all(|part| is_real(&bin.dir.join(part)));
+        is_own && fs::metadata(&bin.dir).is_ok_and(|m| seen.insert((m.dev(), m.ino())))
+    };
     let disks = mounted_disks(&fs::read("/proc/self/mountinfo").unwrap_or_default());
     home.into_iter().chain(disks.into_iter().flat_map(on_disk)).filter(|bin| is_new(bin)).collect()
 }
@@ -472,8 +498,9 @@ impl Bin {
         let mut text = Vec::new();
         fs::File::open(&note).ok()?.take(MOST).read_to_end(&mut text).ok()?;
         let (was, when) = read_note(&text)?;
-        // what it is called in the trash says nothing: some write "clip.mp4_1" there
-        let file = placed(&was, self).filter(|file| is_video(file) && may_touch(file))?;
+        // What it is called in the trash says nothing: some write "clip.mp4_1" there. One that is said to have been in the trash would go
+        // back to where nobody finds it
+        let file = placed(&was, self).filter(|file| !in_bin(file) && may_touch(file) && is_clip(file, data))?;
         let when = when.or_else(|| fs::metadata(&note).and_then(|m| m.modified()).ok())?;
         Some(Trashed { file, data: data.to_path_buf(), when, made: meta.modified().ok()?, size: meta.len() })
     }
@@ -511,12 +538,11 @@ pub fn purge(trashed: &Trashed) -> Result<(), String> {
 }
 
 fn purge_in(bins: &[Bin], trashed: &Trashed) -> Result<(), String> {
-    if !trashed.data.try_exists().unwrap_or(true) {
-        // somebody else has emptied the trash
+    if trashed.is_gone() {
         return Ok(());
     }
     if find_in(bins, &trashed.data).as_ref() != Some(trashed) {
-        return Err("File Not Found".into());
+        return Err(if trashed.is_away() { NO_DRIVE } else { "File Not Found" }.into());
     }
     fs::remove_file(&trashed.data).map_err(|e| reason(&e))?;
     if let Some(note) = note_about(&trashed.data) {
@@ -713,6 +739,72 @@ mod tests {
         assert_eq!((listed(&two[0]), two[1].is_there()), (None, true));
         assert_eq!(restore(&two[1]), Ok(()));
         assert_eq!(fs::read_to_string(&two[1].file).unwrap(), "second");
+    }
+
+    #[test]
+    fn a_text_whose_name_ends_like_a_video_is_no_clip() {
+        let scratch = Scratch::new("source");
+        for name in ["index.ts", "vite.config.mts"] {
+            let file = scratch.0.join(name);
+            fs::write(&file, "export const answer = 42;\n").unwrap();
+            let trashed = trash(&file).unwrap().unwrap();
+            let there = list().unwrap().into_iter().find(|t| t.data == trashed.data);
+            restore(&trashed).unwrap();
+            assert_eq!(there, None, "{name} would go for good with the clips");
+        }
+    }
+
+    #[test]
+    fn a_trash_whose_files_are_a_link_is_none() {
+        let scratch = Scratch::new("link");
+        let (living, home) = (scratch.0.join("Videos"), scratch.0.join("home"));
+        fs::create_dir_all(&living).unwrap();
+        fs::write(living.join("a.mp4"), "living").unwrap();
+        fs::create_dir_all(home.join("Trash/info")).unwrap();
+        std::os::unix::fs::symlink(&living, home.join("Trash/files")).unwrap();
+        let path = escaped(scratch.0.join("a.mp4").as_os_str());
+        fs::write(home.join("Trash/info/a.mp4.trashinfo"), format!("[Trash Info]\nPath={path}\nDeletionDate=2026-12-22T10:00:00\n")).unwrap();
+        let bins = bins_with(Some(home));
+        videos_in(&bins).iter().for_each(|trashed| _ = purge_in(&bins, trashed));
+        assert!(living.join("a.mp4").exists(), "nobody has deleted it");
+    }
+
+    #[test]
+    fn the_trash_at_home_may_lie_on_another_disk() {
+        let scratch = Scratch::new("moved");
+        let (home, large) = (scratch.0.join("home"), scratch.0.join("large"));
+        fs::create_dir_all(&home).unwrap();
+        ["files", "info"].iter().for_each(|part| fs::create_dir_all(large.join(part)).unwrap());
+        std::os::unix::fs::symlink(&large, home.join("Trash")).unwrap();
+        fs::write(large.join("files/a.mp4"), "deleted").unwrap();
+        let path = escaped(scratch.0.join("a.mp4").as_os_str());
+        fs::write(large.join("info/a.mp4.trashinfo"), format!("[Trash Info]\nPath={path}\nDeletionDate=2026-12-22T10:00:00\n")).unwrap();
+        let bins = bins_with(Some(home)).into_iter().take(1).collect::<Vec<_>>();
+        let found = videos_in(&bins);
+        assert_eq!(found.iter().map(|t| t.file.clone()).collect::<Vec<_>>(), [scratch.0.join("a.mp4")]);
+        assert_eq!((purge_in(&bins, &found[0]), large.join("files/a.mp4").exists()), (Ok(()), false));
+    }
+
+    #[test]
+    fn a_disk_that_is_gone_has_deleted_nothing() {
+        let trashed = Trashed::at(Path::new("/media/me/nowhere/a.mp4"), Path::new("/media/me/nowhere/.Trash-1000/files/a.mp4"));
+        assert!(purge(&trashed).is_err(), "it comes back with the disk");
+        assert_eq!((purge(&trashed), restore(&trashed), trashed.is_gone()), (Err(NO_DRIVE.into()), Err(NO_DRIVE.into()), false));
+    }
+
+    #[test]
+    fn a_folder_that_was_made_for_nothing_goes_again() {
+        let scratch = Scratch::new("for nothing");
+        let folder = scratch.0.join("Best");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.mp4"), "a").unwrap();
+        let trashed = trash(&folder.join("a.mp4")).unwrap().unwrap();
+        fs::remove_dir(&folder).unwrap();
+        assert_eq!(purge(&trashed), Ok(()));
+        assert_eq!((restore(&trashed), folder.exists()), (Err("File Not Found".into()), false));
+        // a file has its name now
+        fs::write(&folder, "x").unwrap();
+        assert_eq!(restore(&trashed), Err("Folder Name Taken".into()));
     }
 
     #[test]
