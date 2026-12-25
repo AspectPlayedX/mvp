@@ -55,6 +55,9 @@ pub struct Settings {
     /// fit on the graphics card: much faster, a little softer
     pub fit_fast: bool,
 
+    /// Merge and Vertical Crop keep the audio tracks of a recording apart, rather than making one of what is heard
+    pub separate_tracks: bool,
+
     pub upscale_filter: Scaler,
     /// the shorter side, one of `UPSCALE_LINES`
     pub upscale_lines: u32,
@@ -143,6 +146,7 @@ impl Default for Settings {
             fit_height: None,
             fit_fps: None,
             fit_fast: false,
+            separate_tracks: true,
             upscale_filter: Scaler::Point,
             upscale_lines: 2160,
             upscale_codec: CodecKey::H264,
@@ -238,6 +242,7 @@ impl Settings {
                 "fit_height" => s.fit_height = value.parse().ok().filter(|h| (144..=4320).contains(h) && h % 2 == 0),
                 "fit_fps" => s.fit_fps = value.parse().ok().filter(|f| (1..=240).contains(f)),
                 "fit_fast" => s.fit_fast = flag(s.fit_fast),
+                "separate_tracks" => s.separate_tracks = flag(s.separate_tracks),
                 "upscale_filter" => s.upscale_filter = scaler(value).unwrap_or(s.upscale_filter),
                 "upscale_lines" => s.upscale_lines = value.parse().ok().filter(|n| UPSCALE_LINES.contains(n)).unwrap_or(s.upscale_lines),
                 "upscale_codec" => {
@@ -311,6 +316,7 @@ impl Settings {
             format!("fit_height={}", number(self.fit_height)),
             format!("fit_fps={}", number(self.fit_fps)),
             format!("fit_fast={}", self.fit_fast),
+            format!("separate_tracks={}", self.separate_tracks),
             format!("upscale_filter={}", self.upscale_filter.name().to_lowercase()),
             format!("upscale_lines={}", self.upscale_lines),
             format!("upscale_codec={}", name_of(&CODEC_KEYS, self.upscale_codec)),
@@ -664,6 +670,7 @@ mod tests {
             fit_height: Some(1000),
             fit_fps: Some(45),
             fit_fast: true,
+            separate_tracks: false,
             share_host: Host::Litterbox(Expiry::HalfDay),
             share_fit_first: false,
             catbox_userhash: "abc123".into(),
@@ -708,12 +715,14 @@ mod tests {
 
     #[test]
     fn nonsense_is_left_at_its_default() {
-        let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\n\
+        let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\nseparate_tracks=both\n\
             share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \ntransparency=NaN\nmenu_size=big\nmenu_follows=1\nmenu_icons=none\nstart_size=small\nlarge_latest=\nfolder_size=?\nfolder_color=grey\nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
             upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\nblur_tied=?\nblur_card=one\nsub_size=big\nsub_color=#12\n";
         assert!(Settings::parse(odd) == Settings::default());
         let s = Settings::parse("glass = False\nloop=TRUE\n");
         assert!(!s.glass && s.loop_playback);
+        // 1.0.0 didn't write this one down
+        assert!(s.separate_tracks && !Settings::parse("separate_tracks=false").separate_tracks);
     }
 
     #[test]

@@ -68,23 +68,24 @@ pub(crate) fn audio_arguments(info: &MediaInfo, container: &str) -> Vec<String> 
         return vec!["-an".into()];
     }
     let mut a: Vec<String> = ["-map", "0:a", "-c:a", "copy"].map(String::from).to_vec();
-    let (encoder, kbps) = sound::encoder(container);
     a.extend(sound::louder(info, container, (0.0, f64::INFINITY)));
-    for (i, _) in info.audio.iter().enumerate().filter(|(_, t)| t.as_recorded() && !holds(container, t)) {
+    for (i, track) in info.audio.iter().enumerate().filter(|(_, t)| t.as_recorded() && !holds(container, t)) {
+        let (encoder, kbps) = sound::encoder(container, track.channels);
         a.extend([format!("-c:a:{i}"), encoder.into(), format!("-b:a:{i}"), format!("{kbps}k")]);
         if encoder == "libopus" {
             // it refuses surround sound in the order that AC-3 has it
             a.extend([format!("-filter:a:{i}"), "aformat=channel_layouts=7.1|5.1|stereo|mono".into()]);
         }
     }
+    a.extend(sound::names(&info.audio));
     a
 }
 
 /// Bits per second the audio will take in the output.
 fn audio_rate(info: &MediaInfo, container: &str) -> f64 {
-    let encoded = f64::from(sound::encoder(container).1) * 1000.0;
+    let encoded = |t: &Audio| f64::from(sound::encoder(container, t.channels).1) * 1000.0;
     // shortcut: copied audio whose file states no bitrate (common in mkv) is taken as 128 kb/s; fine for an estimate
-    info.audio.iter().map(|t| if t.as_recorded() && holds(container, t) { t.bitrate.unwrap_or(128_000.0) } else { encoded }).sum()
+    info.audio.iter().map(|t| if t.as_recorded() && holds(container, t) { t.bitrate.unwrap_or(128_000.0) } else { encoded(t) }).sum()
 }
 
 /// Keep 10-bit video at 10 bits where the target codec can hold it. Forcing everything to 8-bit would quietly degrade
@@ -162,7 +163,7 @@ impl<'a> Recipe<'a> {
         a.extend(self.picture(encoder).into_iter().map(OsString::from));
         match heard {
             Some(tracks) => {
-                let (encoder, kbps) = sound::encoder(&container);
+                let (encoder, kbps) = sound::encoder(&container, 2);
                 a.extend(Sound::choose(self.info, tracks, kbps, |t| holds(&container, t)).arguments(0, (0.0, f64::INFINITY), encoder));
             }
             None => a.extend(audio_arguments(self.info, &container).into_iter().map(OsString::from)),

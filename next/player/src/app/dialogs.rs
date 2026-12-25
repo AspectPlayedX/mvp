@@ -394,7 +394,7 @@ impl Player {
     pub(super) fn show_vertical(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
         let open = self.is_open(&path);
         let (moment, tracks) = if open { (self.transport.now().position, self.heard_places()) } else { (MOMENT, Heard::default().places) };
-        let form = VerticalForm::new(path.clone(), moment).hearing(tracks).of(part);
+        let form = VerticalForm::new(path.clone(), moment).hearing(tracks).knowing(known(&self.clip, &self.other, &path)).of(part);
         self.show_about(ctx, Panel::Vertical(Box::new(form), path.clone()), &path);
         self.other.unheard = !open;
     }
@@ -691,11 +691,14 @@ impl Player {
                     self.run_on(ctx, file.clone(), form.part.take(), steps, then);
                 }
             },
-            Panel::FitAll(form, files) => match panels::fit(ui, form, self.others.longest.as_ref(), &mut self.settings, encoders) {
-                None => return false,
-                Some(FitChoice::Fit { target_bytes, prefs, replace }) => self.fit_all(ctx, std::mem::take(files), target_bytes, prefs, replace),
-                Some(_) => {}
-            },
+            Panel::FitAll(form, files) => {
+                form.loses_tracks = self.others.facts.get().is_some_and(|all| all.iter().flatten().any(panels::Facts::has_tracks_to_lose));
+                match panels::fit(ui, form, self.others.longest.as_ref(), &mut self.settings, encoders) {
+                    None => return false,
+                    Some(FitChoice::Fit { target_bytes, prefs, replace }) => self.fit_all(ctx, std::mem::take(files), target_bytes, prefs, replace),
+                    Some(_) => {}
+                }
+            }
             Panel::Share(form, file) => match panels::share(ui, form, known(&self.clip, &self.other, file), &mut self.settings) {
                 None => return false,
                 Some(ShareChoice::Cancel) => {}
@@ -764,7 +767,7 @@ impl Player {
                 Some(VerticalAction::Crop { replace }) => {
                     let range = form.part.as_ref().map(|cut| (cut.start, cut.end));
                     let part = Part { source: file.clone(), range, heard: form.tracks.clone(), levels: Vec::new() };
-                    let step = Step::Vertical { part, at: form.at, target: form.target(), hardware: self.settings.hardware };
+                    let step = Step::Vertical { part, apart: self.settings.separate_tracks, at: form.at, target: form.target(), hardware: self.settings.hardware };
                     let (steps, then) = in_place(replace, file, step, Then::Vertical);
                     self.run(ctx, None, steps, then);
                 }
@@ -780,7 +783,7 @@ impl Player {
                 Some(MergeAction::Cancel) => {}
                 Some(MergeAction::Merge) => {
                     let parts = form.pieces().into_iter().map(|piece| self.part_of(piece)).collect();
-                    let step = Step::Merge { parts, target: form.target(), hardware: self.settings.hardware };
+                    let step = Step::Merge { parts, apart: self.settings.separate_tracks, target: form.target(), hardware: self.settings.hardware };
                     self.run(ctx, None, vec![step], Then::Merge);
                     if form.collected {
                         self.pieces.clear();

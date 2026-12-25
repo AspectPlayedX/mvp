@@ -934,7 +934,7 @@ fn parts_follow_each_other_to_the_frame() {
     let last = room.make("last.mkv", &[&numbered("30", 4), "sine=frequency=2000:sample_rate=44100:duration=4"], &[&h264("30")[..], &["-c:a", "libopus"]].concat());
     let part = |source: &Path, range, heard: &[usize]| Part { source: source.to_path_buf(), range, heard: heard.to_vec(), levels: vec![] };
     let parts = vec![part(&first, Some((1.5, 2.5)), &[0, 1]), part(&tall, None, &[]), part(&last, Some((0.5, 1.5)), &[0]), part(&first, None, &[1])];
-    let options = MergeOptions { parts, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
+    let options = MergeOptions { parts, apart: false, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
     let mut told = Vec::new();
     let made = merge(&room.tools, &options, &Canceller::default(), &mut |share| told.push(share)).unwrap();
     assert!((made.duration - 7.0).abs() < 0.06, "{}", made.duration);
@@ -975,7 +975,7 @@ fn an_upright_piece_is_cut_where_it_was_put() {
     let source = room.make("flag.mp4", &[flag, "sine=frequency=440:sample_rate=48000:duration=2"], &[&h264("30")[..], &["-c:a", "aac"]].concat());
     let colour = |at: f64| {
         let part = Part { source: source.clone(), range: Some((0.5, 1.5)), heard: vec![0], levels: vec![] };
-        let options = VerticalOptions { part, at, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
+        let options = VerticalOptions { part, apart: true, at, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
         let made = vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
         let video = made.video.as_ref().unwrap();
         assert_eq!((video.width, video.height, video.fps, made.audio.len()), (1080, 1920, 30.0, 1));
@@ -986,8 +986,233 @@ fn an_upright_piece_is_cut_where_it_was_put() {
     };
     assert_eq!([colour(0.0), colour(0.5), colour(1.0)], [0, 1, 2]);
     let tall = room.make("tall.mp4", &["testsrc2=s=180x320:r=15:d=1"], &h264("30"));
-    let options = VerticalOptions { part: Part { source: tall, ..Part::default() }, at: 0.5, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
+    let options = VerticalOptions { part: Part { source: tall, ..Part::default() }, apart: true, at: 0.5, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
     assert_eq!(vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap_err(), "Already Vertical");
+}
+
+/// Moving pictures with their numbers, and tracks of these names and sounds.
+fn recording(room: &Room, name: &str, seconds: u32, tracks: &[(&str, &str)]) -> PathBuf {
+    let picture = numbered("30", seconds);
+    let inputs: Vec<&str> = [picture.as_str()].into_iter().chain(tracks.iter().map(|(_, sound)| *sound)).collect();
+    let names: Vec<String> = tracks.iter().enumerate().flat_map(|(i, (name, _))| [format!("-metadata:s:a:{i}"), format!("title={name}")]).collect();
+    room.make(name, &inputs, &h264("30").into_iter().chain(["-b:a", "128k"]).chain(names.iter().map(String::as_str)).collect::<Vec<_>>())
+}
+
+const GAME: &str = "sine=440:d=4:r=48000,volume=4";
+const MIC: &str = "sine=1000:d=4:r=48000,volume=4";
+
+/// Which of the two tones is heard in so much of a track, from here to there in seconds.
+fn tones(sound: &[f32], from: f32, to: f32) -> [bool; 2] {
+    let some = &sound[(from * 48_000.0) as usize..(to * 48_000.0) as usize];
+    [440.0, 1000.0].map(|hertz| {
+        let loud = tone(some, hertz);
+        assert!(!(0.004..0.1).contains(&loud), "{hertz} at {from}..{to} is neither there nor gone: {loud}");
+        loud > 0.1
+    })
+}
+
+fn titles(info: &MediaInfo) -> Vec<&str> {
+    info.audio.iter().map(|track| track.title.as_str()).collect()
+}
+
+/// What tracks of these names are called in an mp4: ffmpeg 6 writes them there but doesn't read them.
+fn in_mp4<'a>(room: &Room, names: [&'a str; 2]) -> [&'a str; 2] {
+    let trial = room.make("trial.mp4", &["sine=d=0.1"], &["-c:a", "aac", "-metadata:s:a:0", "title=Game"]);
+    if titles(&room.probe(&trial)) == ["Game"] { names } else { ["", ""] }
+}
+
+const BOTH: [bool; 2] = [true, true];
+const ONLY_GAME: [bool; 2] = [true, false];
+const ONLY_MIC: [bool; 2] = [false, true];
+const NEITHER: [bool; 2] = [false, false];
+
+/// The same clip with this track of it beginning so much later.
+fn late(room: &Room, source: &Path, name: &str, track: usize, by: &str) -> PathBuf {
+    let target = room.folder.join(name);
+    let mut ffmpeg = room.ffmpeg();
+    ffmpeg.arg("-i").arg(source).args(["-itsoffset", by, "-i"]).arg(source).args(["-map", "0:v"]);
+    for i in 0..2 {
+        ffmpeg.args(["-map", &format!("{}:a:{i}", usize::from(i == track))]);
+    }
+    let names = ["-metadata:s:a:0", "title=Game", "-metadata:s:a:1", "title=Mic", "-t", "4", "-c", "copy"];
+    assert!(ffmpeg.args(names).arg(&target).status().unwrap().success());
+    target
+}
+
+#[test]
+fn merged_recordings_keep_their_tracks_apart() {
+    let Some(room) = Room::new("apart") else { return };
+    let names = in_mp4(&room, ["Game", "Mic"]);
+    let both = recording(&room, "both.mp4", 4, &[("Game", GAME), ("Mic", MIC)]);
+    let one = recording(&room, "one.mkv", 2, &[("Game", "sine=440:d=2:r=44100,volume=4")]);
+    // the microphone comes 1.5 seconds late
+    let late = late(&room, &both, "late.mp4", 1, "1.5");
+    // the last one's microphone is over long before the picture
+    let short = recording(&room, "short.mp4", 2, &[("Game", "sine=440:d=2:r=48000,volume=4"), ("Mic", "sine=1000:d=0.5:r=48000,volume=4")]);
+    let part = |source: &Path, range, heard: &[usize]| Part { source: source.to_path_buf(), range, heard: heard.to_vec(), levels: vec![] };
+    // what isn't heard stays as well
+    let parts = vec![part(&both, Some((0.5, 1.5)), &[0]), part(&one, None, &[0]), part(&late, None, &[0, 1]), part(&late, Some((0.2, 1.2)), &[0, 1]), part(&short, None, &[1])];
+    let options = MergeOptions { parts, apart: true, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
+    let made = merge(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+    assert_eq!(titles(&made), names);
+    let numbers = room.numbers(&made.path);
+    assert_eq!(numbers, (15..45).chain(0..60).chain(0..120).chain(6..36).chain(0..60).collect::<Vec<_>>());
+    let (game, mic) = (room.sound(&made.path, 0), room.sound(&made.path, 1));
+    for sound in [&game, &mic] {
+        // the last packet of AAC is as long as every other one
+        assert!((480_000..480_000 + 1024).contains(&sound.len()), "{} samples", sound.len());
+    }
+    // up to a fiftieth of a second at every seam: 1, 3, 7 and 8 seconds in
+    for (from, to, its_game, its_mic) in [
+        (0.02, 0.98, ONLY_GAME, ONLY_MIC),
+        (1.02, 2.98, ONLY_GAME, NEITHER),
+        (3.02, 4.48, ONLY_GAME, NEITHER),
+        (4.52, 6.98, ONLY_GAME, ONLY_MIC),
+        (7.02, 7.98, ONLY_GAME, NEITHER),
+        (8.02, 8.48, ONLY_GAME, ONLY_MIC),
+        (8.52, 9.98, ONLY_GAME, NEITHER),
+    ] {
+        assert_eq!((tones(&game, from, to), tones(&mic, from, to)), (its_game, its_mic), "{from}..{to}");
+    }
+
+    // one track with what is heard, if that is wanted
+    let mixed = merge(&room.tools, &MergeOptions { apart: false, ..options.clone() }, &Canceller::default(), &mut |_| {}).unwrap();
+    let sound = room.sound(&mixed.path, 0);
+    assert_eq!(titles(&mixed), [""]);
+    assert_eq!([tones(&sound, 0.1, 0.9), tones(&sound, 4.6, 6.9), tones(&sound, 8.1, 8.4), tones(&sound, 8.6, 9.9)], [ONLY_GAME, BOTH, ONLY_MIC, NEITHER]);
+    // and none where nothing is
+    let parts = options.parts.iter().map(|part| Part { heard: vec![], ..part.clone() }).collect();
+    assert!(merge(&room.tools, &MergeOptions { parts, ..options }, &Canceller::default(), &mut |_| {}).unwrap().audio.is_empty());
+}
+
+#[test]
+fn names_levels_and_flags_go_along_when_clips_are_merged() {
+    let Some(room) = Room::new("lined-up") else { return };
+    let names = in_mp4(&room, ["Game", "Mic"]);
+    let first = recording(&room, "first.mkv", 4, &[("Game", GAME), ("Mic", MIC)]);
+    let other = recording(&room, "other.mkv", 4, &[("Mic", MIC), ("Game", GAME)]);
+    let part = |source: &Path, levels: &[f32]| Part { source: source.to_path_buf(), range: Some((1.0, 2.0)), heard: vec![0, 1], levels: levels.to_vec() };
+    let all = |parts: Vec<Part>| {
+        let options = MergeOptions { parts, apart: true, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
+        merge(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap()
+    };
+    // the names are the same, the order isn't
+    let made = all(vec![part(&first, &[1.0, 0.5]), part(&other, &[0.0, 1.0])]);
+    assert_eq!((titles(&made), made.audio.iter().map(|track| track.default).collect::<Vec<_>>()), (names.to_vec(), vec![true, false]));
+    let (game, mic) = (room.sound(&made.path, 0), room.sound(&made.path, 1));
+    assert_eq!((tones(&game, 0.02, 1.98), tones(&mic, 0.02, 0.98), tones(&mic, 1.02, 1.98)), (ONLY_GAME, ONLY_MIC, NEITHER));
+    let loud = |sound: &[f32], hertz| tone(&sound[9_600..38_400], hertz);
+    assert!((loud(&mic, 1000.0) / loud(&game, 440.0) - 0.5).abs() < 0.05, "{} {}", loud(&mic, 1000.0), loud(&game, 440.0));
+
+    // other names: by their places then
+    let named = recording(&room, "named.mkv", 4, &[("Voice", MIC), ("Desktop", GAME)]);
+    let made = all(vec![part(&first, &[]), part(&named, &[])]);
+    assert_eq!((titles(&made), tones(&room.sound(&made.path, 0), 1.02, 1.98)), (names.to_vec(), ONLY_MIC));
+}
+
+/// Recorders make clips with a track for everyone who has spoken, and a command for ffmpeg can only be so long.
+#[test]
+fn many_clips_with_many_tracks_become_one() {
+    let Some(room) = Room::new("many") else { return };
+    let picture = "testsrc2=s=64x36:r=30:d=1";
+    let tone = |i: usize| format!("sine={}:d=1:r=48000,volume=4", 300 + 100 * i);
+    let sounds: Vec<String> = (0..8).map(tone).collect();
+    let inputs: Vec<&str> = [picture].into_iter().chain(sounds.iter().map(String::as_str)).collect();
+    let source = room.make("a clip with everyone on a track of their own.mp4", &inputs, &h264("30"));
+    let parts = vec![Part { source, range: Some((0.2, 0.4)), heard: vec![0], levels: vec![] }; 24];
+    let options = MergeOptions { parts, apart: true, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
+    let made = merge(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+    assert_eq!((made.audio.len(), (made.duration * 10.0).round()), (8, 48.0));
+    for i in [0, 3, 7] {
+        let sound = room.sound(&made.path, i);
+        let [own, next] = [i, i ^ 1].map(|n| self::tone(&sound[4_800..220_800], 300.0 + 100.0 * n as f32));
+        assert!(own > 0.1 && next < 0.01, "{i}: {own} {next}");
+    }
+}
+
+#[test]
+fn an_upright_recording_keeps_its_tracks_apart() {
+    let Some(room) = Room::new("upright-tracks") else { return };
+    let names = in_mp4(&room, ["Game", "Mic"]);
+    // each beeps by itself: 2.5 and 3 seconds in
+    let beep = |hertz: u32, at: f32| format!("aevalsrc='if(between(t,{at},{at}+0.2),0.5*sin(2*PI*{hertz}*t),0)':d=4:s=48000");
+    let both = recording(&room, "both.mp4", 4, &[("Game", &beep(440, 2.5)), ("Mic", &beep(1000, 3.0))]);
+    let mkv = recording(&room, "both.mkv", 4, &[("Game", &beep(440, 2.5)), ("Mic", &beep(1000, 3.0))]);
+    let late = late(&room, &both, "late.mp4", 1, "0.5");
+    let crop = |source: &Path, range, heard: &[usize], levels: &[f32]| {
+        let part = Part { source: source.to_path_buf(), range, heard: heard.to_vec(), levels: levels.to_vec() };
+        let options = VerticalOptions { part, apart: true, at: 0.5, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
+        vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap()
+    };
+    // what a track is made of, packet by packet
+    let packets = |file: &Path, track: usize| room.ffmpeg().arg("-i").arg(file).args(["-map", &format!("0:a:{track}"), "-c", "copy", "-f", "adts", "-"]).output().unwrap().stdout;
+    type Case<'a> = (&'a str, &'a Path, Option<(f64, f64)>, &'a [f32], [f64; 2], [bool; 2]);
+    let cases: [Case; 6] = [
+        ("as it is", &both, None, &[], [2.5, 3.0], [true, true]),
+        ("from Matroska", &mkv, None, &[], [2.5, 3.0], [true, true]),
+        ("one of them quieter", &both, None, &[1.0, 0.5], [2.5, 3.0], [true, false]),
+        ("one of them louder", &both, None, &[1.5, 1.0], [2.5, 3.0], [false, true]),
+        ("one of them late", &late, None, &[], [2.5, 3.5], [true, false]),
+        ("a part of it", &both, Some((1.1, 3.8)), &[], [1.4, 1.9], [false, false]),
+    ];
+    for (name, source, range, levels, at, copied) in cases {
+        let made = crop(source, range, &[0], levels);
+        let length = range.map_or(4.0, |(from, to)| to - from);
+        assert_eq!((titles(&made), made.audio[0].default, made.audio[1].default), (names.to_vec(), true, false), "{name}");
+        for track in 0..2 {
+            let sound = room.sound(&made.path, track);
+            let begins = sound.iter().position(|s| s.abs() > 0.1).unwrap() as f64 / 48_000.0;
+            assert!((begins - at[track]).abs() < 0.003, "{name}: track {track} beeps at {begins}");
+            assert!((sound.len() as f64 / 48_000.0 - length).abs() < 0.03, "{name}: {} samples", sound.len());
+            let other = tone(&sound, [1000.0, 440.0][track]);
+            assert!(other < 0.001, "{name}: the other one is on track {track} as well, {other}");
+            assert_eq!(packets(&made.path, track) == packets(source, track), copied[track], "{name}: track {track}");
+        }
+    }
+    // a silent one stays there, and without anything to hear there is no sound
+    let made = crop(&both, None, &[0], &[1.0, 0.0]);
+    assert!(made.audio.len() == 2 && room.sound(&made.path, 1).iter().all(|s| s.abs() < 0.001));
+    assert!(crop(&both, None, &[], &[]).audio.is_empty());
+
+    // a film's are translations: only the one that is heard goes in
+    let languages = ["-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=deu"];
+    let film = room.make("film.mkv", &[&numbered("30", 4), GAME, MIC], &[&h264("30")[..], &languages].concat());
+    let made = crop(&film, None, &[1], &[]);
+    assert_eq!((made.audio.len(), tones(&room.sound(&made.path, 0), 0.1, 3.9)), (1, ONLY_MIC));
+}
+
+/// Whatever takes the place of a clip has all of its tracks, and they are called what they were.
+#[test]
+fn tracks_keep_their_names_in_whatever_is_made() {
+    let Some(room) = Room::new("track-names") else { return };
+    let names = in_mp4(&room, ["Game", "Mic = me"]);
+    let source = recording(&room, "clip.mp4", 4, &[("Game", GAME), ("Mic = me", MIC)]);
+    let recording = room.folder.join("clip.mkv");
+    assert!(room.ffmpeg().arg("-i").arg(&source).args(["-map", "0", "-c", "copy", "-metadata:s:a:0", "title=Game", "-metadata:s:a:1", "title=Mic = me"]).arg(&recording).status().unwrap().success());
+    // out of an mp4 that ffmpeg doesn't read the names of they can't go anywhere
+    let check = |from: &Path, made: &MediaInfo, what: &str| {
+        let all = [from, &made.path].iter().all(|file| file.extension().is_some_and(|ext| ext != "mp4"));
+        assert_eq!(titles(made), if all { ["Game", "Mic = me"] } else { names }, "{what}");
+        let [game, mic] = [0, 1].map(|track| tones(&room.sound(&made.path, track), 0.2, 1.2));
+        assert_eq!([game, mic], [ONLY_GAME, ONLY_MIC], "{what}");
+    };
+    for source in [&source, &recording] {
+        for codec in [CodecKey::H264, CodecKey::Vp9] {
+            check(source, &room.converted(source, codec, None).unwrap(), "re-encoded");
+        }
+        check(source, &upscale(&room.tools, &larger(source, Scaler::Point, CodecKey::H264), &Canceller::default(), &mut |_| {}).unwrap(), "upscaled");
+        for (target, exact) in [("cut.mp4", true), ("cut.mp4", false), ("cut.mkv", true)] {
+            check(source, &room.probe(&room.cut(source, target, (1.1, 3.0), exact).unwrap()), "cut");
+        }
+        if let Some(engine) = engine() {
+            for custom_ffmpeg in ["", "-c:v libx264 -c:a copy"] {
+                let config = BlurConfig { advanced: true, custom_ffmpeg: custom_ffmpeg.into(), ..BlurConfig::default() };
+                check(source, &blur(&room.tools, &engine, &blurry(source, config), &Canceller::default(), &mut |_| {}).unwrap(), "blurred");
+            }
+            let silent = BlurConfig { advanced: true, custom_ffmpeg: "-c:v libx264 -an".into(), ..BlurConfig::default() };
+            assert!(blur(&room.tools, &engine, &blurry(source, silent), &Canceller::default(), &mut |_| {}).unwrap().audio.is_empty());
+        }
+    }
 }
 
 #[test]

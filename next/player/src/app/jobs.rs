@@ -1736,7 +1736,7 @@ mod tests {
     }
 
     fn merge(parts: Vec<Part>) -> Errand {
-        errand(None, Step::Merge { parts, target: "merged.mp4".into(), hardware: false }, Then::Merge)
+        errand(None, Step::Merge { parts, apart: true, target: "merged.mp4".into(), hardware: false }, Then::Merge)
     }
 
     /// `made` for these.

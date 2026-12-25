@@ -15,7 +15,7 @@ use crate::frame::{shrunk, Picture};
 use crate::job::{run_job, run_picturing, spawn, Canceller, CANCELLED, QUIET, REPORT, REPORT_ASIDE};
 use crate::names::{extended, sweep, unique_path, Kind, Work};
 use crate::probe::{accept, probe, Audio, MediaInfo, Video};
-use crate::sound::changed;
+use crate::sound::{changed, names};
 
 /// Everything Blur can be told, under its own names. The defaults are its own as well.
 #[derive(Clone, Debug, PartialEq)]
@@ -961,7 +961,7 @@ pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &
 
     let mut render = |gpu: bool| {
         let mut encode = worker(ffmpeg);
-        encode.args(QUIET).args(["-i", "-", "-fflags", "+genpts"]).args(info.whole()).arg("-i").arg(&info.path).args(["-map", "0:v", "-map", "1:a?"]);
+        encode.args(QUIET).args(["-i", "-", "-fflags", "+genpts"]).args(info.whole()).arg("-i").arg(&info.path).args(["-map", "0:v", "-map", "1:a?"]).args(names(&info.audio));
         let filters = after(video);
         if !filters.is_empty() {
             encode.args(["-vf", &filters.join(",")]);

@@ -71,10 +71,10 @@ pub enum Step {
     Blur { config: Box<BlurConfig>, rife_card: Option<i32> },
     /// A larger picture, in a new file beside the original. `shader` is for `Scaler::Fsrcnnx`.
     Upscale { scaler: Scaler, lines: u32, codec: CodecKey, hardware: bool, shader: Option<PathBuf> },
-    /// Several clips, or stretches of them, one after another in one video.
-    Merge { parts: Vec<Part>, target: PathBuf, hardware: bool },
+    /// Several clips, or stretches of them, one after another in one video. `apart`: see `MergeOptions`.
+    Merge { parts: Vec<Part>, apart: bool, target: PathBuf, hardware: bool },
     /// An upright video of a piece of the picture. `at`: where that is, 0-1.
-    Vertical { part: Part, at: f64, target: PathBuf, hardware: bool },
+    Vertical { part: Part, apart: bool, at: f64, target: PathBuf, hardware: bool },
     Upload { host: Host, userhash: Option<String> },
     /// The original goes to the Recycle Bin, and what the step before has made next to it gets its name. A clip that fits
     /// already stays where it is. `part`: see `Swap`.
@@ -343,19 +343,19 @@ impl Job<'_> {
                     let to_be_sent = matches!(steps.peek(), Some(Step::Upload { .. }));
                     self.fit(target_bytes, prefs, heard, to_be_sent)?;
                 }
-                Step::Merge { parts, target, hardware } => {
+                Step::Merge { parts, apart, target, hardware } => {
                     self.begin("Merging", file_name(&target))?;
                     let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
                     self.loud = parts.first().map(|part| part.levels.clone()).unwrap_or_default();
-                    let options = MergeOptions { parts, target, hardware, encoders };
+                    let options = MergeOptions { parts, apart, target, hardware, encoders };
                     let made = recoder::merge(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
                     self.finish(Made::of(made, &self.loud));
                 }
-                Step::Vertical { part, at, target, hardware } => {
+                Step::Vertical { part, apart, at, target, hardware } => {
                     self.begin("Cropping", file_name(&target))?;
                     let encoders = if hardware { self.usable_encoders()? } else { Vec::new() };
                     self.loud.clone_from(&part.levels);
-                    let options = VerticalOptions { part, at, target, hardware, encoders };
+                    let options = VerticalOptions { part, apart, at, target, hardware, encoders };
                     let made = recoder::vertical(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
                     self.finish(Made::of(made, &self.loud));
                 }
@@ -964,15 +964,19 @@ mod tests {
     fn clips_become_one_and_pieces_upright() {
         let Some(room) = Room::new("merge") else { return };
         let part = |range| Part { source: room.clip.clone(), range, heard: vec![0], levels: vec![0.5, 1.0] };
-        let merge = Step::Merge { parts: vec![part(None), part(Some((0.5, 1.5)))], target: room.folder.join("both.mp4"), hardware: false };
-        let heard = room.run(WORLD, vec![merge], &Canceller::default(), |_| {});
-        assert_eq!(heard.said, ["Merging: both.mp4", "made both.mp4", "finished"]);
-        assert!((heard.made[0].length - 4.0).abs() < 0.1, "{:?}", heard.made[0]);
-        let crop = Step::Vertical { part: part(Some((1.0, 2.0))), at: 0.5, target: room.folder.join("tall.mp4"), hardware: false };
-        let heard = room.run(WORLD, vec![crop], &Canceller::default(), |_| {});
-        assert_eq!(heard.said, ["Cropping: tall.mp4", "made tall.mp4", "finished"]);
-        assert_eq!((heard.made[0].width, heard.made[0].height), (1080, 1920));
-        assert_eq!(heard.made[0].levels, [1.0], "of two tracks it has one");
+        for (apart, levels) in [(true, vec![0.5, 1.0]), (false, vec![1.0])] {
+            let merge = Step::Merge { parts: vec![part(None), part(Some((0.5, 1.5)))], apart, target: room.folder.join("both.mp4"), hardware: false };
+            let heard = room.run(WORLD, vec![merge], &Canceller::default(), |_| {});
+            let made = &heard.made[0];
+            assert_eq!(heard.said, ["Merging: both.mp4".into(), format!("made {}", file_name(&made.file)), "finished".into()]);
+            assert!((made.length - 4.0).abs() < 0.1, "{made:?}");
+            assert_eq!((&made.levels, recoder::probe(&room.tools, &made.file).unwrap().audio.len()), (&levels, levels.len()), "a level for each track it has");
+            let crop = Step::Vertical { part: part(Some((1.0, 2.0))), apart, at: 0.5, target: room.folder.join("tall.mp4"), hardware: false };
+            let heard = room.run(WORLD, vec![crop], &Canceller::default(), |_| {});
+            let made = &heard.made[0];
+            assert_eq!(heard.said, ["Cropping: tall.mp4".into(), format!("made {}", file_name(&made.file)), "finished".into()]);
+            assert_eq!((made.width, made.height, &made.levels), (1080, 1920, &levels));
+        }
     }
 
     #[test]
@@ -1164,7 +1168,7 @@ mod tests {
         let Some(room) = Room::new("at-once") else { return };
         let upscale = || Step::Upscale { scaler: recoder::Scaler::Point, lines: 720, codec: CodecKey::H264, hardware: false, shader: None };
         let part = Part { source: room.clip.clone(), range: None, heard: vec![0], levels: Vec::new() };
-        let crop = Step::Vertical { part, at: 0.5, target: room.folder.join("clip - Vertical.mp4"), hardware: false };
+        let crop = Step::Vertical { part, apart: true, at: 0.5, target: room.folder.join("clip - Vertical.mp4"), hardware: false };
         let replace = || Step::Replace { original: room.clip.clone(), part: false };
         let original = fs::read(&room.clip).unwrap();
         for (step, size) in [(upscale(), (1280, 720)), (fit(1_000_000), (640, 360)), (crop, (1080, 1920))] {

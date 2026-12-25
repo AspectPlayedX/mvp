@@ -19,8 +19,8 @@ use crate::frames::{frames_around, keyframes_near, Frames, Keyframes, Stretch, G
 use crate::job::{run_job, Canceller, CANCELLED, QUIET, REPORT};
 use crate::mp4;
 use crate::names::{extended, same_path, sweep, unique_path, Kind, Work};
-use crate::probe::{accept, keeps_subtitles, probe, Audio, MediaInfo, Video};
-use crate::sound::{self, Sound};
+use crate::probe::{accept, keeps_subtitles, probe, MediaInfo, Video};
+use crate::sound::{self, names, Sound};
 
 /// The output format offered on the export page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,12 +197,6 @@ fn output(info: &MediaInfo, target: &Path) -> Vec<OsString> {
     a
 }
 
-/// The names of audio tracks. mp4 calls them "name" when read and "title" when written, so they don't come over alone.
-fn names(tracks: &[Audio]) -> Vec<OsString> {
-    let named = tracks.iter().enumerate().filter(|(_, t)| !t.title.is_empty());
-    named.flat_map(|(i, t)| [format!("-metadata:s:a:{i}"), format!("title={}", t.title)]).map(OsString::from).collect()
-}
-
 /// What a copy keeps of its source.
 pub(crate) enum Keep<'a> {
     /// every track the format holds
@@ -258,7 +252,7 @@ fn copy_arguments(info: &MediaInfo, target: &Path, plan: &Plan, keep: &Keep) -> 
         a.extend(os(&["-map_chapters", "-1"]));
     }
     if !matches!(keep, Keep::Heard(_)) {
-        a.extend(names(&info.audio));
+        a.extend(names(&info.audio).into_iter().map(OsString::from));
     }
     a.extend(output(info, target));
     a
@@ -370,7 +364,7 @@ fn join_arguments(info: &MediaInfo, video: &Video, target: &Path, list: &Path, p
         // only a label here; else the first part's goes in, which for a single frame is a guess
         a.extend(os(&["-r:v", &video.rate]));
     }
-    a.extend(names(&info.audio));
+    a.extend(names(&info.audio).into_iter().map(OsString::from));
     a.extend(output(info, target));
     a
 }

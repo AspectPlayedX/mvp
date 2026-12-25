@@ -80,6 +80,8 @@ pub struct Audio {
     pub bitrate: Option<f64>,
     /// seconds, when the file says
     pub(crate) length: Option<f64>,
+    /// when it begins, by the file's own clock
+    pub(crate) start: Option<f64>,
     /// How loud it is to be in whatever is made of the file: 1 is as recorded, 0 is silence. Not in the file, but set by
     /// `MediaInfo::at_levels`.
     pub(crate) level: f32,
@@ -87,7 +89,7 @@ pub struct Audio {
 
 impl Default for Audio {
     fn default() -> Audio {
-        Audio { codec: String::new(), title: String::new(), language: String::new(), default: false, original: false, channels: 0, bitrate: None, length: None, level: 1.0 }
+        Audio { codec: String::new(), title: String::new(), language: String::new(), default: false, original: false, channels: 0, bitrate: None, length: None, start: None, level: 1.0 }
     }
 }
 
@@ -164,6 +166,12 @@ impl MediaInfo {
         Tracks { video: usize::from(self.video.is_some()), audio: self.audio.len(), subtitle: self.subtitles, other: self.others }
     }
 
+    /// Whether its audio tracks are parts, the game, the microphone, everyone's voice, that recorders keep apart. A film's are
+    /// translations and say in which language.
+    pub fn is_recording(&self) -> bool {
+        self.audio.len() > 1 && self.audio.iter().all(|track| track.language.is_empty())
+    }
+
     /// e.g. "h264, 312.4 MB"
     pub fn describe(&self) -> String {
         let codec = self.video.as_ref().map(|v| v.codec.as_str()).or(self.audio.first().map(|a| a.codec.as_str()));
@@ -238,7 +246,7 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, String> {
 /// The same for a file that may have to be let go of before that.
 pub fn probe_until(tools: &Tools, path: &Path, cancel: &Canceller) -> Result<MediaInfo, String> {
     let entries = "format=format_name,start_time,duration:\
-        stream=codec_type,codec_name,codec_tag_string,width,height,sample_aspect_ratio,pix_fmt,time_base,r_frame_rate,avg_frame_rate,duration,bit_rate,channels,has_b_frames,\
+        stream=codec_type,codec_name,codec_tag_string,width,height,sample_aspect_ratio,pix_fmt,time_base,r_frame_rate,avg_frame_rate,start_time,duration,bit_rate,channels,has_b_frames,\
         color_range,color_space,color_transfer,color_primaries:\
         stream_tags=title,name,language,BPS,DURATION:stream_disposition=attached_pic,default,original:stream_side_data=rotation";
     let ffprobe = tools.ffprobe()?;
@@ -343,6 +351,7 @@ fn add_stream(info: &mut MediaInfo, fields: &HashMap<&str, &str>) {
             channels: number(fields, "channels").unwrap_or(0.0) as u32,
             bitrate: number(fields, "bit_rate").or(number(fields, "TAG:BPS")),
             length: length(fields),
+            start: number(fields, "start_time"),
             ..Audio::default()
         }),
         Some("subtitle") => info.subtitles += 1,
@@ -426,6 +435,7 @@ codec_type=audio
 codec_tag_string=mp4a
 channels=2
 r_frame_rate=0/0
+start_time=1.378000
 bit_rate=146327
 TAG:name=Game
 [/STREAM]
@@ -469,12 +479,22 @@ duration=12.500000
         assert_eq!(video.colour.flags().join(" "), "-color_trc smpte2084 -colorspace bt2020nc -color_range tv");
         let names: Vec<_> = info.audio.iter().map(|a| (a.codec.as_str(), a.title.as_str(), a.language.as_str(), a.channels, a.bitrate)).collect();
         assert_eq!(names, [("aac", "Game", "", 2, Some(146327.0)), ("opus", "Mic = me", "eng", 1, None)]);
+        assert_eq!([info.audio[0].start, info.audio[1].start], [Some(1.378), None]);
         assert_eq!(info.tracks(), Tracks { video: 1, audio: 2, subtitle: 1, other: 1 });
         assert_eq!((info.tracks().total(), info.tracks().kept(".mp4"), info.tracks().kept(".mkv")), (5, 3, 4));
         assert_eq!(info.indexed_length(), Some(12.4));
         assert_eq!(MediaInfo { video: None, ..info.clone() }.indexed_length(), Some(62.5));
         // a recording of television has no index, only a guess
         assert_eq!(MediaInfo { format: "mpegts".into(), ..info }.indexed_length(), None);
+    }
+
+    #[test]
+    fn parts_of_a_recording_have_no_language() {
+        let of = |languages: &[&str]| {
+            let audio = languages.iter().map(|language| Audio { language: (*language).into(), ..Audio::default() }).collect();
+            MediaInfo { audio, ..MediaInfo::default() }.is_recording()
+        };
+        assert_eq!([of(&["", "", ""]), of(&["eng", "deu"]), of(&["eng", ""]), of(&[""]), of(&[])], [true, false, false, false, false]);
     }
 
     fn picture(lines: &str) -> Video {

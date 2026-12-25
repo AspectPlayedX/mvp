@@ -49,8 +49,8 @@ struct Taste {
     /// Recorders whose first track turned out to be a mix of the others, or not, by the names of their tracks: the next
     /// clip is then right from its first moment.
     mixes: HashMap<String, bool>,
-    /// to be heard once more, as a clip is opened again
-    again: Option<Vec<i64>>,
+    /// to be heard once more, as a clip is opened again, and how many audio tracks that has
+    again: Option<(Vec<i64>, usize)>,
     /// clips, as `folder::spelled` has them, with tracks that have been made louder or quieter: how loud each is, 1 being as it was
     /// recorded
     levels: HashMap<String, Vec<f32>>,
@@ -112,9 +112,10 @@ impl Hearing {
         self.lock().together = on;
     }
 
-    /// The clip that is opened next is the one that is open: what is heard of it stays.
-    pub fn keep(&self, heard: Vec<i64>) {
-        self.lock().again = Some(heard);
+    /// The clip that is opened next is the one that is open: what is heard of it stays. `count`: as many audio tracks as it has.
+    /// With more or fewer it has been made anew, and those numbers may be of others.
+    pub fn keep(&self, heard: Vec<i64>, count: usize) {
+        self.lock().again = Some((heard, count));
     }
 
     /// It is another clip after all.
@@ -227,8 +228,8 @@ impl Hearing {
         Box::new(move |file, tracks| {
             let mut taste = taste.lock();
             let audio = audio(tracks);
-            let known = |again: &Vec<i64>| again.iter().all(|id| audio.iter().any(|t| t.id == *id));
-            let mut heard = taste.again.take().filter(known).unwrap_or_else(|| taste.wanted(file, &audio));
+            let known = |(again, count): &(Vec<i64>, usize)| *count == audio.len() && again.iter().all(|id| audio.iter().any(|t| t.id == *id));
+            let mut heard = taste.again.take().filter(known).map_or_else(|| taste.wanted(file, &audio), |(again, _)| again);
             let levels = taste.levels.get(&spelled(file)).map(Vec::as_slice).unwrap_or_default();
             if heard.is_empty() && levels.first().is_some_and(|level| *level != 1.0) {
                 // left to itself, mpv would play it as it was recorded
@@ -582,12 +583,15 @@ mod tests {
     fn a_clip_opened_again_sounds_as_before() {
         let hearing = Hearing::new(true);
         let (clip, file) = (recording(&["Game", "Mic"]), Path::new("a.mp4"));
-        hearing.keep(vec![2]);
+        hearing.keep(vec![2], 2);
         let choose = hearing.choose();
         assert_eq!(choose(file, &clip).heard, [(2, 1.0)]);
         assert_eq!(choose(file, &clip).heard, [(1, 1.0), (2, 1.0)], "only that once");
-        hearing.keep(vec![7]);
+        hearing.keep(vec![7], 2);
         assert_eq!(choose(file, &clip).heard, [(1, 1.0), (2, 1.0)], "not in a clip without that track");
+        // what it was merged into has a microphone as well
+        hearing.keep(vec![1], 1);
+        assert_eq!(choose(file, &clip).heard, [(1, 1.0), (2, 1.0)], "not in one with more of them");
     }
 
     #[test]

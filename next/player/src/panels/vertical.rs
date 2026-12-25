@@ -15,8 +15,10 @@ pub struct VerticalForm {
     pub source: PathBuf,
     /// only this much of it
     pub part: Option<CutOptions>,
-    /// the audio tracks that go in, counted from 0
+    /// the audio tracks that are heard, counted from 0
     pub tracks: Vec<usize>,
+    /// it has several that can be kept apart
+    recording: bool,
     /// where the frame is: 0 at the left or the top, 1 at the other end
     pub at: f64,
     /// where the pointer has hold of it, from its middle
@@ -29,7 +31,7 @@ pub struct VerticalForm {
 
 impl VerticalForm {
     pub fn new(source: PathBuf, moment: f64) -> Self {
-        VerticalForm { source, part: None, tracks: vec![0], at: 0.5, held: None, moment, replace: false }
+        VerticalForm { source, part: None, tracks: vec![0], recording: false, at: 0.5, held: None, moment, replace: false }
     }
 
     pub fn of(mut self, part: Option<CutOptions>) -> Self {
@@ -40,9 +42,21 @@ impl VerticalForm {
         self
     }
 
-    /// The controls, Encoder, and Output for all of a clip.
+    /// What is known by now: how wide it is hangs on that.
+    pub fn knowing(mut self, known: Known) -> Self {
+        self.learn(known);
+        self
+    }
+
+    fn learn(&mut self, known: Known) {
+        if let Some(Ok(facts)) = known {
+            self.recording = facts.info.is_recording();
+        }
+    }
+
+    /// The controls, Encoder, Audio for a recording, and Output for all of a clip.
     fn rows(&self) -> u8 {
-        if self.part.is_none() { 3 } else { 2 }
+        2 + u8::from(self.recording) + u8::from(self.part.is_none())
     }
 
     pub fn width(&self) -> Width {
@@ -117,6 +131,7 @@ pub enum VerticalAction {
 }
 
 pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &mut Settings, encoders: Option<&EncoderInfo>, cinema: &mut Cinema) -> Option<VerticalAction> {
+    form.learn(known);
     let problem = picture_problem(known);
     let facts = known.and_then(|k| k.as_ref().ok()).filter(|_| problem.is_none());
     let video = facts.and_then(|f| f.info.video.as_ref());
@@ -134,6 +149,9 @@ pub fn vertical(ui: &mut Ui, form: &mut VerticalForm, known: Known, settings: &m
         let frame = form.stage(ui, cinema, Rect::from_center_size(room.center(), size), share);
         controls::controls(ui, cinema, Some(frame));
         encoder_row(ui, &mut settings.hardware, CodecKey::H264, encoders, None);
+        if form.recording {
+            audio_row(ui, &mut settings.separate_tracks);
+        }
         // a part of it can't stand in for all of it
         if form.part.is_none() {
             output_row(ui, &mut form.replace, REPLACE);

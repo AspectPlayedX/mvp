@@ -608,7 +608,7 @@ impl Player {
     /// The same clip is about to be opened again: it is to sound as it does now.
     fn keep_sound(&self) {
         if let Some(clip) = self.clip.as_ref().filter(|c| !c.heard.is_empty()) {
-            self.hearing.keep(clip.heard.clone());
+            self.hearing.keep(clip.heard.clone(), self.track_names().len());
         }
     }
 

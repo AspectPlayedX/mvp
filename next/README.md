@@ -175,7 +175,7 @@ Whatever makes a file out of a clip (Fit For Discord, Blur, CTT Upscale, Vertica
 
 `Undo` beside that message, or Ctrl+Z, takes it back until the player is closed: the original returns from the Recycle Bin to its place, and the new file to where it was before. One that was only made to take that place goes to the Recycle Bin instead. Several clips that were replaced together come back together.
 
-Fit For Discord, Vertical Crop and Merge mix the audio tracks into one, so a recording with separate tracks keeps them only in the original.
+Vertical Crop and Merge keep the audio tracks of a recording apart, the game and the microphone for example, also those that aren't heard at the moment. With `One Track` under `Audio` they mix what is heard into one. Of a film only the language that is heard goes in. Fit For Discord always makes one track, because each of them takes from the size, and says so before that replaces a clip.
 
 ## Leaving things out
 

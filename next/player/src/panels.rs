@@ -727,10 +727,18 @@ pub const REPLACE: &str = "Replace Original";
 pub const REPLACE_ALL: &str = "Replace Originals";
 const RECYCLES: &str = if cfg!(windows) { "Original Goes To The Recycle Bin" } else { "Original Goes To The Trash" };
 const RECYCLES_ALL: &str = if cfg!(windows) { "Originals Go To The Recycle Bin" } else { "Originals Go To The Trash" };
+/// The same where all but one of its audio tracks go for good with it. Any longer, and there is no room for it beside the buttons.
+const RECYCLES_TRACKS: &str = if cfg!(windows) { "Original Recycled · One Audio Track Left" } else { "Original Trashed · One Audio Track Left" };
+const RECYCLES_TRACKS_ALL: &str = if cfg!(windows) { "Originals Recycled · One Audio Track Each" } else { "Originals Trashed · One Audio Track Each" };
 
 /// `name`: `REPLACE`, or `REPLACE_ALL` for several clips.
 fn output_row(ui: &mut Ui, replace: &mut bool, name: &str) {
     row(ui, "Output", COLUMN, |ui| theme::segmented(ui, replace, &[(false, "New File"), (true, name)]));
+}
+
+/// Whether the tracks of recordings stay apart in what is made of them. Only for clips that have several.
+fn audio_row(ui: &mut Ui, separate: &mut bool) {
+    row(ui, "Audio", COLUMN, |ui| theme::segmented(ui, separate, &[(true, "Separate Tracks"), (false, "One Track")]));
 }
 
 // What is known about a file
@@ -772,6 +780,11 @@ impl Facts {
 
     fn has_video(&self) -> bool {
         self.info.video.is_some()
+    }
+
+    /// Whether any of its sound is gone where only one track is left, as Fit does it.
+    pub fn has_tracks_to_lose(&self) -> bool {
+        self.info.audio.len() > 1
     }
 
     /// What its sound fits in as it is, e.g. ".m4a"; None without any.
@@ -1459,12 +1472,14 @@ pub struct FitForm {
     fps: Option<Typed>,
     /// asked for each time, never remembered
     replace: bool,
+    /// one of several clips has more than one audio track
+    pub loses_tracks: bool,
 }
 
 impl FitForm {
     /// The first track is the one heard, unless `hearing` says otherwise.
     pub fn new(source: PathBuf, heard: Option<String>) -> Self {
-        FitForm { source, several: 1, part: None, heard, tracks: vec![0], levels: Vec::new(), height: None, fps: None, replace: false }
+        FitForm { source, several: 1, part: None, heard, tracks: vec![0], levels: Vec::new(), height: None, fps: None, replace: false, loses_tracks: false }
     }
 
     pub fn of(self, part: Option<CutOptions>) -> Self {
@@ -1636,7 +1651,13 @@ pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Setting
             }
         };
         let possible = problem.is_none() && wrong.is_none() && !matches!(action, Some(FitAction::TooLong { .. }));
-        let outcome = if replace && possible { outcome.warn(if form.several > 1 { RECYCLES_ALL } else { RECYCLES }) } else { outcome };
+        let goes = match (form.several > 1, form.loses_tracks || facts.is_some_and(Facts::has_tracks_to_lose)) {
+            (false, false) => RECYCLES,
+            (false, true) => RECYCLES_TRACKS,
+            (true, false) => RECYCLES_ALL,
+            (true, true) => RECYCLES_TRACKS_ALL,
+        };
+        let outcome = if replace && possible { outcome.warn(goes) } else { outcome };
         Foot { enabled: possible, destructive: replace, ..Foot::new(if fits { "Copy File" } else { "Fit" }, outcome) }
     });
     pressed.map(|pressed| match (pressed, plan.map(|p| p.action)) {
@@ -2502,7 +2523,7 @@ mod tests {
             look("Blur", broad.rested());
         }
         for part in [None, part()] {
-            let (mut s, mut form) = (settings(), VerticalForm::new(source(), 1.0).of(part));
+            let (mut s, mut form) = (settings(), VerticalForm::new(source(), 1.0).knowing(known).of(part));
             look("Vertical Crop", Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), &mut Cinema::default()))));
         }
         let (mut form, mut chosen) = (LookForm::new(source(), 1.0, String::new()), crate::subtitles::Look { plate: true, ..Default::default() });
@@ -2679,21 +2700,67 @@ mod tests {
                 _ => {}
             };
             check(Room::new(window, Width::Usual, draw), "Upscale", REPLACE, RECYCLES);
-            let (mut s, mut form) = (Settings::default(), VerticalForm::new(source(), 1.0).of(part.clone()));
+            let (mut s, mut form) = (Settings::default(), VerticalForm::new(source(), 1.0).knowing(facts()).of(part.clone()));
             let width = form.width();
             let draw = |ui: &mut Ui| match vertical(ui, &mut form, facts(), &mut s, Some(&encoders), &mut Cinema::default()) {
                 Some(VerticalAction::Crop { replace }) => said.set(Some(replace)),
                 _ => {}
             };
             check(Room::new(window, width, draw), "Crop", REPLACE, RECYCLES);
-            for (several, name, warning) in [(1, REPLACE, RECYCLES), (3, REPLACE_ALL, RECYCLES_ALL)] {
-                let (mut s, mut form) = (Settings::default(), FitForm::new(source(), None).of(part.clone()).of_several(several));
-                let draw = |ui: &mut Ui| match fit(ui, &mut form, facts(), &mut s, Some(&encoders)) {
-                    Some(FitChoice::Fit { replace, .. }) => said.set(Some(replace)),
-                    _ => {}
-                };
-                check(Room::new(window, Width::Usual, draw), "Fit", name, warning);
+            // which has room for one track only
+            let one = recording(|info| info.audio.truncate(1));
+            let texts = [(1, REPLACE, RECYCLES, RECYCLES_TRACKS), (3, REPLACE_ALL, RECYCLES_ALL, RECYCLES_TRACKS_ALL)];
+            for (several, name, warning, lost) in texts {
+                for (known, warning) in [(Some(&one), warning), (facts(), lost)] {
+                    let (mut s, mut form) = (Settings::default(), FitForm::new(source(), None).of(part.clone()).of_several(several));
+                    let draw = |ui: &mut Ui| match fit(ui, &mut form, known, &mut s, Some(&encoders)) {
+                        Some(FitChoice::Fit { replace, .. }) => said.set(Some(replace)),
+                        _ => {}
+                    };
+                    check(Room::new(window, Width::Usual, draw), "Fit", name, warning);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn of_several_clips_any_may_have_tracks_to_lose() {
+        // what is known here is about the longest of them
+        let one = recording(|info| info.audio.truncate(1));
+        let (mut s, mut form) = (Settings::default(), FitForm::new(PathBuf::new(), None).of_several(3));
+        form.loses_tracks = true;
+        let mut room = Room::new(HIGH, Width::Usual, |ui| _ = fit(ui, &mut form, Some(&one), &mut s, None));
+        room.click(REPLACE_ALL);
+        assert!(room.nodes.iter().any(|n| n.name.ends_with(RECYCLES_TRACKS_ALL)), "{:?}", room.nodes);
+    }
+
+    #[test]
+    fn tracks_stay_apart_or_not_where_there_are_several() {
+        let one = recording(|info| info.audio.truncate(1));
+        let film = recording(|info| info.audio.iter_mut().zip(["eng", "deu"]).for_each(|(track, language)| track.language = language.into()));
+        let (settings, known) = (RefCell::new(Settings::default()), Cell::new(None));
+        let form = RefCell::new(VerticalForm::new("a.mp4".into(), 1.0));
+        let mut room = Room::new(HIGH, Width::Picture(4), |ui| _ = vertical(ui, &mut form.borrow_mut(), known.get(), &mut settings.borrow_mut(), None, &mut Cinema::default()));
+        for (what, rows) in [(None, 3), (Some(&one), 3), (Some(&film), 3), (facts(), 4)] {
+            known.set(what);
+            room.wait(0.1);
+            assert_eq!((room.has("Separate Tracks"), form.borrow().width()), (rows == 4, Width::Picture(rows)));
+        }
+        assert!(room.find("Separate Tracks").on && !room.find("One Track").on);
+        room.click("One Track");
+        assert!(!settings.borrow().separate_tracks && room.find("One Track").on);
+        // what was known stays while the file is read again
+        known.set(None);
+        room.wait(0.1);
+        assert!(room.has("One Track") && VerticalForm::new("a.mp4".into(), 1.0).knowing(facts()).width() == Width::Picture(4));
+        drop(room);
+        // one of them will do, and the choice is the same one
+        for (last, there) in [(&one, false), (&film, false), (facts().unwrap(), true)] {
+            let mut form = MergeForm::new(["a.mp4", "b.mp4"].map(|name| PathBuf::from(name).into()).to_vec(), false);
+            let known = |file: &Path| Some(if file == Path::new("a.mp4") { &one } else { last });
+            let room = Room::new(HIGH, Width::Wide, |ui| _ = merge(ui, &mut form, known, &mut settings.borrow_mut(), None));
+            assert_eq!(room.has("Separate Tracks"), there);
+            assert!(!there || room.find("One Track").on, "remembered");
         }
     }
 
@@ -3129,7 +3196,7 @@ mod tests {
     #[test]
     fn the_frame_goes_where_it_is_pulled() {
         let (settings, form) = (RefCell::new(Settings::default()), RefCell::new(VerticalForm::new(native_path("C:\\v\\a.mp4"), 1.0)));
-        let mut room = Room::new(HIGH, Width::Picture(3), |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, &mut Cinema::default())));
+        let mut room = Room::new(HIGH, Width::Picture(4), |ui| drop(vertical(ui, &mut form.borrow_mut(), facts(), &mut settings.borrow_mut(), None, &mut Cinema::default())));
         assert!(room.has("1080 × 1920 · 60 FPS, From 810 × 1440"), "{:?}", room.nodes);
         let place = room.find("Frame").rect;
         assert!((place.width() / place.height() - 16.0 / 9.0).abs() < 0.02 && place.width() > 400.0, "{place:?}");
@@ -3152,11 +3219,14 @@ mod tests {
     #[test]
     fn the_picture_is_as_large_as_the_window_allows() {
         for window in [vec2(960.0, 540.0), vec2(1280.0, 720.0), vec2(1600.0, 900.0), vec2(2560.0, 1440.0)] {
-            for (part, around) in [(None, 328.0), (part(1.0, 3.0), 284.0)] {
-                let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0).of(part));
-                let room = Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, facts(), &mut settings, None, &mut Cinema::default())));
+            let one = recording(|info| info.audio.truncate(1));
+            for (known, part, around) in [(facts(), None, 372.0), (facts(), part(1.0, 3.0), 328.0), (Some(&one), None, 328.0), (Some(&one), part(1.0, 3.0), 284.0)] {
+                let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0).knowing(known).of(part));
+                let room = Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, known, &mut settings, None, &mut Cinema::default())));
                 let (place, sheet) = (room.find("Frame").rect, room.sheet);
-                assert!(place.width() > sheet.width() - 60.0 && sheet.height() - place.height() < around, "{window}: {place:?} in {sheet:?}");
+                // the foot needs so much width, for which a low window may not have the height
+                let wide = place.width() > sheet.width() - 60.0 || sheet.width() <= 428.5;
+                assert!(wide && sheet.height() - place.height() < around, "{window}: {place:?} in {sheet:?}");
                 assert!(room.nodes.iter().all(|n| n.role != Role::ScrollBar), "{window}: it scrolls");
             }
         }
@@ -3165,7 +3235,7 @@ mod tests {
     #[test]
     fn what_is_upright_already_stays() {
         let tall = recording(|info| info.video.iter_mut().for_each(|v| (v.width, v.height) = (1080, 1920)));
-        let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0));
+        let (mut settings, mut form) = (Settings::default(), VerticalForm::new("a.mp4".into(), 1.0).knowing(Some(&tall)));
         let room = Room::new(HIGH, form.width(), |ui| drop(vertical(ui, &mut form, Some(&tall), &mut settings, None, &mut Cinema::default())));
         assert!(room.has("Already Vertical") && !room.find("Crop").usable, "{:?}", room.nodes);
     }

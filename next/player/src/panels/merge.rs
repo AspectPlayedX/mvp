@@ -160,6 +160,9 @@ pub fn merge<'a>(ui: &mut Ui, form: &mut MergeForm, known: impl Fn(&Path) -> Kno
         encoder_row(ui, &mut settings.hardware, CodecKey::H264, encoders, None);
 
         let pieces = &form.pieces;
+        if pieces.iter().any(|(_, piece)| matches!(known(&piece.source), Some(Ok(facts)) if facts.info.is_recording())) {
+            audio_row(ui, &mut settings.separate_tracks);
+        }
         let wrong = pieces.iter().find_map(|(_, piece)| problem(piece).map(|says| (says, file_name(&piece.source))));
         let infos: Option<Vec<&MediaInfo>> = pieces.iter().map(|(_, piece)| known(&piece.source)?.as_ref().ok().map(|facts| &facts.info)).collect();
         let long: Option<f64> = pieces.iter().map(|(_, piece)| length(piece)).sum();
