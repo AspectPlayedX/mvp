@@ -28,7 +28,7 @@ Get-FileHash electron-v43.10.1-win32-x64.zip     # as in SHASUMS256.txt on the s
 tar -xf electron-v43.10.1-win32-x64.zip -C target\release libGLESv2.dll
 ```
 
-mpv says in its log which way it went: `Using hardware decoding (d3d11va)` is without a copy, `d3d11va-copy` is with one.
+mpv says in its log which way it went: `Using hardware decoding (d3d11va)` is without a copy, `d3d11va-copy` is with one. Clips that are turned for showing, as phones film them, are always copied: handed over as they are, mpv shows them off their place.
 
 ### Installing
 

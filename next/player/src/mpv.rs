@@ -1045,10 +1045,16 @@ fn get_ready(handle: *mut Handle, board: &Board, leaving: &AtomicBool, choose: &
         unsafe { ffi::mpv_set_property_string(handle, cstr(name).as_ptr(), cstr(&value).as_ptr()) };
     }
     let size = size(handle);
+    // The decoder writes rather more than the picture, and mpv turns it as if that were all picture: as ANGLE hands it over, a clip
+    // filmed upright would be off its place, with a strip of nothing beside it. What is copied has only the picture in it.
+    #[cfg(windows)]
+    if crate::angle::is_on() && size.is_some_and(|(_, turned)| turned) {
+        unsafe { ffi::mpv_set_property_string(handle, c"file-local-options/hwdec".as_ptr(), c"auto-copy-safe".as_ptr()) };
+    }
     let mut r = board.lock();
     r.mixed = mixed;
     (r.tracks, r.heard) = (tracks.into(), heard.into_iter().map(|(id, _)| id).collect());
-    r.size = size.unwrap_or(r.size);
+    r.size = size.map_or(r.size, |(size, _)| size);
     board.changed.notify_all();
     // the first file is opened before there is a window to show it in
     let _ = board.changed.wait_timeout_while(r, Duration::from_secs(30), |r| !r.window && !leaving.load(Ordering::Acquire));
@@ -1110,14 +1116,15 @@ fn tracks_of(path: &Path) -> Option<Vec<Track>> {
     found
 }
 
-/// The size its pictures are meant to be seen in, going by the file alone.
-fn size(handle: *mut Handle) -> Option<[f64; 2]> {
+/// The size its pictures are meant to be seen in, going by the file alone, and whether they are turned for that.
+fn size(handle: *mut Handle) -> Option<([f64; 2], bool)> {
     let count = unsafe { ffi::get_f64(handle, "track-list/count") }? as usize;
     let i = (0..count.min(64)).find(|i| get_string(handle, &format!("track-list/{i}/type")).as_deref() == Some("video"))?;
     let number = |what: &str| unsafe { ffi::get_f64(handle, &format!("track-list/{i}/{what}")) }.filter(|v| *v > 0.0);
     let (w, h) = (number("demux-w")? * number("demux-par").unwrap_or(1.0), number("demux-h")?);
-    let on_its_side = number("demux-rotation").is_some_and(|by| by as i64 % 180 == 90);
-    Some(if on_its_side { [h, w] } else { [w, h] })
+    let turned = number("demux-rotation");
+    let on_its_side = turned.is_some_and(|by| by as i64 % 180 == 90);
+    Some((if on_its_side { [h, w] } else { [w, h] }, turned.is_some()))
 }
 
 /// Why a file doesn't play, for whoever has opened it: mpv's own words are for people who know mpv.
@@ -1356,6 +1363,33 @@ mod tests {
         let number = mpv.add_subtitles(&file, true);
         until("there are none in it", &|| mpv.events().any(|e| matches!(e, Event::NoSubtitles(which) if which == number)));
         assert_eq!(mpv.state().tracks.len(), audio + 2);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_clip_filmed_upright_is_known_to_be_turned() {
+        let Some(clip) = std::env::var_os("MVP_TEST_CLIP").map(PathBuf::from) else { return };
+        let Some(tools) = std::env::var_os("RECODER_TEST_FFMPEG_DIR").map(PathBuf::from) else { return };
+        let file = std::env::temp_dir().join(format!("mvp-turned-{}.mp4", std::process::id()));
+        let mut ffmpeg = std::process::Command::new(tools.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX)));
+        ffmpeg.args(["-v", "error", "-y", "-display_rotation", "270", "-t", "1", "-i"]).arg(&clip).args(["-map", "0", "-c", "copy"]).arg(&file);
+        assert!(ffmpeg.status().unwrap().success());
+        let options = [("ao", "null"), ("vid", "no"), ("pause", "yes")];
+        let mpv = Mpv::new(Started::new(&options, Box::new(|_, _| Vec::new().into()), None).unwrap(), &egui::Context::default());
+        mpv.core.board.lock().window = true;
+        let [as_it_is, upright, looped] = [(&clip, false), (&file, false), (&file, true)].map(|(path, looped)| {
+            mpv.load(path, 0.0, looped);
+            let began = Instant::now();
+            while !mpv.events().any(|e| matches!(e, Event::Loaded(_))) {
+                assert!(began.elapsed() < Duration::from_secs(20), "{} opens", path.display());
+                thread::sleep(Duration::from_millis(10));
+            }
+            size(mpv.handle()).unwrap()
+        });
+        let ([w, h], turned) = as_it_is;
+        assert!(!turned);
+        assert_eq!(upright, ([h, w], true));
+        assert_eq!(looped, upright, "queued as laps");
         std::fs::remove_file(file).unwrap();
     }
 

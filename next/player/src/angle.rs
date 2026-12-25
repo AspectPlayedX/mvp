@@ -12,6 +12,7 @@ use glutin::display::{Display, DisplayApiPreference};
 use glutin_winit::PREFER_EGL;
 use raw_window_handle::{RawDisplayHandle, WindowsDisplayHandle};
 use windows::core::HSTRING;
+use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS};
 use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 
 /// Have it draw, if it is there. Before anything is made that needs the graphics card.
@@ -29,6 +30,8 @@ pub fn prefer() {
 
 /// Whoever asks for one of them by its name afterwards gets the one that was loaded here, and none from elsewhere.
 fn load(folder: &Path) -> bool {
+    // about a file that is damaged Windows would put up a box of its own, and the player would wait for somebody to close it
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
     // SAFETY: they do nothing when they are loaded
     ["libGLESv2.dll", "libEGL.dll"].iter().all(|name| unsafe { LoadLibraryExW(&HSTRING::from(folder.join(name).as_path()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }.is_ok())
 }
