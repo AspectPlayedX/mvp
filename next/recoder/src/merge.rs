@@ -328,7 +328,10 @@ fn render(tools: &Tools, parts: &[Ready], (graph, lanes): (String, &[Lane]), tar
     let ffmpeg = tools.ffmpeg()?;
     let codec = CodecKey::H264.codec();
     let length: f64 = parts.iter().map(|p| p.length).sum();
-    sweep(target.parent().unwrap_or(Path::new("")));
+    if let Some(folder) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(folder).map_err(|e| explain_io(&e))?;
+        sweep(folder);
+    }
     let work = Work::on(target, Kind::Recode);
     let scratch = (graph.len() > LONG).then(Scratch::new).transpose().map_err(|e| explain_io(&e))?;
     let graph: [OsString; 2] = match &scratch {

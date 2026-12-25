@@ -7,7 +7,7 @@
 //! than ffmpeg's usual one, shows no bands, and doesn't shimmer. New colours for every frame can take three times as much.
 
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use crate::ffmpeg::{command, run_until, worker, Tools, PATIENCE};
 use crate::fit::sized;
 use crate::frames::{parse_frame, stretch, Stretch, GAP};
 use crate::job::{run_job, Canceller, QUIET, REPORT, TIMED};
-use crate::names::{sweep, unique_path, Kind, Scratch, Work};
+use crate::names::{hold, sweep, unique_path, Kind, Scratch, Work};
 use crate::probe::{accept, probe, MediaInfo, Video};
 
 /// Heights offered, tallest first: the number in "480p", which in an upright video is its width.
@@ -148,6 +148,7 @@ impl Job<'_> {
 /// Makes a GIF of a clip, blocking until done. The original stays as it is.
 pub fn gif(tools: &Tools, options: &GifOptions, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<MediaInfo, String> {
     let ffmpeg = tools.ffmpeg()?;
+    let _held = hold(&options.source);
     let info = probe(tools, &options.source)?;
     let video = info.picture()?;
     let stretch = match options.range {
@@ -170,7 +171,10 @@ pub fn gif(tools: &Tools, options: &GifOptions, cancel: &Canceller, on_fraction:
         keys.iter().flatten().count() >= COLOURED / 2
     };
     let job = Job { info: &info, stretch, length, fps, pictures: pictures(Filters::needed_for(tools, video), video, (width, height)), palette: &palette, sparse };
-    sweep(options.target.parent().unwrap_or(Path::new("")));
+    if let Some(folder) = options.target.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(folder).map_err(|e| explain_io(&e))?;
+        sweep(folder);
+    }
     let work = Work::on(&options.target, Kind::Recode);
     // a folder that takes no files is told of at once, not after the first pass
     File::create(&*work).map_err(|e| explain_io(&e))?;

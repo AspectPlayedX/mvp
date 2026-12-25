@@ -5,7 +5,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -40,26 +40,56 @@ pub fn is_clip(was: &Path, data: &Path) -> bool {
     is_video(was) && (!ends(&["gif"]) || is_moving(data)) && (!ends(&["ts", "mts", "m2ts"]) || is_stream(data))
 }
 
-/// The first bytes of a file, fewer if it is shorter. None of one that can't be read, or would have to be downloaded first.
-fn start_of(file: &Path, length: u64) -> Vec<u8> {
-    let mut start = Vec::new();
-    let read = is_here(file) && File::open(file).and_then(|file| file.take(length).read_to_end(&mut start)).is_ok();
-    if read { start } else { Vec::new() }
+/// Whether there is more than one picture in a GIF. One that would have to be downloaded first isn't looked into.
+fn is_moving(file: &Path) -> bool {
+    is_here(file) && File::open(file).is_ok_and(|file| has_second_picture(BufReader::new(file)).unwrap_or(false))
 }
 
-/// Whether it is a GIF that plays over and over, as those from here do and nearly all others that move. A picture doesn't say that.
-fn is_moving(file: &Path) -> bool {
-    // it stands behind the colours, of which there are 768 bytes at most
-    let start = start_of(file, 4096);
-    start.starts_with(b"GIF8") && [b"NETSCAPE2.0", b"ANIMEXTS1.0"].iter().any(|mark| start.windows(mark.len()).any(|part| part == *mark))
+/// Goes through its blocks, which say how long they are. That it is to play over and over is written in some stills, too, and not in all
+/// that move.
+fn has_second_picture(mut gif: impl Read) -> std::io::Result<bool> {
+    fn take<const N: usize>(gif: &mut impl Read) -> std::io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        gif.read_exact(&mut bytes).map(|()| bytes)
+    }
+    fn skip(gif: &mut impl Read, length: u64) -> std::io::Result<()> {
+        std::io::copy(&mut gif.take(length), &mut std::io::sink()).map(drop)
+    }
+    // three bytes for each of the colours, if there are any
+    let colours = |about: u8| if about & 0x80 == 0 { 0 } else { 3 << ((about & 7) + 1) };
+    let head: [u8; 13] = take(&mut gif)?;
+    if !head.starts_with(b"GIF8") {
+        return Ok(false);
+    }
+    skip(&mut gif, colours(head[10]))?;
+    let mut first = true;
+    loop {
+        match take(&mut gif)? {
+            // a picture: its place, its colours, and how its data is written
+            [0x2C] if first => {
+                let about: [u8; 9] = take(&mut gif)?;
+                skip(&mut gif, colours(about[8]) + 1)?;
+                first = false;
+            }
+            [0x2C] => return Ok(true),
+            // something else, and what it is
+            [0x21] => skip(&mut gif, 1)?,
+            _ => return Ok(false),
+        }
+        // both go on in pieces, until there is one without a length
+        while let [length @ 1..=255] = take(&mut gif)? {
+            skip(&mut gif, length.into())?;
+        }
+    }
 }
 
 /// Whether an MPEG transport stream is in it. That comes in packets of 188 bytes, or of 192 where the time stands before each, and every
 /// packet begins with the same byte. One that is too short to tell, or would have to be downloaded first, is none.
 fn is_stream(file: &Path) -> bool {
     const PACKETS: usize = 5;
-    let start = start_of(file, 192 * PACKETS as u64);
-    [(0, 188), (4, 192)].iter().any(|(first, length)| (0..PACKETS).all(|n| start.get(first + n * length) == Some(&0x47)))
+    let mut start = Vec::new();
+    let read = is_here(file) && File::open(file).and_then(|file| file.take(192 * PACKETS as u64).read_to_end(&mut start)).is_ok();
+    read && [(0, 188), (4, 192)].iter().any(|(first, length)| (0..PACKETS).all(|n| start.get(first + n * length) == Some(&0x47)))
 }
 
 /// Whether all of it is on this computer, and not only online: reading that would bring it here.
@@ -694,17 +724,27 @@ mod tests {
                 assert!(!is(name, other), "{name}");
             }
         }
-        let gif = |mark: &[u8]| [b"GIF89a".as_slice(), &[0; 775], b"\x21\xFF\x0B", mark, b"\x03\x01\0\0\0"].concat();
+        // four colours for all of it, a mark in front of them that looks like a picture's, and what else there may be
+        let head = [b"GIF89a\x2C\0\x2C\0\x81\0\0".as_slice(), &[0x2C; 12]].concat();
+        let (over, note) = (b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0".as_slice(), [b"\x21\xFE\xFF".as_slice(), &[0x2C; 255], b"\x02,,\0"].concat());
+        let (plain, own) = (b"\x2C\0\0\0\0\x01\0\x01\0\0\x02\x02\x2C\x01\0".as_slice(), [b"\x2C\0\0\0\0\x01\0\x01\0\x80\x2C\x2C\x2C\x2C\x2C\x2C\x02\x01\x2C\0".as_slice()].concat());
+        let gif = |parts: &[&[u8]]| [&[&head[..]][..], parts, &[&b"\x3B"[..]]].concat().concat();
         for name in ["a.gif", "a.GIF"] {
-            assert!(is(name, &gif(b"NETSCAPE2.0")) && is(name, &gif(b"ANIMEXTS1.0")), "{name}");
-            for other in [&gif(b"XMP DataXMP")[..], &gif(b"NETSCAPE2.0")[1..], b"GIF89a", b"NETSCAPE2.0", b"", &stream(0, 188, 9)] {
+            for moving in [&[over, plain, plain][..], &[plain, plain], &[&note, over, &own, &note, plain], &[&own, &own]] {
+                assert!(is(name, &gif(moving)), "{name}");
+            }
+            for still in [&[over, plain][..], &[plain], &[&note, &own, &note], &[]] {
+                assert!(!is(name, &gif(still)), "{name}");
+            }
+            let whole = gif(&[over, plain, plain]);
+            for other in [&whole[..whole.len() - 16], &whole[1..], b"GIF89a", b"", &stream(0, 188, 9)] {
                 assert!(!is(name, other), "{name}");
             }
         }
         // the others go by their names, as everywhere
         assert!(is("a.mp4", b"") && is("a.MKV", b"text"));
         for name in ["a.txt", "a", ".a.mp4"] {
-            assert!(!is(name, &stream(0, 188, 9)) && !is(name, &gif(b"NETSCAPE2.0")), "{name}");
+            assert!(!is(name, &stream(0, 188, 9)) && !is(name, &gif(&[plain, plain])), "{name}");
         }
         assert!(!is_clip(Path::new("a.ts"), &dir) && !is_clip(Path::new("a.ts"), &dir.join("gone")));
         std::fs::remove_dir_all(&dir).unwrap();

@@ -497,8 +497,10 @@ impl Tile<'_> {
         let size = self.zoom.text(14.0);
         let (font, bold) = (theme::text(size), theme::strong(size));
         let title = theme::wide(p, &self.caption.title, &bold);
-        let long = |seconds: f64| clock(seconds, Detail::Seconds);
-        let long = duration.map(|whole| self.watched.map_or_else(|| long(whole), |(at, _)| format!("{} / {}", long(at), long(whole))));
+        let long = duration.map(|whole| match self.watched {
+            Some((at, _)) => format!("{} / {}", clock(at, Detail::Seconds), length(self.path, whole)),
+            None => length(self.path, whole),
+        });
         let right = match (self.size, long) {
             (Some(size), long) => {
                 let both = long.map(|long| format!("{size} · {long}"));
@@ -685,9 +687,15 @@ pub fn thumbnail(ui: &Ui, rect: Rect, picture: Option<&Thumbnail>, broken: bool,
     p.rect_stroke(rect, 6.0, Stroke::new(1.0, theme::veil(lerp(10.0..=45.0, over))), StrokeKind::Inside);
 }
 
-/// How long it is, in the corner of its picture.
-pub fn length_plate(p: &Painter, rect: Rect, duration: f64) {
-    let (time, font) = (clock(duration, Detail::Seconds), theme::text(12.0));
+/// How long a clip is. A GIF says that it is one: it lies beside the clip it was made of, with the same name and picture.
+pub fn length(path: &Path, duration: f64) -> String {
+    let is_gif = path.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("gif"));
+    clock(duration, Detail::Seconds) + if is_gif { " · GIF" } else { "" }
+}
+
+/// The same in the corner of its picture.
+pub fn length_plate(p: &Painter, rect: Rect, path: &Path, duration: f64) {
+    let (time, font) = (length(path, duration), theme::text(12.0));
     let wide = theme::figures_width(p, &time, &font) + 10.0;
     let plate = Rect::from_min_max(rect.max - vec2(wide + 3.0, 21.0), rect.max - vec2(3.0, 3.0));
     p.rect_filled(plate, 4.0, theme::shade(62.0));

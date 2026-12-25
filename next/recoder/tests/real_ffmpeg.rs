@@ -728,11 +728,13 @@ fn a_gif_can_be_made_of_a_single_frame_and_of_any_size() {
         let video = room.gif(&source, None, None, None).video.unwrap();
         assert_eq!((video.width, video.height), size, "{}", source.display());
     }
+    // a folder that isn't there is made
+    let into = |folder: &str| GifOptions { target: room.folder.join(folder).join("one.gif"), ..animated(&one, None, None, None) };
+    assert!(gif(&room.tools, &into("new/one"), &Canceller::default(), &mut |_| {}).unwrap().path.ends_with("new/one/one.gif"));
     // where nothing can be written, nobody has to wait for the first pass to hear of it
-    let nowhere = GifOptions { target: room.folder.join("none").join("one.gif"), ..animated(&one, None, None, None) };
     let mut begun = false;
-    let refused = gif(&room.tools, &nowhere, &Canceller::default(), &mut |_| begun = true).unwrap_err();
-    assert!(refused == "Folder Not Found" && !begun, "{refused}");
+    let refused = gif(&room.tools, &into("one.mp4"), &Canceller::default(), &mut |_| begun = true).unwrap_err();
+    assert!(!refused.is_empty() && !begun, "{refused}");
     // a GIF of a GIF
     let again = room.gif(&room.folder.join("odd.gif"), None, None, Some(10));
     assert_eq!((again.path.file_name().unwrap().to_str(), room.delays(&again.path).len()), (Some("odd (2).gif"), 10));

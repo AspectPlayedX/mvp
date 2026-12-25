@@ -362,7 +362,7 @@ fn clip_row(ui: &mut Ui, row: Row, look: Look) -> Does {
     ui.painter().rect_filled(ground, 8.0, theme::veiled(ui, &response, rest, rest + 8.0, rest + 12.0));
     let at = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - PICTURE.y / 2.0), PICTURE);
     thumbnail(ui, at, picture, broken, &response, lit);
-    picture.filter(|picture| picture.duration > 0.0).into_iter().for_each(|picture| length_plate(ui.painter(), at, picture.duration));
+    picture.filter(|picture| picture.duration > 0.0).into_iter().for_each(|picture| length_plate(ui.painter(), at, &entry.path, picture.duration));
     if picked {
         picked_mark(ui, at);
     }

@@ -45,7 +45,8 @@ pub enum Answer {
     /// Whether it was the open clip. None: it was deleted for good, because Windows has no bin for it and asked
     Recycled(Instant, Vec<(PathBuf, bool, Result<Option<Trashed>, String>)>),
     /// and whether the bin still has it
-    Restored(Instant, Vec<(Binned, Result<(), String>, bool)>),
+    /// each with where it is now, or why it isn't back and whether that can be tried again
+    Restored(Instant, Vec<(Binned, Result<PathBuf, String>, bool)>),
     /// where each lay in the Recycle Bin, and whether it is gone for good
     Purged(Vec<(PathBuf, Result<(), String>)>),
     /// where each was, and where it is now
@@ -167,9 +168,34 @@ impl Deeds {
         let replaced = self.0.iter_mut().filter_map(|(_, deed)| if let Deed::Replaced(all) = deed { Some(all) } else { None });
         replaced.flatten().for_each(|replaced| replaced.back.follow(old, new));
     }
+
+    /// When and from where this was deleted that lies in the Recycle Bin.
+    fn recycled(&self, data: &Path) -> Option<(Instant, PathBuf)> {
+        self.0.iter().find_map(|(when, deed)| match deed {
+            Deed::Recycled(all) => all.iter().find(|binned| same_file(binned.trashed.data(), data)).map(|binned| (*when, binned.trashed.file.clone())),
+            _ => None,
+        })
+    }
+
+    /// What was deleted then as `was` is called `now`, as something else has got its name since. If it had got that name by being renamed
+    /// or moved, that can still be taken back, and is about this one.
+    fn came_back(&mut self, when: Instant, was: &Path, now: &Path) {
+        for (_, deed) in self.0.iter_mut().rev().filter(|(at, _)| *at < when) {
+            let Deed::Shifted(all) = deed else { continue };
+            if let Some((_, to)) = all.iter_mut().find(|(_, to)| same_file(to, was)) {
+                *to = now.to_path_buf();
+                return;
+            }
+            // whatever got the name before went on from there: that was another one
+            if all.iter().any(|(from, _)| same_file(from, was)) {
+                return;
+            }
+        }
+    }
 }
 
 const NOT_RESTORED: &str = "Restore Failed";
+const IN_USE: &str = "File In Use";
 const RECYCLING: &str = "Recycling";
 const RESTORING: &str = "Restoring";
 const MOVING: &str = "Moving";
@@ -280,7 +306,7 @@ impl Player {
     fn is_busy(&mut self, files: &[PathBuf]) -> bool {
         let busy = self.jobs.is_moving(files);
         if busy {
-            self.tell("File In Use");
+            self.tell(IN_USE);
         }
         busy
     }
@@ -355,7 +381,8 @@ impl Player {
                 let (mut closed, mut there) = (false, None);
                 self.start.browse.unbinned(&Paths::of(all.iter().filter(|(_, result, _)| result.is_ok()).map(|(binned, ..)| binned.trashed.data())));
                 for (binned, result, is_there) in all {
-                    let (data, file) = (binned.trashed.data().to_path_buf(), binned.trashed.file.clone());
+                    let (data, was) = (binned.trashed.data().to_path_buf(), &binned.trashed.file);
+                    let file = result.as_ref().unwrap_or(was).clone();
                     let is_open = now.as_ref().is_some_and(|open| same_file(open, &data));
                     closed |= is_open;
                     // a Mac may not say where that was
@@ -363,13 +390,16 @@ impl Player {
                         there = there.or(is_open.then(|| file.clone()));
                         self.relocated(&data, &file);
                     }
+                    if result.is_ok() {
+                        self.deeds.came_back(when, was, &file);
+                    }
                     if result.is_ok() && binned.starred {
                         self.library.star(&file, true);
                         starred = true;
                     }
                     match result {
-                        Ok(()) if binned.was_open => open = Some(file),
-                        Ok(()) => {}
+                        Ok(_) if binned.was_open => open = Some(file),
+                        Ok(_) => {}
                         Err(why) => {
                             left.extend(is_there.then_some(binned));
                             failed = Some(why);
@@ -731,16 +761,18 @@ impl Player {
                 let wait = self.closed(&files);
                 self.ask(ctx, RESTORING, move || {
                     let _ = wait.recv();
-                    let restore = |mut binned: Binned| {
+                    let restore = |binned: Binned| {
                         wait_until_free(binned.trashed.data());
-                        let (restored, left) = bring_back(&mut binned.trashed);
+                        let (restored, left) = bring_back(&binned.trashed);
                         (binned, restored, left)
                     };
                     Answer::Restored(when, all.into_iter().map(restore).collect())
                 });
             }
             Deed::Shifted(all) => {
-                let back = all.into_iter().map(|(from, to)| (to, from)).collect();
+                let back = all.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+                // until it is done: it can't be while somebody has one of them open
+                self.deeds.keep(when, Deed::Shifted(all));
                 self.shift(ctx, when, Shift::Undo, back);
             }
             Deed::Replaced(all) => self.put_back(ctx, when, all),
@@ -843,6 +875,7 @@ impl Player {
         if all.iter().any(|(old, to)| in_bin(old) || in_bin(to)) {
             // it would lose the note that says where it was, or have none
             self.folder.has_left(all.iter().map(|(old, _)| old));
+            self.deeds.take(Some(when));
             return self.tell(RESTORE_FIRST);
         }
         self.carry(ctx, when, shift, all, move |old, to| match shift {
@@ -904,6 +937,11 @@ impl Player {
         if shift == Shift::Restore {
             let back = Paths::of(there.iter().map(|(old, _)| old.as_path()));
             self.start.browse.unbinned(&back);
+            for (data, now) in &there {
+                if let Some((when, was)) = self.deeds.recycled(data) {
+                    self.deeds.came_back(when, &was, now);
+                }
+            }
             let known = self.deeds.forget(&back);
             self.withdraw_undone();
             let stars = Paths::of(known.iter().filter(|known| known.starred).map(|known| known.trashed.data()));
@@ -951,6 +989,12 @@ impl Player {
         }
         if matches!(shift, Shift::Rename | Shift::Move) && !there.is_empty() {
             self.deeds.keep(when, Deed::Shifted(there));
+        } else if let (Shift::Undo, Some((_, Deed::Shifted(mut left)))) = (shift, self.deeds.take(Some(when))) {
+            // whatever else is in the way would stay there, and then no older deed could ever be taken back
+            left.retain(|(_, to)| all.iter().any(|(old, new)| old == to && new.as_ref().is_err_and(|why| why == IN_USE)));
+            if !left.is_empty() {
+                self.deeds.keep(when, Deed::Shifted(left));
+            }
         }
     }
 
@@ -1007,12 +1051,13 @@ impl Player {
     }
 }
 
-/// Out of the bin again. If it can't, also whether it can be tried once more: not if somebody else has emptied the bin, but a drive that
-/// isn't there may come back.
-fn bring_back(trashed: &mut Trashed) -> (Result<(), String>, bool) {
+/// Out of the bin again, and where it is then. If it can't, also whether it can be tried once more: not if somebody else has emptied the
+/// bin, but a drive that isn't there may come back.
+fn bring_back(trashed: &Trashed) -> (Result<PathBuf, String>, bool) {
     // the original it had replaced may have its name again: then it goes beside that. This would be in the way of every older deed otherwise
-    trashed.file = recoder::unique_path(std::mem::take(&mut trashed.file));
-    let restored = shell::restore(trashed);
+    let mut there = trashed.clone();
+    there.file = recoder::unique_path(there.file);
+    let restored = shell::restore(&there).map(|()| there.file);
     let failed = restored.is_err();
     if failed && trashed.is_gone() { (Err(format!("Not In {BIN}")), false) } else { (restored, failed) }
 }
@@ -1137,6 +1182,32 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_that_came_back_under_another_name_gets_its_first_one_back() {
+        let when: Vec<Instant> = (0..5).map(|n| Instant::now() + Duration::from_millis(n)).collect();
+        let shifted = |from: &str, to: &str| Deed::Shifted(vec![("x".into(), "y".into()), (from.into(), to.into())]);
+        let left = |deeds: &mut Deeds| match deeds.take(None) {
+            Some((_, Deed::Shifted(all))) => all.iter().map(|(from, to)| format!("{} {}", from.display(), to.display())).collect::<Vec<_>>().join(", "),
+            _ => String::new(),
+        };
+        // an earlier one had the name before, and what is called that by now has nothing to do with either
+        let mut deeds = Deeds::new();
+        deeds.keep(when[0], shifted("a", "clip"));
+        deeds.keep(when[1], shifted("b", "clip"));
+        deeds.keep(when[3], shifted("c", "clip"));
+        deeds.came_back(when[2], Path::new("clip"), Path::new("clip (2)"));
+        assert_eq!([left(&mut deeds), left(&mut deeds), left(&mut deeds)], ["x y, c clip", "x y, b clip (2)", "x y, a clip"]);
+        // the one that was renamed had another name again before this one came
+        deeds.keep(when[0], shifted("a", "clip"));
+        deeds.keep(when[1], shifted("clip", "d"));
+        deeds.came_back(when[2], Path::new("clip"), Path::new("clip (2)"));
+        assert_eq!([left(&mut deeds), left(&mut deeds)], ["x y, clip d", "x y, a clip"]);
+        // as the bin has it
+        let trashed = Trashed::at(Path::new("clip"), Path::new("$R1"));
+        deeds.keep(when[4], Deed::Recycled(vec![Binned { trashed, was_open: false, starred: false }]));
+        assert_eq!((deeds.recycled(Path::new("$R1")), deeds.recycled(Path::new("clip"))), (Some((when[4], "clip".into())), None));
+    }
+
+    #[test]
     fn an_undo_waits_for_clips_and_for_nothing_else() {
         assert!(DELETING.iter().chain(&[RECYCLING, RESTORING, MOVING]).all(|what| is_about_clips(what)));
         // a preset, or an upload
@@ -1148,13 +1219,13 @@ mod tests {
         // somebody else has emptied the bin
         let temp = std::env::temp_dir();
         let top = if cfg!(windows) { temp.ancestors().last().unwrap() } else { &temp };
-        let mut emptied = Trashed::at(&temp.join("clip.mp4"), &top.join(folder::bin()).join("mvp-emptied.mp4"));
-        assert_eq!(bring_back(&mut emptied), (Err(format!("Not In {BIN}")), false));
+        let emptied = Trashed::at(&temp.join("clip.mp4"), &top.join(folder::bin()).join("mvp-emptied.mp4"));
+        assert_eq!(bring_back(&emptied), (Err(format!("Not In {BIN}")), false));
         // the drive was pulled out, and comes back with everything on it
         let bin = if cfg!(windows) { "$RECYCLE.BIN/S-1-5-21" } else if cfg!(target_os = "macos") { ".Trashes/501" } else { ".Trash-1000/files" };
         let letters = || ('A'..='Z').rev().map(|letter| PathBuf::from(format!("{letter}:\\"))).find(|drive| !drive.exists()).unwrap();
         let drive = if cfg!(windows) { letters() } else { "/Volumes/nowhere".into() };
-        assert_eq!(bring_back(&mut Trashed::at(&drive.join("clip.mp4"), &drive.join(bin).join("clip.mp4"))), (Err("Drive Not Found".into()), true));
+        assert_eq!(bring_back(&Trashed::at(&drive.join("clip.mp4"), &drive.join(bin).join("clip.mp4"))), (Err("Drive Not Found".into()), true));
     }
 
     #[cfg(windows)]
@@ -1164,11 +1235,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("clip.mp4");
         std::fs::write(&file, "deleted").unwrap();
-        let mut trashed = shell::trash(&file).unwrap().expect("this drive has a Recycle Bin");
+        let trashed = shell::trash(&file).unwrap().expect("this drive has a Recycle Bin");
         std::fs::write(&file, "the original").unwrap();
-        assert_eq!(bring_back(&mut trashed), (Ok(()), false));
+        let beside = dir.join("clip (2).mp4");
+        assert_eq!(bring_back(&trashed), (Ok(beside.clone()), false));
         let read = |file: &Path| std::fs::read_to_string(file).unwrap();
-        assert_eq!((trashed.file.as_path(), read(&trashed.file), read(&file)), (dir.join("clip (2).mp4").as_path(), "deleted".to_owned(), "the original".to_owned()));
+        assert_eq!([read(&beside), read(&file)], ["deleted", "the original"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -9,6 +9,19 @@ use std::time::{Duration, SystemTime};
 use crate::job::is_running;
 use crate::{ext_of, is_video_path, VIDEO_SUFFIXES};
 
+/// As long as this is kept, nobody moves, renames or deletes the file: they would slip in between two runs of ffmpeg, and the
+/// second one wouldn't find it. On Linux and macOS nothing keeps them from that.
+pub fn hold(file: &Path) -> Option<fs::File> {
+    let mut open = fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_AND_WRITE: u32 = 0x1 | 0x2;
+        open.share_mode(READ_AND_WRITE);
+    }
+    open.read(true).open(file).ok()
+}
+
 /// Without its extension, in the units the system counts. It allows 255; this leaves room for " (2)" and for what goes
 /// around the names of our work files.
 const LONGEST: usize = 230;
@@ -270,6 +283,20 @@ fn sweep_scratch(temp: &Path) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_held_stays_where_it_is() {
+        let scratch = Scratch::new().unwrap();
+        let [here, there] = ["a.mp4", "b.mp4"].map(|name| scratch.join(name));
+        fs::write(&here, "x").unwrap();
+        let held = hold(&here);
+        assert!(held.is_some() && fs::rename(&here, &there).is_err() && fs::remove_file(&here).is_err());
+        assert_eq!(fs::read(&here).unwrap(), b"x", "others can read it");
+        drop(held);
+        fs::rename(&here, &there).unwrap();
+        assert!(hold(&here).is_none());
+    }
     use std::process::{Command, Stdio};
 
     /// A folder of its own for one test.

@@ -18,7 +18,7 @@ use crate::errors::explain_io;
 use crate::ffmpeg::{worker, Tools};
 use crate::frames::{stretch, Stretch, GAP};
 use crate::job::{run_job, Canceller, CANCELLED, QUIET, REPORT, TIMED};
-use crate::names::{extended, file_size, sweep, unique_path, Kind, Scratch, Work};
+use crate::names::{extended, file_size, hold, sweep, unique_path, Kind, Scratch, Work};
 use crate::probe::{accept, probe, MediaInfo, Video};
 use crate::sound::{self, Sound};
 use crate::{ext_of, pick_encoder, CodecKey};
@@ -513,6 +513,7 @@ impl Job<'_> {
 /// cancelled; nothing is left behind then.
 pub fn fit(tools: &Tools, options: &FitOptions, cancel: &Canceller, mut on_event: impl FnMut(FitEvent)) -> Result<Fitted, String> {
     let ffmpeg = tools.ffmpeg()?;
+    let _held = hold(&options.source);
     let info = probe(tools, &options.source)?.at_levels(&options.levels);
     info.known_length()?;
     match options.range {
