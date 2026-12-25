@@ -13,7 +13,7 @@ use super::shelf::{Chose, Dir, Shown};
 use super::{Facts, Player};
 use crate::clock::Day;
 use crate::desktop::Closed;
-use crate::folder::{self, dir_name, in_bin, Entry, Inside, Listing, Sort};
+use crate::folder::{self, dir_name, in_bin, Entry, Inside, Listing, Paths, Sort};
 use crate::input::{fresh, fresh_with};
 use crate::later::Later;
 use crate::library::{rebased, Library};
@@ -33,7 +33,7 @@ struct Made {
     bin: bool,
     show_hidden: bool,
     typed: String,
-    leaving: Vec<PathBuf>,
+    leaving: HashSet<PathBuf>,
 }
 
 /// Which directory is shown, and what is in it.
@@ -121,6 +121,11 @@ impl Browse {
         self.bin
     }
 
+    /// The page of the bin is shown, and it has turned out that the system doesn't let the player see what is in it.
+    fn is_shut_out(&self) -> bool {
+        self.bin && self.closed
+    }
+
     /// Whether the way to the bin is on this page.
     fn has_bin(&self) -> bool {
         self.listed && self.dir == self.home
@@ -175,18 +180,28 @@ impl Browse {
         trail
     }
 
-    /// It is in the Recycle Bin, or not even there any more.
-    pub fn gone(&mut self, path: &Path) {
-        self.binned.iter_mut().for_each(|all| all.retain(|trashed| trashed.data() != path));
-        self.listing.clips.retain(|entry| entry.path != path);
-        self.all.iter_mut().for_each(|all| all.retain(|entry| entry.path != path));
-        // another one can have its name later on
-        (self.lengths.remove(path), self.measured.remove(path));
+    /// They are in the Recycle Bin, or not even there any more.
+    pub fn gone(&mut self, files: &Paths) {
+        self.unbinned(files);
+        self.listing.clips.retain(|entry| !files.has(&entry.path));
+        self.all.iter_mut().for_each(|all| all.retain(|entry| !files.has(&entry.path)));
+        // others can have their names later on
+        self.lengths.retain(|path, _| !files.has(path));
+        self.measured.retain(|path| !files.has(path));
+    }
+
+    /// They aren't in the bin any more.
+    pub fn unbinned(&mut self, files: &Paths) {
+        self.binned.iter_mut().for_each(|all| all.retain(|trashed| !files.has(trashed.data())));
         self.made = None;
     }
 
     /// A clip or a folder is called something else, or lies elsewhere.
     pub fn renamed(&mut self, old: &Path, new: &Path) {
+        if in_bin(old) {
+            // of all lists only that of the bin had it, see `unbinned`
+            return self.refresh();
+        }
         if new.parent() != Some(&self.dir) {
             self.listing.clips.retain(|entry| entry.path != old);
         }
@@ -196,8 +211,6 @@ impl Browse {
         let entries = self.listing.clips.iter_mut().chain(self.all.iter_mut().flatten()).chain(self.favourites.iter_mut().flatten());
         entries.for_each(|entry| rebased(&entry.path, old, new).into_iter().for_each(|there| entry.path = there));
         self.made = None;
-        // out of the bin
-        self.binned.iter_mut().for_each(|all| all.retain(|trashed| trashed.data() != old));
         for dir in [&mut self.home, &mut self.root, &mut self.dir] {
             if let Some(there) = rebased(dir, old, new) {
                 *dir = there;
@@ -273,7 +286,7 @@ impl Browse {
     }
 
     /// The page as it is to be seen, if that isn't how it was put together last. Whether it has been.
-    fn arrange(&mut self, settings: &Settings, library: &Library, starred: bool, leaving: Vec<PathBuf>) -> bool {
+    fn arrange(&mut self, settings: &Settings, library: &Library, starred: bool, leaving: HashSet<PathBuf>) -> bool {
         let typed = self.typed.trim().to_owned();
         let made = Made { sort: settings.sort, back: settings.sort_back, starred, bin: self.bin, show_hidden: settings.show_hidden, typed, leaving };
         let now = SystemTime::now();
@@ -281,7 +294,7 @@ impl Browse {
         if !aged && self.made.as_ref() == Some(&made) {
             return false;
         }
-        let binned: Vec<&Trashed> = self.binned().iter().filter(|trashed| !made.leaving.iter().any(|path| path == trashed.data())).collect();
+        let binned: Vec<&Trashed> = self.binned().iter().filter(|trashed| !made.leaving.contains(trashed.data())).collect();
         if made.bin {
             self.shown = deleted(&binned, now);
             (self.made, self.aged) = (Some(made), Some(now));
@@ -400,10 +413,12 @@ impl Browse {
         let since = if self.bin { self.entered.filter(|_| self.binned.is_none()) } else { self.since };
         match since.map(|since| since.elapsed()) {
             None => Some(if self.bin { "No Deleted Clips" } else { "No Clips" }),
-            Some(waited) => {
-                ctx.request_repaint_after(SOON.saturating_sub(waited) + Duration::from_millis(1));
-                (waited >= SOON).then_some("Loading")
+            Some(waited) if waited < SOON => {
+                ctx.request_repaint_after(SOON - waited + Duration::from_millis(1));
+                None
             }
+            // the answer wakes the window by itself, and a disk that sleeps takes seconds
+            Some(_) => Some("Loading"),
         }
     }
 
@@ -504,8 +519,16 @@ impl Player {
         if !self.start.browse.is_set() {
             self.start.browse.select(self.directory()?);
         }
+        let unknown = self.start.browse.binned.is_none();
         for path in self.start.browse.poll(&ctx, &self.library, self.start.starred) {
             self.start.forget(&path);
+        }
+        if self.start.browse.is_shut_out() {
+            self.go_to_folder(self.start.browse.dir().to_path_buf());
+            // the click came before that was known
+            if unknown && cfg!(target_os = "macos") {
+                self.go_to_bin();
+            }
         }
         let bin = self.start.browse.is_bin();
         if self.settings.sort == Sort::Length && !bin {
@@ -619,50 +642,50 @@ mod tests {
         let (mut settings, mut library) = (Settings::default(), Library::default());
         library.hide(&native_path("D:\\Clips\\Old"), true);
         library.star(&native_path("D:\\Clips\\Bug.mp4"), true);
-        assert!(browse.arrange(&settings, &library, false, Vec::new()));
+        assert!(browse.arrange(&settings, &library, false, HashSet::new()));
         assert_eq!(names(&browse), ["Apex", "Ace", "Clutch", "Bug"]);
-        assert!(!browse.arrange(&settings, &library, false, Vec::new()), "nothing has changed");
+        assert!(!browse.arrange(&settings, &library, false, HashSet::new()), "nothing has changed");
         settings.show_hidden = true;
-        browse.arrange(&settings, &library, false, vec![native_path("D:\\Clips\\Clutch.mp4")]);
+        browse.arrange(&settings, &library, false, HashSet::from([native_path("D:\\Clips\\Clutch.mp4")]));
         assert_eq!((names(&browse), browse.shown.dirs[1].hidden), (["Apex", "Old", "Ace", "Bug"].map(String::from).to_vec(), true));
         (settings.show_hidden, settings.sort) = (false, Sort::Size);
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!(names(&browse), ["Apex", "Clutch", "Bug", "Ace"]);
         assert_eq!((browse.shown.sizes[1].as_str(), browse.shown.days.len()), ("7.0 MB", 0));
         // the favourites are from everywhere, and nothing is one any more that isn't in the library
         library.star(&native_path("E:\\Best\\Cup.mp4"), true);
         browse.favourites = Some(vec![entry("D:\\Clips\\Bug.mp4", 3, 7), entry("E:\\Best\\Cup.mp4", 8, 2), entry("E:\\Best\\Gone.mp4", 9, 2)]);
-        browse.arrange(&settings, &library, true, Vec::new());
+        browse.arrange(&settings, &library, true, HashSet::new());
         assert_eq!((names(&browse), browse.shown.sizes[1].as_str()), (["Bug", "Cup"].map(String::from).to_vec(), "2.0 MB"));
         assert!(browse.shown.captions[1].more.ends_with(" · Best") && !browse.shown.captions[0].more.contains("Clips"));
         // the search goes through the folders as well, once they have been looked through
         browse.typed = " c ".into();
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!(names(&browse), ["Clutch", "Ace"]);
         browse.all = Some(vec![entry("D:\\Clips\\Ace.mp4", 1, 5), entry("D:\\Clips\\Apex\\Cache.mp4", 9, 1)]);
         browse.changed();
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!(names(&browse), ["Ace", "Cache"]);
         assert!(browse.shown.captions[1].more.ends_with(" · Apex"));
         // what was found stays while it is looked for again, and what is renamed or gone is so at once
         browse.refresh();
         browse.renamed(&native_path("D:\\Clips\\Ace.mp4"), &native_path("D:\\Clips\\Ice.mp4"));
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!(names(&browse), ["Ice", "Cache"]);
         // also when the folder it is in is called something else
         browse.renamed(&native_path("D:\\Clips\\Apex"), &native_path("D:\\Clips\\Legends"));
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!(browse.shown.clips[1].path, native_path("D:\\Clips\\Legends\\Cache.mp4"));
-        browse.gone(&native_path("D:\\Clips\\Legends\\Cache.mp4"));
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.gone(&Paths::of([native_path("D:\\Clips\\Legends\\Cache.mp4").as_path()]));
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!(names(&browse), ["Ice"]);
         // and what is moved out of the directory is no longer found in it
         browse.renamed(&native_path("D:\\Clips\\Ice.mp4"), &native_path("D:\\Ice.mp4"));
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert!(names(&browse).is_empty());
         assert!(browse.end_search() || browse.typed.is_empty());
         browse.renamed(&native_path("D:\\Clips\\Clutch.mp4"), &native_path("D:\\Clips\\Apex\\Clutch.mp4"));
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert!(!names(&browse).contains(&"Clutch".to_owned()) && !names(&browse).is_empty());
     }
 
@@ -680,11 +703,11 @@ mod tests {
             // as if it had been read
             browse.listed = true;
             browse.changed();
-            browse.arrange(&settings, &library, starred, Vec::new());
+            browse.arrange(&settings, &library, starred, HashSet::new());
             browse.shown.dirs.first().is_some_and(|dir| in_bin(&dir.path))
         };
         browse.select(native_path("D:\\Clips"));
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert!(browse.shown.dirs.is_empty(), "not before it is known what else there is");
         assert!(seen(&mut browse, false) && !seen(&mut browse, true));
         // with nothing but that, it is still said that there are no clips
@@ -731,14 +754,57 @@ mod tests {
         assert!(!browse.end_search(), "there is nothing to search in");
         assert_eq!(show(&mut browse, &["1.mp4"]).1, "Ace Bug");
         // one is back in its place, and another one is gone for good
+        let binned = |name: &str| Paths::of([folder::bin().join(name).as_path()]);
+        browse.unbinned(&binned("1.mp4"));
         browse.renamed(&folder::bin().join("1.mp4"), &native_path("D:\\Clips\\Ace.mp4"));
-        browse.gone(&folder::bin().join("3.mp4"));
+        browse.gone(&binned("3.mp4"));
         assert_eq!((show(&mut browse, &[]).1, browse.says(&Context::default())), ("Ace".into(), None));
-        browse.gone(&folder::bin().join("2.mp4"));
+        browse.gone(&binned("2.mp4"));
         assert_eq!((show(&mut browse, &[]).1, browse.says(&Context::default())), (String::new(), Some("No Deleted Clips")));
         browse.leave_bin();
-        browse.arrange(&settings, &library, false, Vec::new());
+        browse.arrange(&settings, &library, false, HashSet::new());
         assert_eq!((names(&browse), browse.trail().len()), (vec![shell::BIN.to_owned(), "Here".into()], 1));
+    }
+
+    #[test]
+    fn whoever_waits_for_the_bin_is_woken_by_the_answer_and_not_before() {
+        let mut browse = Browse::default();
+        browse.select(native_path("D:\\Clips"));
+        browse.turn_to_bin(true);
+        let says = |browse: &Browse| {
+            let (ctx, woken) = (Context::default(), std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+            let wakes = woken.clone();
+            ctx.set_request_repaint_callback(move |info| wakes.lock().unwrap().push(info.delay));
+            let says = browse.says(&ctx);
+            let woken = woken.lock().unwrap().clone();
+            (says, woken)
+        };
+        // once, for the word
+        let (said, woken) = says(&browse);
+        assert!(said.is_none() && matches!(woken[..], [delay] if !delay.is_zero() && delay <= SOON + Duration::from_millis(1)), "{woken:?}");
+        browse.entered = Instant::now().checked_sub(SOON);
+        assert_eq!(says(&browse), (Some("Loading"), Vec::new()));
+        // the same for a directory
+        browse.leave_bin();
+        browse.since = Instant::now().checked_sub(SOON);
+        assert_eq!(says(&browse), (Some("Loading"), Vec::new()));
+    }
+
+    #[test]
+    fn a_bin_that_may_not_be_looked_into_is_known_as_soon_as_the_system_says_so() {
+        let (ctx, library) = (Context::default(), Library::default());
+        let mut browse = Browse::default();
+        browse.select(native_path("D:\\Clips"));
+        browse.turn_to_bin(true);
+        let (answer, dug) = channel();
+        browse.dug = Later::Coming(dug);
+        browse.poll(&ctx, &library, false);
+        assert!(!browse.is_shut_out(), "nobody knows yet");
+        answer.send(Err(Closed)).unwrap();
+        browse.poll(&ctx, &library, false);
+        assert!(browse.is_shut_out());
+        browse.leave_bin();
+        assert!(!browse.is_shut_out() && browse.closed, "and stays so for the next click");
     }
 
     #[test]

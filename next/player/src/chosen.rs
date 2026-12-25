@@ -80,8 +80,7 @@ fn same_language(a: &str, b: &str) -> bool {
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    let whole = |path: &Path| folder::spelled(&std::path::absolute(path).unwrap_or(path.to_path_buf()));
-    whole(a) == whole(b)
+    folder::whole(a) == folder::whole(b)
 }
 
 /// One that says less than everything, or more: a comment on the film, or only what is said in another language.

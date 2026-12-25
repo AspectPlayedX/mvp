@@ -14,12 +14,12 @@ use recoder::{BlurConfig, Canceller, CutOptions, Part};
 
 use super::picked::clips;
 use super::sound::Heard;
-use super::files::RESTORE_FIRST;
+use super::files::{Deeds, RESTORE_FIRST};
 use super::{files, Facts, Player};
 use crate::chosen::same_file;
 use crate::clock::{clock, length, Detail};
 use crate::features::Feature;
-use crate::folder::in_bin;
+use crate::folder::{in_bin, Paths};
 use crate::input::GROUND;
 use crate::library::rebased;
 use crate::native::{self, Progress};
@@ -168,7 +168,7 @@ impl Errand {
         let all = self.steps.iter().flat_map(|step| match step {
             Step::Replace { original, .. } => vec![original.as_path()],
             Step::Exchange(swaps) => swaps.iter().flat_map(|swap| swap.originals.iter().chain([&swap.made.file])).map(PathBuf::as_path).collect(),
-            Step::GoBack(all) => all.iter().flat_map(Back::places).collect(),
+            Step::GoBack(all) => all.iter().flat_map(|back| back.places().chain(back.binned().map(|(data, _)| data))).collect(),
             _ => Vec::new(),
         });
         all.collect()
@@ -385,6 +385,10 @@ fn can_replace(buttons: &[(&'static str, Do)]) -> bool {
 /// Whether there is more to do with the files after that, and so the buttons stay.
 fn leaves_more(buttons: &[(&'static str, Do)], what: &Do) -> bool {
     matches!(what, Do::Copy(..)) || matches!(what, Do::CopyAll(_) | Do::Show(_)) && buttons.iter().any(|(_, what)| moves(what))
+}
+
+fn only_what_can_be_undone(buttons: &mut Vec<(&'static str, Do)>, deeds: &Deeds) {
+    buttons.retain(|(_, what)| !matches!(what, Do::Undo(when) if !deeds.has(*when)));
 }
 
 /// Whoever plays what was made is likely to want it in the original's place after that: only Play has done its work then.
@@ -775,6 +779,13 @@ impl Player {
         self.jobs.aside.retain(|(_, actions)| !made(actions));
     }
 
+    /// Nothing offers to take back what can't be any more. Whatever else was offered along with that still is.
+    pub(super) fn withdraw_undone(&mut self) {
+        let toasts = self.toast.iter_mut().map(|toast| &mut toast.actions).chain(self.jobs.aside.iter_mut().map(|(_, actions)| actions));
+        let all = self.jobs.done.iter_mut().map(|done| &mut done.buttons).chain(toasts);
+        all.for_each(|buttons| only_what_can_be_undone(buttons, &self.deeds));
+    }
+
     /// The same kind of thing for several clips, one after the other. They are told of together.
     pub(super) fn run_all(&mut self, ctx: &Context, all: Vec<(PathBuf, Step)>, replace: bool) {
         if !self.is_batch_running() {
@@ -1000,10 +1011,9 @@ impl Player {
         if swap.part {
             self.watched.leave(original, 0.0);
         }
-        for gone in others.iter().map(PathBuf::as_path).chain([was]).filter(|gone| gone != there) {
-            self.start.gone(gone);
-            self.clips.gone(gone);
-        }
+        let gone = Paths::of(others.iter().map(PathBuf::as_path).chain([was]).filter(|gone| !same_file(gone, there)));
+        self.start.gone(&gone);
+        self.clips.gone(&gone);
         // in another format it has another ending, and is the same clip to whoever knows it. So is what it was until now
         for old in [original, was].into_iter().filter(|old| old != there) {
             self.relocated(old, there);
@@ -1812,6 +1822,7 @@ mod tests {
         assert!(jobs.is_replacing() && !jobs.cut.as_ref().unwrap().errand.is_long());
         let moving = |file: &str| jobs.is_moving(&[file.into()]);
         assert_eq!([moving("a"), moving("a - Blur"), moving("b")], [true, true, false]);
+        assert!(moving("bin"), "nor with the original in the bin");
         for next in [recode("a", false), recode("a - Blur", false), merge(vec![part("b", None), part("a", None)])] {
             jobs.queue(next);
             assert!(jobs.next().is_none());
@@ -1887,5 +1898,15 @@ mod tests {
         // and so does what takes that back
         let undo = || ("Undo", Do::Undo(Instant::now()));
         assert!(leaves_more(&[copy(), undo()], &copy().1) && !leaves_more(&[copy(), undo()], &undo().1));
+    }
+
+    #[test]
+    fn nothing_offers_to_undo_what_cannot_be_undone_any_more() {
+        let mut deeds = Deeds::new();
+        let (gone, there) = (Instant::now(), Instant::now() + Duration::from_millis(5));
+        deeds.keep(there, super::super::files::Deed::Shifted(Vec::new()));
+        let mut buttons = vec![("Copy", Do::CopyAll(Vec::new())), ("Undo", Do::Undo(gone)), ("Undo", Do::Undo(there))];
+        only_what_can_be_undone(&mut buttons, &deeds);
+        assert!(matches!(buttons[..], [("Copy", _), (_, Do::Undo(when))] if when == there));
     }
 }

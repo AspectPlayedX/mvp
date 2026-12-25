@@ -2,7 +2,7 @@
 //! order.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -167,6 +167,26 @@ pub fn spelled(path: &Path) -> String {
     if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text.into_owned() }
 }
 
+/// The same for the whole way to it, wherever it was given from.
+pub fn whole(path: &Path) -> String {
+    spelled(&std::path::absolute(path).unwrap_or(path.to_path_buf()))
+}
+
+/// Several files, for asking of many others whether they are among them: there can be thousands of both, and comparing each with each
+/// takes seconds.
+#[derive(Debug, Default)]
+pub struct Paths(HashSet<String>);
+
+impl Paths {
+    pub fn of<'a>(files: impl IntoIterator<Item = &'a Path>) -> Paths {
+        Paths(files.into_iter().map(whole).collect())
+    }
+
+    pub fn has(&self, file: &Path) -> bool {
+        !self.0.is_empty() && self.0.contains(&whole(file))
+    }
+}
+
 /// Reads folders on a thread: one on a sleeping disk or a network drive can take seconds.
 #[derive(Default)]
 pub struct Folder {
@@ -174,7 +194,7 @@ pub struct Folder {
     entries: Vec<Entry>,
     reading: Option<Receiver<Vec<Entry>>>,
     /// on their way to the Recycle Bin: whoever reads the folder now still finds them, but nobody wants them
-    leaving: Vec<PathBuf>,
+    leaving: HashSet<PathBuf>,
     /// Clips that were in it and aren't any more: whoever goes on from one of them goes on from its place.
     gone: Vec<Entry>,
     /// they are listed by name, whatever they are called
@@ -263,23 +283,25 @@ impl Folder {
         self.entries.get(to).map(|e| e.path.as_path())
     }
 
-    /// It is being recycled, and not offered any more.
-    pub fn leaves(&mut self, path: &Path) {
+    /// They are being recycled, and not offered any more.
+    pub fn leaves(&mut self, files: &[PathBuf]) {
         self.changes += 1;
-        self.gone.extend(self.entries.extract_if(.., |e| e.path == path));
-        self.leaving.push(path.to_path_buf());
+        self.leaving.extend(files.iter().cloned());
+        self.gone.extend(self.entries.extract_if(.., |e| self.leaving.contains(&e.path)));
     }
 
-    /// It has gone, or stays after all: from the next reading on, what is found there counts.
-    pub fn has_left(&mut self, path: &Path) {
-        self.leaving.retain(|p| p != path);
+    /// They have gone, or stay after all: from the next reading on, what is found there counts.
+    pub fn has_left<'a>(&mut self, files: impl IntoIterator<Item = &'a PathBuf>) {
+        for file in files {
+            self.leaving.remove(file);
+        }
     }
 
     pub fn is_leaving(&self, path: &Path) -> bool {
-        self.leaving.iter().any(|p| p == path)
+        self.leaving.contains(path)
     }
 
-    pub fn leaving(&self) -> Vec<PathBuf> {
+    pub fn leaving(&self) -> HashSet<PathBuf> {
         self.leaving.clone()
     }
 }
@@ -367,25 +389,24 @@ pub fn inside(dir: &Path, hidden: &Hidden) -> Inside {
 }
 
 /// The newest video of one folder, apart from those that are `leaving`.
-pub fn newest_in(dir: &Path, leaving: &[PathBuf]) -> Option<PathBuf> {
+pub fn newest_in(dir: &Path, leaving: &HashSet<PathBuf>) -> Option<PathBuf> {
     videos_in(dir).into_iter().filter(|e| !leaving.contains(&e.path)).max_by_key(|e| e.made).map(|e| e.path)
 }
 
 /// Every video in a folder and in those in it, so many folders deep. What is hidden is left out.
 fn walk(dir: &Path, deep: u32, hidden: &Hidden, found: &mut Vec<Entry>) {
     found.extend(videos_in(dir));
-    if deep == 0 {
-        return;
+    if deep > 0 {
+        ways_on(dir, hidden).iter().for_each(|dir| walk(dir, deep - 1, hidden, found));
     }
-    let Ok(read) = std::fs::read_dir(dir) else { return };
+}
+
+/// The folders in it that are looked through for more. The bin isn't: there is nothing to be found in it, and it can be large.
+fn ways_on(dir: &Path, hidden: &Hidden) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
     // a link could lead anywhere, or round in a circle
     let is_folder = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) && !e.file_name().to_string_lossy().starts_with('.');
-    for e in read.flatten().filter(is_folder).take(200) {
-        let dir = e.path();
-        if !hidden.is(&dir) {
-            walk(&dir, deep - 1, hidden, found);
-        }
-    }
+    read.flatten().filter(is_folder).take(200).map(|e| e.path()).filter(|dir| !hidden.is(dir) && !in_bin(dir)).collect()
 }
 
 /// All there is in this folder, for a search.
@@ -502,10 +523,10 @@ mod tests {
         assert_eq!(folder.place(&at("4d7e.mp4")), Some((3, 4)));
         assert_eq!(folder.beside(&at("4d7e.mp4"), -1), Some(at("c91b.mp4").as_path()));
         // the same once it is on its way out, and once it has gone
-        folder.leaves(&at("4d7e.mp4"));
+        folder.leaves(&[at("4d7e.mp4")]);
         assert_eq!([-1, 1].map(|by| folder.beside(&at("4d7e.mp4"), by)), [Some(at("c91b.mp4").as_path()), Some(at("a002.mp4").as_path())]);
         std::fs::remove_file(at("4d7e.mp4")).unwrap();
-        folder.has_left(&at("4d7e.mp4"));
+        folder.has_left(&[at("4d7e.mp4")]);
         read(&mut folder, &at("c91b.mp4"));
         assert_eq!([-1, 1].map(|by| folder.beside(&at("4d7e.mp4"), by)), [Some(at("c91b.mp4").as_path()), Some(at("a002.mp4").as_path())]);
         // one that nobody has seen here is taken for the newest
@@ -530,7 +551,7 @@ mod tests {
         assert_eq!(newest_in(&dir, &folder.leaving()), Some(dir.join("Clip 9.MP4")));
         // on its way to the bin: its neighbours on both sides are still found
         let nine = dir.join("Clip 9.MP4");
-        folder.leaves(&nine);
+        folder.leaves(std::slice::from_ref(&nine));
         assert_eq!(folder.place(&nine), None);
         assert_eq!(folder.beside(&nine, 1), Some(dir.join("Clip 10.mp4").as_path()));
         assert_eq!(folder.beside(&nine, -1), Some(dir.join("clip 1.mkv").as_path()));
@@ -539,7 +560,7 @@ mod tests {
         assert_eq!((folder.place(&nine), folder.place(&dir.join("Clip 10.mp4"))), (None, Some((2, 2))));
         assert_eq!(newest_in(&dir, &folder.leaving()), Some(dir.join("Clip 10.mp4")));
         // it stays after all
-        folder.has_left(&nine);
+        folder.has_left([&nine]);
         read(&mut folder, &dir.join("Clip 10.mp4"));
         assert_eq!(folder.place(&nine), Some((2, 3)));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -620,14 +641,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_among_others_in_whatever_letters_it_was_given() {
+        let files = Paths::of([native_path("D:\\$RECYCLE.BIN\\S-1-5-21\\$RABC123.mp4"), "here.mp4".into()].iter().map(PathBuf::as_path));
+        assert!(files.has(&native_path("D:\\$RECYCLE.BIN\\S-1-5-21\\$RABC123.mp4")) && files.has(&std::path::absolute("here.mp4").unwrap()));
+        assert_eq!(files.has(&native_path("D:\\$Recycle.Bin\\S-1-5-21\\$rabc123.mp4")), !cfg!(target_os = "linux"));
+        assert!(!files.has(&native_path("D:\\$RECYCLE.BIN\\S-1-5-21")) && !Paths::default().has(Path::new("here.mp4")));
+    }
+
+    #[test]
     fn a_whole_drive_does_not_list_what_was_deleted_from_it() {
         let [data, note] = ["$RABC123.mp4", "$IABC123.mp4"].map(|name| format!("{DISK_BIN}/{name}"));
         let within = format!("{DISK_BIN}/$RXYZ987/b.mp4");
         let dir = place("drive", &[(&data, 1), (&note, 1), (&within, 1), ("Apex/a.mp4", 5)]);
         assert_eq!(told(&newest_under(std::slice::from_ref(&dir), 9, &Hidden::default())), ["a"]);
         assert_eq!(told(&all_under(&dir, &Hidden::default())), ["a"]);
+        assert_eq!(ways_on(&dir, &Hidden::default()), [dir.join("Apex")], "nobody even looks into it");
         let bin = dir.join(DISK_BIN);
-        assert_eq!((first_in(&bin), newest_in(&bin, &[]), inside(&bin, &Hidden::default()).clips), (None, None, 0));
+        assert_eq!((first_in(&bin), newest_in(&bin, &HashSet::new()), inside(&bin, &Hidden::default()).clips), (None, None, 0));
         let mut folder = Folder::default();
         read(&mut folder, &dir.join(&data));
         assert_eq!((folder.place(&dir.join(&data)), folder.beside(&dir.join(&data), 1), folder.beside(&dir.join(&data), -1)), (None, None, None));

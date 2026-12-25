@@ -519,6 +519,11 @@ impl Player {
 
     /// From here on it is about this file, and no longer about the one before.
     fn take_up(&mut self, ctx: &Context, path: &Path) {
+        // the page has read all the notes; one from anywhere else has to be asked for
+        let trashed = in_bin(path).then(|| self.trashed(path).cloned().or_else(|| shell::find(path))).flatten();
+        // on the page it is spelled one way, whoever has handed it over
+        let known = trashed.as_ref().map(|trashed| trashed.data().to_path_buf());
+        let path = known.as_deref().unwrap_or(path);
         self.keep_place();
         self.resumed = false;
         self.error = None;
@@ -539,8 +544,6 @@ impl Player {
             self.peek.row(For::Clips, [], [0, 0]);
         }
         self.start.rest();
-        // the page has read all the notes; one from anywhere else has to be asked for
-        let trashed = in_bin(path).then(|| self.trashed(path).cloned().or_else(|| shell::find(path))).flatten();
         self.clip = Some(Clip::new(path, trashed));
         self.folder.read(ctx, path);
         if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty() && !in_bin(p)) {

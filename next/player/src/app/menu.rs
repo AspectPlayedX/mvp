@@ -2,6 +2,7 @@
 //! about the player. And the one of a clip in a list, which is about that file, whatever is open.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -235,7 +236,8 @@ impl Player {
         };
         theme::menu_head(ui, &picked::clips(clips.len()), &recoder::human_size(clips.iter().map(|e| e.size).sum()));
         if clips.iter().any(|e| in_bin(&e.path)) {
-            if clips.iter().any(|e| self.trashed(&e.path).is_some_and(|trashed| trashed.file.is_absolute())) {
+            let files: HashSet<&Path> = clips.iter().map(|e| e.path.as_path()).collect();
+            if self.start.browse.binned().iter().any(|trashed| trashed.file.is_absolute() && files.contains(trashed.data())) {
                 item(ui, "Restore", "R", false, Choice::Restore);
             }
             item(ui, "Delete", "Delete", false, Choice::Purge);

@@ -23,6 +23,7 @@ use recoder::{
 };
 
 use crate::chosen::same_file;
+use crate::folder::Paths;
 use crate::library::rebased;
 use crate::shell::{self, Trashed};
 use crate::upload::{self, Host, Shared};
@@ -158,9 +159,14 @@ impl Back {
         self.own && self.was == file
     }
 
-    /// Whether this is one of the originals in the bin.
-    pub fn needs(&self, binned: &Path) -> bool {
-        self.binned.iter().any(|trashed| same_file(trashed.data(), binned))
+    /// Where each of them lies in the bin, as far as the system tells, and where it was.
+    pub fn binned(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.binned.iter().rev().map(|trashed| (trashed.data(), trashed.file.as_path())).filter(|(data, _)| !data.as_os_str().is_empty())
+    }
+
+    /// Whether an original is among these files in the bin.
+    pub fn needs(&self, binned: &Paths) -> bool {
+        self.binned.iter().any(|trashed| binned.has(trashed.data()))
     }
 
     /// Every place it has to do with.
@@ -729,7 +735,9 @@ impl Job<'_> {
             patiently(|| shell::move_to(there, &beside)).inspect_err(|_| put_back(there, &copy))?;
             aside = beside;
         }
-        patiently(|| (self.world.restore)(binned)).inspect_err(|_| put_back(&aside, &copy))?;
+        // somebody may be watching an original in the bin, and goes on from its place in a moment
+        let freed = back.binned().try_for_each(|(data, _)| if self.let_go(data)? { Ok(()) } else { Err(IN_USE.to_owned()) });
+        freed.and_then(|()| patiently(|| (self.world.restore)(binned))).inspect_err(|_| put_back(&aside, &copy))?;
         if !is_there {
             return Ok(None);
         }
@@ -1357,6 +1365,32 @@ mod tests {
         assert_eq!(undo(&room, WORLD, &[first]), ["0 is back"]);
         assert_eq!(all_of(&room.folder).into_iter().filter(|(file, ..)| *file == room.clip).collect::<Vec<_>>(), before);
         assert_eq!(all_of(&room.folder).len(), 3, "and nothing of it is lost");
+    }
+
+    #[test]
+    fn an_original_that_is_watched_in_the_bin_is_let_go_of_before_it_comes_back() {
+        let Some(room) = Room::new("watched") else { return };
+        let (made, [one, two, three]) = merged(&room);
+        let back = exchanged(&room, WORLD, &made, &[&one, &two, &three]);
+        let binned: Vec<(PathBuf, PathBuf)> = back.binned().map(|(data, file)| (data.into(), file.into())).collect();
+        assert!(binned.iter().map(|(_, file)| file).eq([&one, &two, &three]) && binned.iter().all(|(data, _)| data.exists()));
+        let asked = |back: &Back| {
+            let mut asked = Vec::new();
+            room.run(WORLD, vec![Step::GoBack(vec![back.clone()])], &Canceller::default(), |msg| {
+                if let Msg::LetGo { file, .. } = msg {
+                    asked.push((file.clone(), file.exists(), one.exists()));
+                }
+            });
+            asked
+        };
+        // where nothing comes back, nobody who watches it is disturbed
+        let kept = fs::read(&back.there).unwrap();
+        fs::write(&back.there, "another").unwrap();
+        assert_eq!(asked(&back), [(back.there.clone(), true, false)]);
+        fs::write(&back.there, kept).unwrap();
+        fs::File::options().write(true).open(&back.there).unwrap().set_modified(back.left.unwrap().1).unwrap();
+        assert!(asked(&back).into_iter().eq([&back.there].into_iter().chain(binned.iter().map(|(data, _)| data)).map(|file| (file.clone(), true, false))));
+        assert!(binned.iter().all(|(data, file)| file.exists() && !data.exists()));
     }
 
     #[test]

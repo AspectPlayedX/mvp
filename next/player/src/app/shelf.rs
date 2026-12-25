@@ -424,6 +424,12 @@ impl Shown {
         self.dirs.iter().all(|dir| in_bin(&dir.path)) && self.clips.is_empty()
     }
 
+    /// Where the keyboard begins: at the first folder or else the newest clip, and at the way to the bin only where there is neither.
+    fn first(&self) -> usize {
+        let folder = self.dirs.iter().position(|dir| !in_bin(&dir.path));
+        folder.or((!self.clips.is_empty()).then_some(self.dirs.len())).unwrap_or(0)
+    }
+
     fn at(&self, i: usize) -> &Path {
         if i < self.dirs.len() { &self.dirs[i].path } else { &self.clips[i - self.dirs.len()].path }
     }
@@ -469,9 +475,9 @@ impl Player {
         // back from a dialog or a menu that was opened for it
         let go = go || sought.is_some() || (free && self.start.near && ctx.input(|i| !i.pointer.any_down()));
         self.start.cursor = sought.or(self.start.cursor.take());
-        // back to where the keyboard was, or else to the first
+        // back to where the keyboard was, or else to where it begins
         let there = |cursor: &Option<PathBuf>| (0..shown.count()).find(|i| cursor.as_deref() == Some(shown.at(*i)));
-        let mut begin = go.then(|| there(&self.start.cursor).unwrap_or(0)).filter(|_| shown.count() > 0);
+        let mut begin = go.then(|| there(&self.start.cursor).unwrap_or_else(|| shown.first())).filter(|_| shown.count() > 0);
         if let Some((way, from)) = self.start.way.take().and_then(|way| Some((way, there(&self.start.cursor)?))) {
             begin = shelf.beside(from, way);
             if begin.is_none() {
@@ -814,6 +820,24 @@ mod tests {
         // nor is it waited for what is in the bin
         let bin = Dir { path: crate::folder::bin().to_path_buf(), inside: None, hidden: false };
         assert_eq!(lit(&Shown::of(vec![bin, dir("Old", &[9, 2], false)], Vec::new(), None, at(100)), &[]).as_deref(), Some("Old/9.mp4"));
+    }
+
+    #[test]
+    fn the_keyboard_begins_at_the_bin_only_where_there_is_nothing_else() {
+        let dir = |path: &Path| Dir { path: path.to_path_buf(), inside: None, hidden: false };
+        let clip = |path: PathBuf| Entry { path, made: SystemTime::UNIX_EPOCH, size: 1 };
+        let bin = crate::folder::bin();
+        let first = |dirs: &[&Path], clips: &[&str]| {
+            let shown = Shown::of(dirs.iter().map(|path| dir(path)).collect(), clips.iter().map(|name| clip(name.into())).collect(), None, SystemTime::UNIX_EPOCH);
+            shown.at(shown.first()).to_path_buf()
+        };
+        assert_eq!(first(&[bin], &["new.mp4", "old.mp4"]), Path::new("new.mp4"));
+        assert_eq!(first(&[bin, Path::new("Apex")], &["new.mp4"]), Path::new("Apex"), "as where there is no bin");
+        assert_eq!(first(&[Path::new("Apex")], &["new.mp4"]), Path::new("Apex"));
+        assert_eq!(first(&[bin], &[]), bin);
+        // on the page of the bin
+        let last = bin.join("2.mp4");
+        assert_eq!(first(&[], &[last.to_str().unwrap(), "1.mp4"]), last);
     }
 
     #[test]

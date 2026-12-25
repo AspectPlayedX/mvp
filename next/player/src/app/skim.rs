@@ -10,6 +10,7 @@ use eframe::egui::{Context, TextureHandle, TextureOptions, Vec2};
 use recoder::{Canceller, MediaInfo, Reel, Tools};
 
 use super::start::Start;
+use crate::folder::Paths;
 use crate::later::Later;
 use crate::peek::{Peek, Picture};
 use crate::reel::{self, Preview};
@@ -152,6 +153,12 @@ impl Rolls {
         self.kept.retain(|(kept, _)| kept != path);
         self.known.remove(path);
         self.readied.retain(|other| other != path);
+    }
+
+    pub fn gone(&mut self, files: &Paths) {
+        self.kept.retain(|(path, _)| !files.has(path));
+        self.known.retain(|path, _| !files.has(path));
+        self.readied.retain(|path| !files.has(path));
     }
 }
 

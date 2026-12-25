@@ -10,6 +10,7 @@ use super::super::files::Deed;
 use super::super::Player;
 use super::{Do, Job, Then};
 use crate::chosen::{same_file, Choice};
+use crate::folder::Paths;
 use crate::panels::Piece;
 use crate::trim::Trim;
 use crate::watched::Seen;
@@ -134,6 +135,21 @@ impl Player {
     /// The originals have their places again. `to`: where the new file is now, if it isn't in the bin.
     pub(super) fn returned(&mut self, ctx: &Context, replaced: &Replaced, to: Option<&Path>) {
         self.settle_back(replaced, to);
+        // one that somebody was watching in the bin goes on in its place, and sounds as it did there
+        let open = self.clip.as_ref().map(|clip| clip.path.clone()).unwrap_or_default();
+        let mut watched = None;
+        self.start.browse.unbinned(&Paths::of(replaced.back.binned().map(|(data, _)| data)));
+        for (data, file) in replaced.back.binned() {
+            let chosen = self.hearing.chosen_for(data);
+            self.relocated(data, file);
+            if chosen.is_some() {
+                self.hearing.choose_for(file, chosen);
+            }
+            watched = watched.or(same_file(data, &open).then_some(file));
+        }
+        if watched.is_some() {
+            return self.goes_on(ctx, &open, watched);
+        }
         let (there, originals) = (&replaced.back.there, replaced.back.originals().map(Path::to_path_buf).collect::<Vec<_>>());
         self.read_again(ctx, &originals);
         let Some(stopped) = self.stopped.take_if(|stopped| same_file(&stopped.file, there)) else {

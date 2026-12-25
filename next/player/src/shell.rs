@@ -433,6 +433,8 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     if file.exists() {
         return Err("Cancelled".into());
     }
+    // spelled the way the page of the bin has it
+    let data = data.map(|data| find(&data).map_or(data, |there| there.data));
     Ok(data.map(|data| {
         let note = note_about(&data).and_then(|note| read_note(&std::fs::read(note).ok()?));
         let (now, meta) = (SystemTime::now(), data.metadata().ok());
@@ -565,6 +567,13 @@ fn disks() -> Vec<Vec<PathBuf>> {
     found
 }
 
+/// The same with its last name as that is on the disk, whatever letters somebody else has written it in. A link has the name of what it
+/// leads to there, which isn't meant.
+fn as_on_disk(path: &Path) -> PathBuf {
+    let same = |real: &Path| Some(path.with_file_name(real.file_name()?)).filter(|real| spelled(real) == spelled(path));
+    path.canonicalize().ok().and_then(|real| same(&real)).unwrap_or_else(|| path.to_path_buf())
+}
+
 fn bins() -> Vec<Bin> {
     let Some(number) = own_number() else { return Vec::new() };
     let within = |top: &Path| top.join("$Recycle.Bin").join(&number);
@@ -642,6 +651,12 @@ fn on_this_disk(was: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
 }
 
 impl Bin {
+    /// It is called "$Recycle.Bin" on one disk and "$RECYCLE.BIN" on another. Asks the disk.
+    fn named_by_disk(self) -> Bin {
+        let dir = self.dir.parent().zip(self.dir.file_name()).map(|(bin, number)| as_on_disk(bin).join(number));
+        Bin { dir: dir.unwrap_or_default(), ..self }
+    }
+
     /// Whether these are two folders and no links that lead elsewhere.
     fn is_there(&self) -> bool {
         self.dir.ancestors().take(2).all(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
@@ -695,10 +710,10 @@ pub fn list() -> Result<Vec<Trashed>, Closed> {
     let _quiet = Quiet::new();
     let look = |bin: Bin| {
         if !bin.far {
-            return bin.videos();
+            return bin.named_by_disk().videos();
         }
         let (tx, answer) = channel();
-        let _ = thread::Builder::new().spawn(move || tx.send(bin.videos()));
+        let _ = thread::Builder::new().spawn(move || tx.send(bin.named_by_disk().videos()));
         answer.recv_timeout(PATIENCE).unwrap_or_default()
     };
     let mut found: Vec<Trashed> = bins().into_iter().flat_map(look).collect();
@@ -706,9 +721,16 @@ pub fn list() -> Result<Vec<Trashed>, Closed> {
     Ok(found)
 }
 
-/// The one that lies there, if it is a video that was deleted.
+/// The one that lies there, if it is a video that was deleted. It is spelled as `list` does it, however it is asked for.
 pub fn find(data: &Path) -> Option<Trashed> {
-    bins().iter().find(|bin| data.parent() == Some(&bin.dir) && bin.is_there())?.look_at(data)
+    find_in(bins(), data)
+}
+
+fn find_in(bins: Vec<Bin>, data: &Path) -> Option<Trashed> {
+    let dir = spelled(data.parent()?);
+    let bin = bins.into_iter().find(|bin| spelled(&bin.dir) == dir)?.named_by_disk();
+    let data = as_on_disk(&bin.dir.join(data.file_name()?));
+    bin.is_there().then(|| bin.look_at(&data)).flatten()
 }
 
 /// Deletes it for good: this very file, and not another one that has its name in the bin since. The file goes first, so that one that
@@ -719,7 +741,7 @@ pub fn purge(trashed: &Trashed) -> Result<(), String> {
         // somebody else has emptied the bin
         return Ok(());
     }
-    let known = |t: &Trashed| (spelled(&t.file), t.when, t.made, t.size);
+    let known = |t: &Trashed| (t.data.clone(), spelled(&t.file), t.when, t.made, t.size);
     if find(data).is_none_or(|now| known(&now) != known(trashed)) {
         return Err("File Not Found".into());
     }
@@ -1079,7 +1101,7 @@ mod tests {
     }
     /// The one that lies there, as the page has it.
     fn listed(trashed: &Trashed) -> Option<Trashed> {
-        list().unwrap().into_iter().find(|t| spelled(&t.data) == spelled(&trashed.data))
+        list().unwrap().into_iter().find(|t| t.data == trashed.data)
     }
 
     fn is_whole(trashed: &Trashed) -> [bool; 2] {
@@ -1103,6 +1125,46 @@ mod tests {
             assert_eq!((listed(trashed), find(&trashed.data)), (None, None));
             std::fs::remove_file(&trashed.file).unwrap();
         }
+    }
+
+    /// The same path as somebody else may write it.
+    fn in_other_letters(path: &Path) -> PathBuf {
+        let text = path.to_str().unwrap();
+        let bin = text.find("\\$R").unwrap() + 1..text.find("\\S-1-").unwrap();
+        [text.replace(&text[bin.clone()], &text[bin.clone()].to_uppercase()), text.to_lowercase()].into_iter().find(|other| other != text).unwrap().into()
+    }
+
+    #[test]
+    fn a_clip_in_the_bin_is_known_in_whatever_letters_it_is_asked_for() {
+        let scratch = Scratch::new("letters");
+        let there = listed(&trash(&scratch.file("kept")).unwrap().unwrap()).unwrap();
+        for other in [in_other_letters(&there.data), there.data.to_str().unwrap().to_lowercase().into()] {
+            assert!(other != there.data && other.exists());
+            assert_eq!(find(&other).as_ref(), Some(&there), "and is then spelled as on the page");
+            // but only what is on the page goes for good
+            assert!(purge(&Trashed { data: other, ..there.clone() }).is_err());
+        }
+        assert_eq!((is_whole(&there), purge(&there)), ([true; 2], Ok(())));
+    }
+
+    #[test]
+    fn a_bin_is_called_what_it_is_called_on_its_disk() {
+        for name in ["$RECYCLE.BIN", "$Recycle.Bin"] {
+            let scratch = Scratch::new("other disk");
+            let dir = scratch.0.join(name).join("S-1-5-21");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("$RAAAAAA.mp4"), "far").unwrap();
+            std::fs::write(dir.join("$IAAAAAA.mp4"), note(2, scratch.0.join("Clip.mp4").to_str().unwrap())).unwrap();
+            let bin = || Bin { dir: scratch.0.join("$Recycle.Bin").join("S-1-5-21"), roots: vec![scratch.0.clone()], far: false };
+            let all = bin().named_by_disk().videos();
+            assert_eq!(all.iter().map(|t| t.data.to_str().unwrap()).collect::<Vec<_>>(), [dir.join("$RAAAAAA.mp4").to_str().unwrap()]);
+            for other in ["$Recycle.Bin", "$RECYCLE.BIN", "$recycle.bin"] {
+                let found = find_in(vec![bin()], &scratch.0.join(other).join("s-1-5-21").join("$raaaaaa.MP4"));
+                assert_eq!(found.as_ref(), all.first(), "{name} as {other}");
+            }
+        }
+        let nowhere = Path::new("C:\\Nowhere\\$Recycle.Bin");
+        assert_eq!(as_on_disk(nowhere), nowhere);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use super::picked::How;
 use super::start::{done, length_plate, picked_mark, star, thumbnail, Does, Look, Thumbnail, AGAIN, MOMENT, STAR};
 use super::{Facts, Player};
 use crate::clock::Day;
-use crate::folder::{self, Entry, Folder};
+use crate::folder::{self, Entry, Folder, Paths};
 use crate::later::Later;
 use crate::library::rebased;
 use crate::peek::{For, Picture};
@@ -119,11 +119,11 @@ impl Clips {
         (self.found, self.stars) = (Later::default(), Later::default());
     }
 
-    /// It is in the Recycle Bin.
-    pub fn gone(&mut self, path: &Path) {
-        self.all.retain(|e| e.path != path);
-        self.starred.retain(|e| e.path != path);
-        self.pictures.remove(path);
+    /// They are in the Recycle Bin.
+    pub fn gone(&mut self, files: &Paths) {
+        self.all.retain(|e| !files.has(&e.path));
+        self.starred.retain(|e| !files.has(&e.path));
+        self.pictures.retain(|path, _| !files.has(path));
     }
 
     /// Another file has its name now.

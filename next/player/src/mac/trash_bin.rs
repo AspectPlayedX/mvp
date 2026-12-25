@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::{autoreleasepool, Retained};
 use objc2_app_kit::NSWorkspace;
@@ -91,10 +91,8 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     let in_trash = in_trash.unwrap_or_default();
     let is_out_of_reach = File::open(&in_trash).is_err();
     let still_open = open.filter(|_| is_out_of_reach).and_then(OpenFile::new).map(Arc::new);
-    if in_trash.is_absolute() && !cfg!(test) {
-        remember(&in_trash, &file);
-    }
     let now = SystemTime::now();
+    remember(&in_trash, &file, now);
     Ok(Some(Trashed { file, in_trash, still_open, when: now, made: meta.modified().unwrap_or(now), size: meta.len() }))
 }
 
@@ -131,7 +129,7 @@ impl Trashed {
     fn go_back(&self) {
         let _ = match &self.still_open {
             Some(_) => trash(&self.file).map(drop),
-            None => move_to(&self.file, &self.in_trash),
+            None => move_to(&self.file, &self.in_trash).map(|()| remember(&self.in_trash, &self.file, SystemTime::now())),
         };
     }
 
@@ -157,28 +155,61 @@ pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
     Ok(())
 }
 
-/// Where clips were that this player has moved to the Trash: a line each, what it is called there, a tab, and where it was.
+/// Where clips were that this player has moved to the Trash: a line each, the last one first. What it is called there, where it was, and
+/// when that was, in seconds since 1970, with tabs between them. The first lines ever written don't say when.
 const REMEMBERED: &str = "recycled.txt";
 const MOST_REMEMBERED: usize = 1000;
 static WRITING: Mutex<()> = Mutex::new(());
 
-fn read_remembered(text: &str) -> HashMap<PathBuf, PathBuf> {
-    text.lines().filter_map(|line| line.split_once('\t')).map(|(there, was)| (there.into(), was.into())).filter(|(_, was): &(PathBuf, PathBuf)| was.is_absolute()).collect()
+#[derive(Clone, Debug, PartialEq)]
+struct Origin {
+    was: PathBuf,
+    when: Option<SystemTime>,
 }
 
-fn remembered() -> HashMap<PathBuf, PathBuf> {
+impl Origin {
+    /// Whether it is about the file that lies there since `moved`. Another one that came later may have got the same name, once the
+    /// first was gone.
+    fn is_of(&self, moved: Option<SystemTime>) -> bool {
+        /// full seconds are written down, and some disks count in twos
+        const ABOUT: Duration = Duration::from_secs(2);
+        self.when.zip(moved).is_none_or(|(when, moved)| moved <= when + ABOUT)
+    }
+}
+
+/// Of several lines about the same name the last one counts, which comes first.
+fn read_remembered(text: &str) -> HashMap<PathBuf, Origin> {
+    let mut origins = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let (Some(there), Some(was)) = (parts.next(), parts.next().map(PathBuf::from).filter(|was| was.is_absolute())) else { continue };
+        let when = parts.next().and_then(|when| UNIX_EPOCH.checked_add(Duration::from_secs(when.parse().ok()?)));
+        origins.entry(there.into()).or_insert(Origin { was, when });
+    }
+    origins
+}
+
+/// The same text with another line, and without what it said about that name before. None: such a path can't be written in a line.
+fn with_line(before: &str, there: &Path, was: &Path, when: SystemTime) -> Option<String> {
+    let there = there.display().to_string();
+    let line = format!("{there}\t{}\t{}", was.display(), when.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+    let others = before.lines().filter(|line| line.split('\t').next() != Some(&there));
+    let text = std::iter::once(line.as_str()).chain(others).take(MOST_REMEMBERED).map(|line| format!("{line}\n")).collect();
+    (line.matches(char::is_control).count() == 2).then_some(text)
+}
+
+fn remembered() -> HashMap<PathBuf, Origin> {
     let text = settings::folder().and_then(|dir| settings::read(&dir.join(REMEMBERED)).ok().flatten());
     text.map(|text| read_remembered(&text)).unwrap_or_default()
 }
 
-fn remember(there: &Path, was: &Path) {
-    let line = format!("{}\t{}", there.display(), was.display());
-    let Some(file) = settings::folder().map(|dir| dir.join(REMEMBERED)).filter(|_| line.matches(char::is_control).count() == 1) else { return };
+fn remember(there: &Path, was: &Path, when: SystemTime) {
+    let Some(file) = settings::folder().map(|dir| dir.join(REMEMBERED)).filter(|_| there.is_absolute() && !cfg!(test)) else { return };
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(before) = settings::read(&file) else { return };
-    let before = before.unwrap_or_default();
-    let text: String = std::iter::once(line.as_str()).chain(before.lines()).take(MOST_REMEMBERED).map(|line| format!("{line}\n")).collect();
-    let _ = settings::replace(&file, &text);
+    if let Some(text) = with_line(&before.unwrap_or_default(), there, was, when) {
+        let _ = settings::replace(&file, &text);
+    }
 }
 
 fn moved_there(file: &Path) -> Option<SystemTime> {
@@ -202,16 +233,18 @@ fn local_volumes() -> Vec<PathBuf> {
     list.iter().filter(is_local).map(path).filter(|path| path.starts_with("/Volumes")).collect()
 }
 
-fn look_at(in_trash: &Path, was: &HashMap<PathBuf, PathBuf>) -> Option<Trashed> {
+fn look_at(in_trash: &Path, origins: &HashMap<PathBuf, Origin>) -> Option<Trashed> {
     let meta = fs::symlink_metadata(in_trash).ok().filter(fs::Metadata::is_file)?;
-    let file = was.get(in_trash).cloned().or_else(|| in_trash.file_name().map(PathBuf::from)).filter(|file| is_video(file) && may_touch(file))?;
+    let moved = moved_there(in_trash);
+    let was = origins.get(in_trash).filter(|origin| origin.is_of(moved)).map(|origin| origin.was.clone());
+    let file = was.or_else(|| in_trash.file_name().map(PathBuf::from)).filter(|file| is_video(file) && may_touch(file))?;
     let made = meta.modified().ok()?;
-    Some(Trashed { file, in_trash: in_trash.to_path_buf(), still_open: None, when: moved_there(in_trash).unwrap_or(made), made, size: meta.len() })
+    Some(Trashed { file, in_trash: in_trash.to_path_buf(), still_open: None, when: moved.unwrap_or(made), made, size: meta.len() })
 }
 
-fn videos_in(trash: &Path, was: &HashMap<PathBuf, PathBuf>) -> Result<Vec<Trashed>, Closed> {
+fn videos_in(trash: &Path, origins: &HashMap<PathBuf, Origin>) -> Result<Vec<Trashed>, Closed> {
     match fs::read_dir(trash) {
-        Ok(read) => Ok(read.flatten().filter_map(|e| look_at(&e.path(), was)).collect()),
+        Ok(read) => Ok(read.flatten().filter_map(|e| look_at(&e.path(), origins)).collect()),
         Err(why) if why.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         Err(_) => Err(Closed),
     }
@@ -223,11 +256,11 @@ pub fn list() -> Result<Vec<Trashed>, Closed> {
     if cfg!(feature = "robot") && std::env::var_os("MVP_BIN").is_none() {
         return Ok(Vec::new());
     }
-    let was = remembered();
-    let mut found = videos_in(&home().ok_or(Closed)?.join(".Trash"), &was)?;
+    let origins = remembered();
+    let mut found = videos_in(&home().ok_or(Closed)?.join(".Trash"), &origins)?;
     let user = unsafe { libc::getuid() }.to_string();
     for disk in local_volumes() {
-        found.extend(videos_in(&disk.join(".Trashes").join(&user), &was).unwrap_or_default());
+        found.extend(videos_in(&disk.join(".Trashes").join(&user), &origins).unwrap_or_default());
     }
     found.sort_by_key(|trashed| std::cmp::Reverse(trashed.when));
     Ok(found)
@@ -342,8 +375,32 @@ mod tests {
     #[test]
     fn only_whole_lines_say_where_a_clip_was() {
         let text = "/Users/me/.Trash/a.mp4\t/Users/me/Movies/a.mp4\n/Users/me/.Trash/b.mp4\n/Users/me/.Trash/c.mp4\tc.mp4\n\n";
-        let was = read_remembered(text);
-        assert_eq!(was.into_iter().collect::<Vec<_>>(), [("/Users/me/.Trash/a.mp4".into(), "/Users/me/Movies/a.mp4".into())]);
+        let known = Origin { was: "/Users/me/Movies/a.mp4".into(), when: None };
+        assert_eq!(read_remembered(text).into_iter().collect::<Vec<_>>(), [("/Users/me/.Trash/a.mp4".into(), known)]);
+    }
+
+    #[test]
+    fn the_last_line_about_a_name_counts() {
+        let (there, at) = (Path::new("/Users/me/.Trash/a.mp4"), |seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+        // as it was written before lines said when, and one that somebody has broken
+        let old = "/Users/me/.Trash/a.mp4\t/Users/me/New/a.mp4\n/Users/me/.Trash/a.mp4\t/Users/me/Old/a.mp4\n/Users/me/.Trash/b.mp4\t/Users/me/b.mp4\tsoon\n";
+        let read = |text: &str, there: &Path| read_remembered(text).get(there).map(|origin| (origin.was.display().to_string(), origin.when));
+        assert_eq!(read(old, there), Some(("/Users/me/New/a.mp4".into(), None)));
+        let text = with_line(old, there, Path::new("/Users/me/Newest/a.mp4"), at(1_766_707_200) + Duration::from_millis(900)).unwrap();
+        assert_eq!(text, "/Users/me/.Trash/a.mp4\t/Users/me/Newest/a.mp4\t1766707200\n/Users/me/.Trash/b.mp4\t/Users/me/b.mp4\tsoon\n");
+        assert_eq!(read(&text, there), Some(("/Users/me/Newest/a.mp4".into(), Some(at(1_766_707_200)))));
+        assert_eq!(read(&text, Path::new("/Users/me/.Trash/b.mp4")), Some(("/Users/me/b.mp4".into(), None)));
+        assert_eq!(with_line("", there, Path::new("/Users/me/a\tb.mp4"), at(0)), None);
+    }
+
+    #[test]
+    fn a_file_that_got_the_name_later_was_somewhere_else() {
+        let at = |millis| Some(UNIX_EPOCH + Duration::from_millis(millis));
+        let origin = |when| Origin { was: "/Users/me/Movies/a.mp4".into(), when };
+        assert!(origin(at(5000)).is_of(at(4990)) && origin(at(5000)).is_of(at(5900)), "a moment before, in full seconds");
+        assert!(!origin(at(5000)).is_of(at(7001)));
+        // nobody can tell
+        assert!(origin(None).is_of(at(7001)) && origin(at(5000)).is_of(None));
     }
 
     #[test]
@@ -355,10 +412,15 @@ mod tests {
             fs::write(trash.join(name), name).unwrap();
         }
         let known = scratch.0.join("a.mp4");
-        let found = videos_in(&trash, &HashMap::from([(trash.join("a 2.mp4"), known.clone())])).unwrap();
+        let origins = |when| HashMap::from([(trash.join("a 2.mp4"), Origin { was: known.clone(), when })]);
+        let found = videos_in(&trash, &origins(Some(SystemTime::now()))).unwrap();
         // nobody knows where the other one is from, so this could be anybody's
         assert_eq!(found.iter().map(|t| (&t.file, t.size)).collect::<Vec<_>>(), [(&known, 7)]);
         assert!(found[0].when.elapsed().is_ok_and(|ago| ago < Duration::from_secs(60)));
+        // nor where one is from that has got the name since
+        if moved_there(&trash.join("a 2.mp4")).is_some() {
+            assert_eq!(videos_in(&trash, &origins(Some(UNIX_EPOCH))).unwrap().len(), 0);
+        }
 
         let other = Trashed { size: 8, ..found[0].clone() };
         assert_eq!(purge(&other), Err("File Not Found".into()));

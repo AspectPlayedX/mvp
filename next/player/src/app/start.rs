@@ -20,7 +20,7 @@ use super::shelf::{margin, some, Anchor, Chose, Far, Shown, Sizes, Zoom};
 use super::skim::{Rolls, Skim};
 use super::{Facts, Player};
 use crate::clock::{clock, Day, Detail};
-use crate::folder::{self, Entry};
+use crate::folder::{self, Entry, Paths};
 use crate::later::Later;
 use crate::folder_art::{Art, Bin};
 use crate::library::{rebased, Hidden, Library};
@@ -67,7 +67,7 @@ pub struct Start {
     favourites: Option<Vec<Entry>>,
     /// one of the two, put together, and what it was put together from
     shown: Shown,
-    made: Option<(bool, Vec<PathBuf>, u64)>,
+    made: Option<(bool, HashSet<PathBuf>, u64)>,
     pub browse: Browse,
     /// the clip or folder that the keyboard was at last, or that was open
     pub cursor: Option<PathBuf>,
@@ -164,19 +164,20 @@ impl Start {
         self.lamp.iter_mut().filter(|(lit, _)| lit == old).for_each(|(lit, _)| *lit = new.to_path_buf());
     }
 
-    /// It is in the Recycle Bin, or not even there any more. What was found before that was known has to go without it.
-    pub fn gone(&mut self, path: &Path) {
-        self.recent.retain(|(entry, _)| entry.path != path);
-        self.pictures.remove(path);
-        self.covers.remove(path);
-        self.relight(path, Path::new(""));
-        self.rolls.forget(path);
+    /// They are in the Recycle Bin, or not even there any more. What was found before that was known has to go without them.
+    pub fn gone(&mut self, files: &Paths) {
+        self.recent.retain(|(entry, _)| !files.has(&entry.path));
+        self.pictures.retain(|path, _| !files.has(path));
+        self.covers.retain(|path, _| !files.has(path));
+        self.lamp.iter_mut().filter(|(lit, _)| files.has(lit)).for_each(|(lit, _)| *lit = PathBuf::new());
+        self.rolls.gone(files);
         self.made = None;
-        self.browse.gone(path);
+        self.browse.gone(files);
     }
 
     pub fn renamed(&mut self, old: &Path, new: &Path) {
-        let entries = self.recent.iter_mut().map(|(entry, _)| entry).chain(self.favourites.iter_mut().flatten());
+        // nobody goes on with a clip from the bin, nor is one a favourite
+        let entries = self.recent.iter_mut().map(|(entry, _)| entry).chain(self.favourites.iter_mut().flatten()).filter(|_| !folder::in_bin(old));
         entries.for_each(|entry| rebased(&entry.path, old, new).into_iter().for_each(|there| entry.path = there));
         self.in_view.iter_mut().filter(|path| *path == old).for_each(|path| *path = new.to_path_buf());
         self.made = None;
@@ -352,7 +353,7 @@ impl Start {
 
     /// Put the page of the last clips together, or that of the favourites, unless nothing about it has changed. `leaving`:
     /// these are on their way out.
-    fn arrange(&mut self, library: &Library, leaving: Vec<PathBuf>) {
+    fn arrange(&mut self, library: &Library, leaving: HashSet<PathBuf>) {
         let now = SystemTime::now();
         // what was today is yesterday at some point
         let minute = now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60);
