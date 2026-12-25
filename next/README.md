@@ -77,7 +77,7 @@ cargo build --release -p player
 What differs from Windows:
 
 - <kbd>⌘</kbd> takes the place of Ctrl, and ⌘⌫ recycles a clip as well.
-- Settings are in `~/Library/Application Support/MVP`, deleted clips go to the Trash.
+- Settings are in `~/Library/Application Support/MVP`, deleted clips go to the Trash. Where they were is noted in `recycled.txt` there, as macOS doesn't tell.
 - The menu bar has what is done most: opening, the open clip's file, playback, settings and shortcuts.
 - The media keys, headphones and Control Center play, pause and change clips.
 - The icon in the Dock shows how far an export is, and `!` when it failed.
@@ -99,7 +99,7 @@ What only the Mac needs is in `player/src/mac`; `main.rs` puts these files in th
 | `screens.rs` | Where screens are, and what the menu bar and the Dock leave of them |
 | `instance.rs` | One player at a time, files from Finder, quitting |
 | `shell.rs` | Clipboard, Finder, links, `Set As Default` |
-| `trash_bin.rs` | To the Trash and back |
+| `trash_bin.rs` | To the Trash and back, what is in it, and deleting for good |
 | `fonts.rs` | The system's fonts |
 
 Worth knowing before changing them:
@@ -137,6 +137,7 @@ Worth knowing before changing them:
 | Rename | F2, double-click on its name | Shortcuts | F1 |
 | Favourite | B | Back | Esc |
 | Recycle | Delete | | |
+| Restore, from the Recycle Bin | R | | |
 | Undo | Ctrl+Z | | |
 
 | Start screen | |
@@ -164,6 +165,16 @@ Previous and next go by when clips were made, so that the one after a clip is th
 Clips can be dragged onto a folder, which moves them there, or out of the window, which copies them: into a chat, an editor or onto the desktop. A name that is taken is never overwritten, and Ctrl+Z brings a moved clip back.
 
 A right-click on a folder hides it, with its clips, in this player only. A right-click beside the folders creates a new one, or shows the hidden ones: dimmed and closed.
+
+### Recycle Bin
+
+Before the folders of the chosen directory is the Recycle Bin, or the Trash on Linux and macOS. It shows the videos that were deleted, from whichever disk and by whatever program, under the days on which that was, with their names and the folders they were in. They can be looked through and played; to cut, copy or rename one, restore it first.
+
+- **Restore**, or R, puts clips back where they were, also while one plays. A folder that is gone is made again, and a clip whose name is taken gets a number.
+- **Delete** deletes clips for good, and `Empty` all that are listed. Both ask first. Any other file in the bin stays, and so does a folder that was deleted as a whole.
+- Clips dropped on it are recycled, as with Delete anywhere else.
+- macOS only lets MVP look into the Trash once it has Full Disk Access, in System Settings, Privacy & Security. Until then a click opens the Trash in Finder.
+- On Linux the trash of network drives isn't shown.
 
 ## Merge, vertical crop and track volume
 

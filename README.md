@@ -113,7 +113,7 @@ The macOS version is new and has had far less testing than the others: please [r
 
 ## Features
 
-**Finding clips.** The start screen has two views. Recent shows the clips you made or watched last. The other shows one folder with everything in it, grouped by day, and searches its subfolders too. Star a clip to keep it among your favourites, drag it onto a folder to move it there or, on Windows, drag it out of the window into a chat or an editor. A deleted clip goes to the Recycle Bin, and <kbd>Ctrl</kbd> <kbd>Z</kbd> brings it back until you close the player.
+**Finding clips.** The start screen has two views. Recent shows the clips you made or watched last. The other shows one folder with everything in it, grouped by day, and searches its subfolders too. Star a clip to keep it among your favourites, drag it onto a folder to move it there or, on Windows, drag it out of the window into a chat or an editor. A deleted clip goes to the Recycle Bin, and <kbd>Ctrl</kbd> <kbd>Z</kbd> brings it back until you close the player. After that, open the Recycle Bin in front of the folders: play what's in it, restore it or delete it for good.
 
 **Trimming.** Press <kbd>T</kbd> at the start, <kbd>T</kbd> at the end and <kbd>Enter</kbd> to cut. The picture is copied as it is, apart from a short piece at the edges that is encoded again so that the clip starts and ends where you marked.
 
