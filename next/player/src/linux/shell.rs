@@ -2,20 +2,23 @@
 //! manager, and links. Any of it may have to wait for a disk or for another program, so call what returns something from a
 //! thread of its own, see `on_thread`. The rest sees to that itself.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::ColorImage;
 
 use crate::clock;
+use crate::desktop::{may_touch, Closed};
+use crate::folder::{in_bin, is_video};
 use crate::moving::{reason, rename_only};
 pub use crate::moving::{bring_to, home, is_free, move_into, move_to, on_thread, rename, why};
 
@@ -193,6 +196,10 @@ pub struct Trashed {
     pub file: PathBuf,
     /// where it is kept now
     data: PathBuf,
+    /// when it was deleted, and when it was made
+    pub when: SystemTime,
+    pub made: SystemTime,
+    pub size: u64,
 }
 
 /// Moves a file to the trash, the way every desktop does it (freedesktop.org's specification, 1.0): the one in the user's home,
@@ -204,9 +211,14 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
         // never everything that is in it
         return Err("Not A File".into());
     }
+    if in_bin(&file) {
+        // it would lose the note about it
+        return Err("Already Deleted".into());
+    }
+    let made = meta.modified().unwrap_or_else(|_| SystemTime::now());
     let own = own_folder("XDG_DATA_HOME", ".local/share").map(|dir| dir.join("Trash"));
     let failed = match own.as_ref().map(|bin| put_in(bin, &file, file.as_os_str())) {
-        Some(Ok(data)) => return Ok(Some(Trashed { file, data })),
+        Some(Ok((data, when))) => return Ok(Some(Trashed { file, data, when, made, size: meta.len() })),
         Some(Err(e)) if e.raw_os_error() != Some(libc::EXDEV) => return Err(reason(&e)),
         _ => "No Trash On This Drive",
     };
@@ -214,8 +226,8 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     let real = file.parent().and_then(|dir| dir.canonicalize().ok()).zip(file.file_name()).map_or(file.clone(), |(dir, name)| dir.join(name));
     let Some(top) = top_of(&real, meta.dev()) else { return Err(failed.into()) };
     let within = real.strip_prefix(&top).unwrap_or(&real).as_os_str().to_owned();
-    let data = trash_on(&top).and_then(|bin| put_in(&bin, &file, &within)).map_err(|_| failed)?;
-    Ok(Some(Trashed { file, data }))
+    let (data, when) = trash_on(&top).and_then(|bin| put_in(&bin, &file, &within)).map_err(|_| failed)?;
+    Ok(Some(Trashed { file, data, when, made, size: meta.len() }))
 }
 
 /// The highest folder that is still on this disk.
@@ -245,8 +257,9 @@ fn make_private(dir: &Path) -> io::Result<()> {
     if fs::symlink_metadata(dir)?.is_dir() { Ok(()) } else { Err(ErrorKind::NotADirectory.into()) }
 }
 
-/// Into this trash: first the note that says where the file was, which takes the name for it, then the file.
-fn put_in(bin: &Path, file: &Path, was: &OsStr) -> io::Result<PathBuf> {
+/// Into this trash: first the note that says where the file was, which takes the name for it, then the file. Returns where that is now
+/// and when the note says it was deleted.
+fn put_in(bin: &Path, file: &Path, was: &OsStr) -> io::Result<(PathBuf, SystemTime)> {
     let (files, notes) = (bin.join("files"), bin.join("info"));
     make_private(&files)?;
     make_private(&notes)?;
@@ -264,7 +277,8 @@ fn put_in(bin: &Path, file: &Path, was: &OsStr) -> io::Result<PathBuf> {
         }
         tries += 1;
     };
-    let at = clock::local(SystemTime::now());
+    let now = SystemTime::now();
+    let at = clock::local(now);
     let date = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", at.tm_year + 1900, at.tm_mon + 1, at.tm_mday, at.tm_hour, at.tm_min, at.tm_sec);
     let text = format!("[Trash Info]\nPath={}\nDeletionDate={date}\n", escaped(was));
     let done = written.write_all(text.as_bytes()).and_then(|()| rename_only(file, &data));
@@ -272,7 +286,7 @@ fn put_in(bin: &Path, file: &Path, was: &OsStr) -> io::Result<PathBuf> {
         let _ = fs::remove_file(&note);
         return Err(e);
     }
-    Ok(data)
+    Ok((data, moment(date.as_bytes()).unwrap_or(now)))
 }
 
 /// "clip.mp4", "clip.2.mp4" and so on, short enough for the note's name as well.
@@ -294,6 +308,11 @@ fn with_end(name: &OsStr, end: &str) -> OsString {
 }
 
 impl Trashed {
+    /// What to play and to take pictures from. This is also what tells two of them apart that had the same name.
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
     /// Whether the trash still has it.
     pub fn is_there(&self) -> bool {
         self.data.exists()
@@ -312,7 +331,8 @@ impl Trashed {
 
     #[cfg(test)]
     pub fn at(file: &Path, data: &Path) -> Trashed {
-        Trashed { file: file.to_path_buf(), data: data.to_path_buf() }
+        let (when, made) = (SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+        Trashed { file: file.to_path_buf(), data: data.to_path_buf(), when, made, size: 0 }
     }
 }
 
@@ -334,6 +354,175 @@ pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
 
 fn note_about(data: &Path) -> Option<PathBuf> {
     Some(data.parent()?.parent()?.join("info").join(with_end(data.file_name()?, ".trashinfo")))
+}
+
+/// One trash, and the folder it is for: a path in it that doesn't begin with "/" goes on from there.
+struct Bin {
+    dir: PathBuf,
+    top: PathBuf,
+    /// the one at home takes files from anywhere
+    at_home: bool,
+}
+
+/// What is a disk in this computer or plugged into it, or memory. Nothing else is even looked at: whoever asks a server that is gone
+/// waits for minutes.
+const DISKS: [&str; 18] = [
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "bcachefs", "jfs", "reiserfs", "nilfs2", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "hfsplus", "tmpfs",
+];
+
+/// The disks among everything that is mounted, from what the system tells about itself, so that no disk is asked.
+/// "36 35 98:0 / /media/me/My\040Disk rw,noatime shared:1 - ext4 /dev/sdb1 rw"
+fn mounted_disks(list: &[u8]) -> Vec<PathBuf> {
+    let disk = |line: &[u8]| {
+        let mut words = line.split(|b| *b == b' ');
+        let at = words.nth(4)?;
+        let kind = words.skip_while(|word| *word != b"-").nth(1)?;
+        DISKS.iter().any(|disk| disk.as_bytes() == kind).then(|| from_octal(at).into())
+    };
+    list.split(|b| *b == b'\n').filter_map(disk).collect()
+}
+
+/// A space is "\040" there.
+fn from_octal(text: &[u8]) -> OsString {
+    let mut path = Vec::new();
+    let mut rest = text;
+    while let Some((letter, after)) = rest.split_first() {
+        let number = |digits: &[u8]| digits.iter().try_fold(0_u32, |n, b| Some(n * 8 + char::from(*b).to_digit(8)?)).and_then(|n| u8::try_from(n).ok());
+        let told = after.get(..3).filter(|_| *letter == b'\\').and_then(number);
+        path.push(told.unwrap_or(*letter));
+        rest = if told.is_some() { &after[3..] } else { after };
+    }
+    OsString::from_vec(path)
+}
+
+/// Every trash of the user's own, each once however many ways lead to it. None is made here.
+fn bins() -> Vec<Bin> {
+    bins_with(own_folder("XDG_DATA_HOME", ".local/share"))
+}
+
+/// `home`: the folder that has the one at home in it.
+fn bins_with(home: Option<PathBuf>) -> Vec<Bin> {
+    let user = unsafe { libc::getuid() }.to_string();
+    let home = home.map(|top| Bin { dir: top.join("Trash"), top, at_home: true });
+    let on_disk = |top: PathBuf| {
+        let shared = top.join(".Trash");
+        let is_safe = fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & libc::S_ISVTX != 0);
+        let dirs = [is_safe.then(|| shared.join(&user)), Some(top.join(format!(".Trash-{user}")))];
+        dirs.into_iter().flatten().map(move |dir| Bin { dir, top: top.clone(), at_home: false })
+    };
+    let mut seen = HashSet::new();
+    // somebody else may have put a link there
+    let mut is_new = |bin: &Bin| fs::symlink_metadata(&bin.dir).is_ok_and(|m| m.is_dir() && seen.insert((m.dev(), m.ino())));
+    let disks = mounted_disks(&fs::read("/proc/self/mountinfo").unwrap_or_default());
+    home.into_iter().chain(disks.into_iter().flat_map(on_disk)).filter(|bin| is_new(bin)).collect()
+}
+
+/// What `escaped` has written, or another program.
+fn unescaped(text: &[u8]) -> Option<OsString> {
+    let mut path = Vec::new();
+    let mut letters = text.iter();
+    while let Some(letter) = letters.next() {
+        let mut digit = || char::from(*letters.next()?).to_digit(16);
+        path.push(if *letter == b'%' { (digit()? * 16 + digit()?) as u8 } else { *letter });
+    }
+    (!path.contains(&0)).then(|| OsString::from_vec(path))
+}
+
+/// "2026-12-22T10:00:00", by the clock on the wall.
+fn moment(date: &[u8]) -> Option<SystemTime> {
+    let date = std::str::from_utf8(date).ok()?;
+    let number = |from: usize, to: usize, within: std::ops::RangeInclusive<i32>| date.get(from..to)?.parse().ok().filter(|n| within.contains(n));
+    // SAFETY: numbers and a pointer nobody looks at, which may all be zero
+    let mut then: libc::tm = unsafe { std::mem::zeroed() };
+    (then.tm_year, then.tm_mon, then.tm_mday) = (number(0, 4, 1970..=9999)? - 1900, number(5, 7, 1..=12)? - 1, number(8, 10, 1..=31)?);
+    (then.tm_hour, then.tm_min, then.tm_sec) = (number(11, 13, 0..=23)?, number(14, 16, 0..=59)?, number(17, 19, 0..=60)?);
+    // whether it was summer time is for the system to say
+    then.tm_isdst = -1;
+    let seconds = unsafe { libc::mktime(&mut then) };
+    u64::try_from(seconds).ok().map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Where the file was and when it was deleted, if that can be read.
+fn read_note(note: &[u8]) -> Option<(PathBuf, Option<SystemTime>)> {
+    let mut lines = note.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
+    lines.next().filter(|line| *line == b"[Trash Info]")?;
+    // of a line that is there twice the first one counts
+    let lines: Vec<&[u8]> = lines.collect();
+    let value = |key: &[u8]| lines.iter().find_map(|line| line.strip_prefix(key));
+    Some((unescaped(value(b"Path=")?)?.into(), value(b"DeletionDate=").and_then(moment)))
+}
+
+/// Where that is from the top of this trash's disk. Nothing leads out of there again.
+fn placed(was: &Path, bin: &Bin) -> Option<PathBuf> {
+    let file = bin.top.join(was);
+    let plain = file.components().all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    (plain && (bin.at_home || file.starts_with(&bin.top))).then_some(file)
+}
+
+impl Bin {
+    /// What lies there and what its note says of it, if both go together.
+    fn look_at(&self, data: &Path) -> Option<Trashed> {
+        /// more than the longest path takes
+        const MOST: u64 = 70_000;
+        if data.parent() != Some(&self.dir.join("files")) {
+            return None;
+        }
+        let meta = fs::symlink_metadata(data).ok().filter(fs::Metadata::is_file)?;
+        let note = note_about(data)?;
+        let mut text = Vec::new();
+        fs::File::open(&note).ok()?.take(MOST).read_to_end(&mut text).ok()?;
+        let (was, when) = read_note(&text)?;
+        // what it is called in the trash says nothing: some write "clip.mp4_1" there
+        let file = placed(&was, self).filter(|file| is_video(file) && may_touch(file))?;
+        let when = when.or_else(|| fs::metadata(&note).and_then(|m| m.modified()).ok())?;
+        Some(Trashed { file, data: data.to_path_buf(), when, made: meta.modified().ok()?, size: meta.len() })
+    }
+
+    fn videos(&self) -> Vec<Trashed> {
+        let read = fs::read_dir(self.dir.join("files")).into_iter().flatten().flatten();
+        read.filter_map(|e| self.look_at(&e.path())).collect()
+    }
+}
+
+/// Every video in the trash of all disks, the one that was deleted last first. Asks the disks, so not on the window's own thread.
+pub fn list() -> Result<Vec<Trashed>, Closed> {
+    Ok(videos_in(&bins()))
+}
+
+fn videos_in(bins: &[Bin]) -> Vec<Trashed> {
+    let mut found: Vec<Trashed> = bins.iter().flat_map(Bin::videos).collect();
+    found.sort_by_key(|trashed| std::cmp::Reverse(trashed.when));
+    found
+}
+
+/// The one that lies there, if it is a video that was deleted.
+pub fn find(data: &Path) -> Option<Trashed> {
+    find_in(&bins(), data)
+}
+
+fn find_in(bins: &[Bin], data: &Path) -> Option<Trashed> {
+    bins.iter().find_map(|bin| bin.look_at(data))
+}
+
+/// Deletes it for good: this very file, and not another one that has its name in the trash since. The file goes first: a note without
+/// one is seen by nobody, a file without its note by everybody.
+pub fn purge(trashed: &Trashed) -> Result<(), String> {
+    purge_in(&bins(), trashed)
+}
+
+fn purge_in(bins: &[Bin], trashed: &Trashed) -> Result<(), String> {
+    if !trashed.data.try_exists().unwrap_or(true) {
+        // somebody else has emptied the trash
+        return Ok(());
+    }
+    if find_in(bins, &trashed.data).as_ref() != Some(trashed) {
+        return Err("File Not Found".into());
+    }
+    fs::remove_file(&trashed.data).map_err(|e| reason(&e))?;
+    if let Some(note) = note_about(&trashed.data) {
+        let _ = fs::remove_file(note);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -436,6 +625,94 @@ mod tests {
             assert_eq!(answer, Err("Access Denied".into()));
             assert!(file.exists());
         }
+    }
+
+    #[test]
+    fn the_disks_are_told_from_everything_else_that_is_mounted() {
+        let list = b"36 35 98:0 / / rw,noatime shared:1 - ext4 /dev/sda2 rw\n40 36 0:50 / /mnt/nas rw - nfs4 server:/clips rw\n41 36 0:51 / /mnt/c rw - 9p C:\\134 rw\n42 36 8:17 / /media/me/My\\040Disk\\1341 rw,nosuid shared:3 master:1 - fuseblk /dev/sdb1 rw\n43 36 0:52 / /run/user/1000/doc rw - fuse.portal portal rw\n\n";
+        assert_eq!(mounted_disks(list), [PathBuf::from("/"), "/media/me/My Disk\\1".into()]);
+    }
+
+    #[test]
+    fn a_note_is_read_as_any_desktop_writes_it() {
+        let day = moment(b"2026-12-22T10:00:00");
+        assert!(day.is_some());
+        let read = |text: &str| read_note(text.as_bytes());
+        assert_eq!(read("[Trash Info]\nPath=/home/me/Clip%20%231%20%E6%97%A5.mp4\nDeletionDate=2026-12-22T10:00:00\n"), Some(("/home/me/Clip #1 日.mp4".into(), day)));
+        assert_eq!(read("[Trash Info]\r\nDeletionDate=2026-12-22T10:00:00\r\nX=1\r\nPath=a.mp4\r\nPath=b.mp4\r\n"), Some(("a.mp4".into(), day)));
+        assert_eq!(read("[Trash Info]\nPath=a.mp4\nDeletionDate=20261222T10:00\n"), Some(("a.mp4".into(), None)));
+        for broken in ["", "Path=a.mp4", "[Trash Info]\n", "[Trash Info]\nPath=a%2", "[Trash Info]\nPath=a%zz.mp4", "[Trash Info]\nPath=a%00.mp4"] {
+            assert_eq!(read(broken), None, "{broken}");
+        }
+        assert_eq!([moment(b"2026-13-01T00:00:00"), moment(b"2026-12-01"), moment(b"yesterday, at noon..")], [None; 3]);
+    }
+
+    #[test]
+    fn a_note_cannot_lead_out_of_its_disk() {
+        let bin = |at_home| Bin { dir: "/media/disk/.Trash-1000".into(), top: "/media/disk".into(), at_home };
+        assert_eq!(placed(Path::new("Clips/a.mp4"), &bin(false)), Some("/media/disk/Clips/a.mp4".into()));
+        assert_eq!(placed(Path::new("/media/disk/a.mp4"), &bin(false)), Some("/media/disk/a.mp4".into()));
+        for out in ["../a.mp4", "Clips/../../a.mp4", "/home/me/.config/autostart/a.mp4"] {
+            assert_eq!(placed(Path::new(out), &bin(false)), None, "{out}");
+        }
+        assert_eq!(placed(Path::new("/home/me/a.mp4"), &bin(true)), Some("/home/me/a.mp4".into()));
+        assert_eq!(placed(Path::new("/home/me/../a.mp4"), &bin(true)), None);
+    }
+
+    /// In a home of its own, so that no other trash is touched.
+    #[test]
+    fn only_what_was_listed_is_deleted() {
+        let scratch = Scratch::new("trash");
+        let home = &scratch.0;
+        let (files, info) = (home.join("Trash/files"), home.join("Trash/info"));
+        [&files, &info].into_iter().for_each(|dir| fs::create_dir_all(dir).unwrap());
+        let bins = || bins_with(Some(home.clone())).into_iter().take(1).collect::<Vec<_>>();
+        let list = || videos_in(&bins());
+        let purge = |trashed: &Trashed| purge_in(&bins(), trashed);
+        let put = |name: &str, note: &str| {
+            fs::write(files.join(name), name).unwrap();
+            if !note.is_empty() {
+                fs::write(info.join(format!("{name}.trashinfo")), format!("[Trash Info]\nPath=/clips/mvp%20trash%20{}/{note}\nDeletionDate=2026-12-22T10:00:00\n", std::process::id())).unwrap();
+            }
+        };
+        put("a.mp4", "a.mp4");
+        put("a.mp4_1", "a.mp4");
+        put("notes.txt", "notes.txt");
+        put("lone.mp4", "");
+        put("x.mp4", "x.sh");
+        fs::create_dir(files.join("folder.mp4")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", files.join("link.mp4")).unwrap();
+        // somebody else's, which a test never gets to see
+        fs::write(files.join("other.mp4"), "x").unwrap();
+        fs::write(info.join("other.mp4.trashinfo"), "[Trash Info]\nPath=/clips/other.mp4\nDeletionDate=2026-12-22T10:00:00\n").unwrap();
+        let found = list();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|t| t.file.ends_with("a.mp4") && t.size > 0 && find_in(&bins(), &t.data).as_ref() == Some(t)));
+        // what lies anywhere else is no clip in the trash, whatever is said of it
+        let outside = scratch.file("kept");
+        assert!(purge(&Trashed { data: outside.clone(), ..found[0].clone() }).is_err() && outside.exists());
+        // emptied meanwhile, and another one has the name
+        put("a.mp4", "other.mp4");
+        assert_eq!(found.iter().map(purge).filter(Result::is_ok).count(), 1);
+        let mut left: Vec<_> = fs::read_dir(&files).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["a.mp4", "folder.mp4", "link.mp4", "lone.mp4", "notes.txt", "other.mp4", "x.mp4"]);
+        assert_eq!(fs::read_dir(&info).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn what_was_deleted_is_listed_with_its_name_and_its_day() {
+        let scratch = Scratch::new("listed");
+        let two = ["first", "second"].map(|content| trash(&scratch.file(content)).unwrap().unwrap());
+        let listed = |trashed: &Trashed| list().unwrap().into_iter().find(|t| t.data == trashed.data);
+        assert!(two.iter().all(|trashed| listed(trashed).as_ref() == Some(trashed)));
+        assert!(list().unwrap().iter().all(|t| may_touch(&t.file)), "nobody else's are seen");
+        assert_eq!(trash(&two[0].data), Err("Already Deleted".into()));
+        assert_eq!(purge(&two[0]), Ok(()));
+        assert_eq!(purge(&two[0]), Ok(()), "what is gone already is no failure");
+        assert_eq!((listed(&two[0]), two[1].is_there()), (None, true));
+        assert_eq!(restore(&two[1]), Ok(()));
+        assert_eq!(fs::read_to_string(&two[1].file).unwrap(), "second");
     }
 
     #[test]

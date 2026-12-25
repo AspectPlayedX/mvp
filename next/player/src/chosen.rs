@@ -175,7 +175,8 @@ impl Chosen {
     }
 
     fn to_text(&self) -> String {
-        let clips = self.clips.iter().map(|(path, choice)| choice.to_text(&path.to_string_lossy()));
+        // one that is watched in the bin has another place there every time
+        let clips = self.clips.iter().filter(|(path, _)| !folder::in_bin(path)).map(|(path, choice)| choice.to_text(&path.to_string_lossy()));
         std::iter::once(self.habit.to_text("")).chain(clips).collect()
     }
 
@@ -384,6 +385,18 @@ mod tests {
         assert_eq!((chosen.heard(&one, &all, false, None), chosen.heard(&two, &all, false, None)), (None, Some(vec![1, 3])));
         // made anew without the first track
         assert_eq!(chosen.shown(&one, &all[1..]), Shown::Track(3));
+    }
+
+    #[test]
+    fn a_choice_for_a_clip_in_the_bin_is_kept_once_that_is_back() {
+        let (binned, clip) = (folder::bin().join("a.mp4"), film("Clip.mp4"));
+        let all = tracks(&[("", ""), ("", "")]);
+        let all: Vec<&Track> = all.iter().collect();
+        let mut chosen = Chosen::default();
+        chosen.hear(&binned, &all, &[2], false);
+        assert_eq!((chosen.heard(&binned, &all, false, None), chosen.to_text().lines().count()), (Some(vec![2]), 1), "only the habit is written down");
+        chosen.moved(&binned, &clip);
+        assert_eq!(Chosen::parse(&chosen.to_text()).heard(&clip, &all, false, None), Some(vec![2]));
     }
 
     #[test]

@@ -4,31 +4,37 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_void, OsStr, OsString};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileTimesExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{ColorImage, Context};
-use windows::core::{implement, w, Ref, Result as Answer, HRESULT, HSTRING, PCWSTR};
+use windows::core::{implement, w, Ref, Result as Answer, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, E_ABORT, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE,
-    HGLOBAL, HWND,
+    CloseHandle, GlobalFree, LocalFree, E_ABORT, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND,
+    ERROR_SHARING_VIOLATION, HANDLE, HGLOBAL, HLOCAL, HWND,
 };
 use windows::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, LCS_GM_IMAGES};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Storage::FileSystem::{
+    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW, GetVolumePathNamesForVolumeNameW, MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIBV5, CF_HDROP};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILCreateFromPathW, ILFree, IShellItem,
     SHCreateItemFromParsingName, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_PATH_NOT_FOUND_SRC,
@@ -36,6 +42,10 @@ use windows::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, FOLDERID_Videos, KF_FLAG_DEFAULT, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use crate::desktop::{may_touch, Closed};
+use crate::folder::{in_bin, is_video, spelled};
+use crate::library::rebased;
 
 /// What the place for deleted files is called here, and what is written on the way there.
 pub const BIN: &str = "Recycle Bin";
@@ -394,6 +404,10 @@ pub struct Trashed {
     pub file: PathBuf,
     /// where Windows keeps it now
     data: PathBuf,
+    /// when it was deleted, and when it was made
+    pub when: SystemTime,
+    pub made: SystemTime,
+    pub size: u64,
 }
 
 /// Moves a file to the Recycle Bin. Where there is none, on a network drive for example, Windows asks whether to delete the file
@@ -403,6 +417,10 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     if file.is_dir() {
         // never everything that is in it
         return Err("Not A File".into());
+    }
+    if in_bin(&file) {
+        // it would lose the note about it, or be deleted for good
+        return Err("Already Deleted".into());
     }
     let _com = Apartment::enter();
     let seen = Rc::default();
@@ -415,7 +433,12 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     if file.exists() {
         return Err("Cancelled".into());
     }
-    Ok(data.map(|data| Trashed { file, data }))
+    Ok(data.map(|data| {
+        let note = note_about(&data).and_then(|note| read_note(&std::fs::read(note).ok()?));
+        let (now, meta) = (SystemTime::now(), data.metadata().ok());
+        let made = meta.as_ref().and_then(|meta| meta.modified().ok()).unwrap_or(now);
+        Trashed { file, data, when: note.map_or(now, |note| note.when), made, size: meta.map_or(0, |meta| meta.len()) }
+    }))
 }
 
 unsafe fn delete(file: &Path, witness: Witness) -> Answer<()> {
@@ -430,6 +453,11 @@ unsafe fn delete(file: &Path, witness: Witness) -> Answer<()> {
 }
 
 impl Trashed {
+    /// What to play and to take pictures from. It has a name of its own there, "$Rxyz.mp4", so this is also what tells two of them apart.
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
     /// Whether the bin still has it.
     pub fn is_there(&self) -> bool {
         self.data.exists()
@@ -454,7 +482,8 @@ impl Trashed {
 
     #[cfg(test)]
     pub fn at(file: &Path, data: &Path) -> Trashed {
-        Trashed { file: file.to_path_buf(), data: data.to_path_buf() }
+        let (when, made) = (SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+        Trashed { file: file.to_path_buf(), data: data.to_path_buf(), when, made, size: 0 }
     }
 }
 
@@ -471,6 +500,7 @@ pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
     for note in all.iter().filter_map(|trashed| note_about(&trashed.data)) {
         let _ = std::fs::remove_file(note);
     }
+    bin_changed();
     Ok(())
 }
 
@@ -478,6 +508,249 @@ pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
 fn note_about(data: &Path) -> Option<PathBuf> {
     let name = data.file_name()?.to_str()?.strip_prefix("$R")?;
     Some(data.with_file_name(format!("$I{name}")))
+}
+
+/// The user's own part of one disk's bin.
+struct Bin {
+    dir: PathBuf,
+    /// The ways to that disk: whatever is in the bin was somewhere under one of them.
+    roots: Vec<PathBuf>,
+    /// it lies on a server
+    far: bool,
+}
+
+/// Each user's part of a bin goes by this number.
+fn own_number() -> Option<String> {
+    // SAFETY: the room holds the longest number there is, and the text is ours to free
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let (mut room, mut length) = ([0_u64; 16], 0);
+        let read = GetTokenInformation(token, TokenUser, Some(room.as_mut_ptr().cast()), size_of_val(&room) as u32, &mut length);
+        let _ = CloseHandle(token);
+        read.ok()?;
+        let user = &*room.as_ptr().cast::<TOKEN_USER>();
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let number = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        number
+    }
+}
+
+/// Every disk that is in this computer or plugged into it, by all the paths that lead to it. Drives of a network aren't among them, so
+/// none of those is waited for.
+fn disks() -> Vec<Vec<PathBuf>> {
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    let mut found = Vec::new();
+    let mut name = [0_u16; 64];
+    unsafe {
+        let Ok(search) = FindFirstVolumeW(&mut name) else { return found };
+        loop {
+            let disk = HSTRING::from_wide(&name[..name.iter().position(|c| *c == 0).unwrap_or(0)]);
+            if [REMOVABLE, FIXED].contains(&GetDriveTypeW(&disk)) {
+                let (mut paths, mut length) = (vec![0_u16; 4096], 0);
+                if GetVolumePathNamesForVolumeNameW(&disk, Some(&mut paths), &mut length).is_ok() {
+                    let paths: Vec<PathBuf> = paths.split(|c| *c == 0).take_while(|path| !path.is_empty()).map(|path| OsString::from_wide(path).into()).collect();
+                    found.extend((!paths.is_empty()).then_some(paths));
+                }
+            }
+            if FindNextVolumeW(search, &mut name).is_err() {
+                break;
+            }
+        }
+        let _ = FindVolumeClose(search);
+    }
+    found
+}
+
+fn bins() -> Vec<Bin> {
+    let Some(number) = own_number() else { return Vec::new() };
+    let within = |top: &Path| top.join("$Recycle.Bin").join(&number);
+    let near = disks().into_iter().map(|roots| Bin { dir: within(&roots[0]), roots, far: false });
+    // a Videos folder that was moved to a server has a bin of its own in it
+    let far = videos().filter(|dir| is_far(dir)).map(|dir| Bin { dir: within(&dir), roots: vec![dir], far: true });
+    near.chain(far).collect()
+}
+
+/// Whether it lies on a server, which isn't asked.
+fn is_far(path: &Path) -> bool {
+    const REMOTE: u32 = 4;
+    match path.components().next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => unsafe { GetDriveTypeW(&HSTRING::from(path.components().take(2).collect::<PathBuf>().as_path())) == REMOTE },
+        _ => true,
+    }
+}
+
+/// What a note in the bin says.
+#[derive(Debug, PartialEq)]
+struct Note {
+    file: PathBuf,
+    when: SystemTime,
+}
+
+/// Which kind it is, the file's size, when it was deleted, and since Windows 10 how many letters the path has; then the path in UTF-16,
+/// with a zero at its end. Before that there was always room for 260 letters.
+fn read_note(bytes: &[u8]) -> Option<Note> {
+    let number = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+    let path = match number(0)? {
+        1 => bytes.get(24..)?,
+        2 => {
+            let letters = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
+            bytes.get(28..)?.get(..letters.checked_mul(2)?)?
+        }
+        _ => return None,
+    };
+    let letters: Vec<u16> = path.as_chunks::<2>().0.iter().map(|two| u16::from_le_bytes(*two)).take_while(|letter| *letter != 0).collect();
+    Some(Note { file: OsString::from_wide(&letters).into(), when: moment(number(16)?)? })
+}
+
+/// Windows counts tenths of a microsecond from the year 1601.
+fn moment(since_1601: u64) -> Option<SystemTime> {
+    let since = since_1601.checked_sub(116_444_736_000_000_000)?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(since / 10_000_000, (since % 10_000_000) as u32 * 100))
+}
+
+/// Whether a path is one that Explorer would write, "C:\folder\clip.mp4" or "\\server\share\clip.mp4": no way back up, no device, no
+/// stream of another file, nothing that Windows reads otherwise than it is written.
+fn is_plain(path: &Path) -> bool {
+    let mut parts = path.components();
+    let disk = matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)));
+    let is_name = |name: &str| !name.ends_with(['.', ' ']) && !name.contains(|c: char| c.is_control() || "<>:\"/|?*".contains(c));
+    let named = |part: Component| matches!(part, Component::Normal(name) if name.to_str().is_none_or(is_name));
+    disk && parts.next() == Some(Component::RootDir) && parts.clone().next().is_some() && parts.all(named)
+}
+
+/// Where a file that lies in this disk's bin was. What never was on the disk has no place there: it had another letter then.
+fn on_this_disk(was: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let is_within = |path: &Path, dir: &Path| rebased(path, dir, dir).is_some();
+    if roots.iter().any(|root| is_within(was, root)) {
+        return Some(was.to_path_buf());
+    }
+    let has_letter = |path: &Path| matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    if !has_letter(was) {
+        return None;
+    }
+    // a folder elsewhere may lead to this disk
+    let real = was.ancestors().skip(1).filter(|_| !is_far(was)).find_map(|dir| dir.canonicalize().ok());
+    if real.is_some_and(|real| roots.iter().any(|root| root.canonicalize().is_ok_and(|root| is_within(&real, &root)))) {
+        return Some(was.to_path_buf());
+    }
+    let root = roots.iter().find(|root| has_letter(root) && root.parent().is_none())?;
+    Some(root.join(was.components().skip(2).collect::<PathBuf>()))
+}
+
+impl Bin {
+    /// Whether these are two folders and no links that lead elsewhere.
+    fn is_there(&self) -> bool {
+        self.dir.ancestors().take(2).all(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
+    }
+
+    /// What lies there and what its note says of it, if both go together. A folder that was deleted as a whole is none of ours, nor is
+    /// anything in it.
+    fn look_at(&self, data: &Path) -> Option<Trashed> {
+        /// more than the longest path takes
+        const MOST: u64 = 70_000;
+        if data.parent() != Some(&self.dir) || !is_video(data) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(data).ok().filter(|m| m.is_file())?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(note_about(data)?).ok()?.take(MOST).read_to_end(&mut bytes).ok()?;
+        let note = read_note(&bytes).filter(|note| is_plain(&note.file) && is_video(&note.file))?;
+        let ending = |path: &Path| path.extension().map(|e| e.to_string_lossy().to_lowercase());
+        if ending(&note.file) != ending(data) {
+            return None;
+        }
+        let file = on_this_disk(&note.file, &self.roots).filter(|file| may_touch(file))?;
+        Some(Trashed { file, data: data.to_path_buf(), when: note.when, made: meta.modified().ok()?, size: meta.len() })
+    }
+
+    fn videos(&self) -> Vec<Trashed> {
+        let read = self.is_there().then(|| std::fs::read_dir(&self.dir).ok()).flatten();
+        read.into_iter().flatten().flatten().filter_map(|e| self.look_at(&e.path())).collect()
+    }
+}
+
+/// While it is held nobody is asked to put a disk into an empty drive.
+struct Quiet(THREAD_ERROR_MODE);
+impl Quiet {
+    fn new() -> Quiet {
+        let mut before = THREAD_ERROR_MODE::default();
+        let _ = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut before)) };
+        Quiet(before)
+    }
+}
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        let _ = unsafe { SetThreadErrorMode(self.0, None) };
+    }
+}
+
+/// Every video in the bins of all disks, the one that was deleted last first. Asks the disks, so not on the window's own thread.
+pub fn list() -> Result<Vec<Trashed>, Closed> {
+    /// a server that is gone isn't waited for any longer
+    const PATIENCE: Duration = Duration::from_secs(3);
+    let _quiet = Quiet::new();
+    let look = |bin: Bin| {
+        if !bin.far {
+            return bin.videos();
+        }
+        let (tx, answer) = channel();
+        let _ = thread::Builder::new().spawn(move || tx.send(bin.videos()));
+        answer.recv_timeout(PATIENCE).unwrap_or_default()
+    };
+    let mut found: Vec<Trashed> = bins().into_iter().flat_map(look).collect();
+    found.sort_by_key(|trashed| std::cmp::Reverse(trashed.when));
+    Ok(found)
+}
+
+/// The one that lies there, if it is a video that was deleted.
+pub fn find(data: &Path) -> Option<Trashed> {
+    bins().iter().find(|bin| data.parent() == Some(&bin.dir) && bin.is_there())?.look_at(data)
+}
+
+/// Deletes it for good: this very file, and not another one that has its name in the bin since. The file goes first, so that one that
+/// can't still has its note. Nobody may have it open.
+pub fn purge(trashed: &Trashed) -> Result<(), String> {
+    let data = &trashed.data;
+    if !data.try_exists().unwrap_or(true) {
+        // somebody else has emptied the bin
+        return Ok(());
+    }
+    let known = |t: &Trashed| (spelled(&t.file), t.when, t.made, t.size);
+    if find(data).is_none_or(|now| known(&now) != known(trashed)) {
+        return Err("File Not Found".into());
+    }
+    let gone = std::fs::remove_file(data).or_else(|why| {
+        // a disk that isn't NTFS keeps what can only be read
+        let mut may = std::fs::metadata(data)?.permissions();
+        if !may.readonly() || why.kind() != ErrorKind::PermissionDenied {
+            return Err(why);
+        }
+        let before = may.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        may.set_readonly(false);
+        std::fs::set_permissions(data, may)?;
+        std::fs::remove_file(data).inspect_err(|_| _ = std::fs::set_permissions(data, before))
+    });
+    gone.map_err(|e| reason(HRESULT::from_win32(e.raw_os_error().unwrap_or_default() as u32)))?;
+    if let Some(note) = note_about(data) {
+        let _ = std::fs::remove_file(note);
+    }
+    bin_changed();
+    Ok(())
+}
+
+/// The bin on the desktop looks full or empty as it was before until it is told. An open window of it sees for itself.
+fn bin_changed() {
+    #[link(name = "shell32", kind = "raw-dylib")]
+    extern "system" {
+        fn SHUpdateRecycleBinIcon();
+    }
+    let _com = Apartment::enter();
+    unsafe { SHUpdateRecycleBinIcon() };
 }
 
 /// In the fewest words, for the screen.
@@ -738,6 +1011,194 @@ mod tests {
         assert_eq!(move_to(&numbered, &file), Err("File Name Taken".into()));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
         assert_eq!(move_into(&scratch.0.join("gone.mp4"), &dir), Err("File Not Found".into()));
+    }
+
+    fn note(kind: u64, path: &str) -> Vec<u8> {
+        let letters: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let mut bytes = [kind, 22, 134_113_536_000_000_000].map(u64::to_le_bytes).concat();
+        if kind == 2 {
+            bytes.extend((letters.len() as u32).to_le_bytes());
+        }
+        bytes.extend(letters.iter().flat_map(|letter| letter.to_le_bytes()));
+        if kind == 1 {
+            bytes.resize(544, 0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_note_says_the_same_in_both_kinds() {
+        let file = "C:\\Clips\\Clip #1 日本.mp4";
+        let read = read_note(&note(2, file)).unwrap();
+        assert_eq!(read.file, Path::new(file));
+        assert_eq!(read_note(&note(1, file)), Some(read));
+    }
+
+    #[test]
+    fn a_broken_note_says_nothing() {
+        let whole = note(2, "C:\\a.mp4");
+        assert!((0..whole.len()).all(|end| read_note(&whole[..end]).is_none()));
+        for kind in [0, 3, u64::MAX] {
+            assert_eq!(read_note(&note(kind, "C:\\a.mp4")), None);
+        }
+        // a length beyond the end, one that doesn't fit, and dates that aren't any
+        for (at, bytes) in [(24, [0xFF; 4]), (24, [0, 0, 0, 0x80])] {
+            let mut wrong = whole.clone();
+            wrong[at..at + 4].copy_from_slice(&bytes);
+            assert_eq!(read_note(&wrong), None);
+        }
+        for date in [0, 1, u64::MAX] {
+            let mut wrong = whole.clone();
+            wrong[16..24].copy_from_slice(&u64::to_le_bytes(date));
+            assert_eq!(read_note(&wrong), None, "{date}");
+        }
+    }
+
+    #[test]
+    fn only_a_path_that_is_what_it_says_is_taken() {
+        for good in ["C:\\a.mp4", "d:\\Clips\\Clip 1.2 (日本).MKV", "\\\\server\\share\\Videos\\a.mp4"] {
+            assert!(is_plain(Path::new(good)), "{good}");
+        }
+        for bad in [
+            "", "a.mp4", "\\a.mp4", "C:a.mp4", "C:\\", "C:\\Clips\\..\\a.mp4", "\\\\?\\C:\\a.mp4", "\\\\.\\C:\\a.mp4", "\\\\?\\UNC\\server\\share\\a.mp4", "\\\\.\\pipe\\a.mp4", "C:\\Clips.\\a.mp4",
+            "C:\\Clips \\a.mp4", "C:\\a.txt:b.mp4", "C:\\a\u{1}.mp4", "C:\\a?.mp4", "\\\\server\\share\\",
+        ] {
+            assert!(!is_plain(Path::new(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_file_comes_back_to_the_disk_it_lies_on() {
+        let roots = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let back = |was: &str, all: &[&str]| on_this_disk(Path::new(was), &roots(all)).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(back("C:\\Clips\\a.mp4", &["c:\\"]), Some("C:\\Clips\\a.mp4".into()));
+        assert_eq!(back("C:\\Mounted\\Disk\\a.mp4", &["C:\\Mounted\\Disk\\"]), Some("C:\\Mounted\\Disk\\a.mp4".into()));
+        assert_eq!(back("E:\\Clips\\a.mp4", &["C:\\Mounted\\Disk\\", "F:\\"]), Some("F:\\Clips\\a.mp4".into()), "it had another letter");
+        assert_eq!(back("C:\\Users\\a.mp4", &["C:\\Mounted\\Disk\\"]), None);
+        assert_eq!(back("\\\\server\\share\\a.mp4", &["D:\\"]), None);
+    }
+    /// The one that lies there, as the page has it.
+    fn listed(trashed: &Trashed) -> Option<Trashed> {
+        list().unwrap().into_iter().find(|t| spelled(&t.data) == spelled(&trashed.data))
+    }
+
+    fn is_whole(trashed: &Trashed) -> [bool; 2] {
+        [trashed.data.exists(), note_about(&trashed.data).unwrap().exists()]
+    }
+
+    #[test]
+    fn what_was_deleted_is_listed_with_its_name_and_its_day() {
+        let scratch = Scratch::new("listed");
+        let two = ["first", "the second"].map(|content| trash(&scratch.file(content)).unwrap().unwrap());
+        for trashed in &two {
+            let there = listed(trashed).expect("it is in the bin");
+            assert_eq!((there.when, there.made, there.size), (trashed.when, trashed.made, trashed.size));
+            assert_eq!(there.file.file_name(), trashed.file.file_name());
+            assert!(there.when.elapsed().is_ok_and(|ago| ago < Duration::from_secs(60)));
+            assert_eq!(find(&there.data), Some(there));
+        }
+        assert!(list().unwrap().iter().all(|t| may_touch(&t.file)), "nobody else's are seen");
+        for trashed in &two {
+            restore(trashed).unwrap();
+            assert_eq!((listed(trashed), find(&trashed.data)), (None, None));
+            std::fs::remove_file(&trashed.file).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_clip_that_is_meant_goes_for_good() {
+        let scratch = Scratch::new("purge");
+        let [first, second] = ["first", "second"].map(|content| listed(&trash(&scratch.file(content)).unwrap().unwrap()).unwrap());
+        assert_eq!(purge(&first), Ok(()));
+        assert_eq!((is_whole(&first), is_whole(&second)), ([false; 2], [true; 2]));
+        assert_eq!(purge(&first), Ok(()), "what is gone already is no failure");
+        // another file, or another day, or another place: something else has that name in the bin since
+        let others = [
+            Trashed { size: second.size + 1, ..second.clone() },
+            Trashed { when: second.when + Duration::from_secs(1), ..second.clone() },
+            Trashed { made: second.made + Duration::from_secs(1), ..second.clone() },
+            Trashed { file: scratch.0.join("other.mp4"), ..second.clone() },
+        ];
+        for other in &others {
+            assert_eq!(purge(other), Err("File Not Found".into()), "{other:?}");
+        }
+        assert_eq!(is_whole(&second), [true; 2]);
+        assert_eq!(restore(&second), Ok(()));
+        assert_eq!(std::fs::read_to_string(&second.file).unwrap(), "second");
+    }
+
+    #[test]
+    fn nothing_outside_the_bin_is_deleted() {
+        let scratch = Scratch::new("outside");
+        let file = scratch.file("kept");
+        let meta = file.metadata().unwrap();
+        let claim = |data: &Path| Trashed { file: file.clone(), data: data.to_path_buf(), when: SystemTime::now(), made: meta.modified().unwrap(), size: meta.len() };
+        assert!(purge(&claim(&file)).is_err());
+        // not even with a note, or in a folder that looks like one
+        let odd = scratch.0.join("$Recycle.Bin").join(own_number().unwrap());
+        std::fs::create_dir_all(&odd).unwrap();
+        for dir in [&scratch.0, &odd] {
+            let data = dir.join("$RAAAAAA.mp4");
+            std::fs::copy(&file, &data).unwrap();
+            std::fs::write(note_about(&data).unwrap(), note(2, &file.to_string_lossy())).unwrap();
+            assert!(purge(&claim(&data)).is_err() && data.exists() && find(&data).is_none());
+        }
+        assert_eq!(trash(&odd.join("$RAAAAAA.mp4")), Err("Already Deleted".into()));
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_file_without_its_note_is_left_alone() {
+        let scratch = Scratch::new("orphan");
+        let trashed = listed(&trash(&scratch.file("alone")).unwrap().unwrap()).unwrap();
+        let (note, kept) = (note_about(&trashed.data).unwrap(), scratch.0.join("note"));
+        std::fs::rename(&note, &kept).unwrap();
+        assert_eq!((listed(&trashed), purge(&trashed)), (None, Err("File Not Found".into())));
+        assert!(trashed.data.exists());
+        std::fs::rename(&kept, &note).unwrap();
+        assert_eq!(purge(&trashed), Ok(()));
+        assert_eq!(is_whole(&trashed), [false; 2]);
+    }
+
+    #[test]
+    fn a_clip_in_use_stays_in_the_bin() {
+        let scratch = Scratch::new("held");
+        let trashed = listed(&trash(&scratch.file("open")).unwrap().unwrap()).unwrap();
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&trashed.data).unwrap();
+        assert_eq!(purge(&trashed), Err("File In Use".into()));
+        assert_eq!((is_whole(&trashed), listed(&trashed).as_ref()), ([true; 2], Some(&trashed)));
+        drop(open);
+        assert_eq!(purge(&trashed), Ok(()));
+        assert_eq!(is_whole(&trashed), [false; 2]);
+    }
+
+    #[test]
+    fn a_clip_that_can_only_be_read_goes_as_well() {
+        let scratch = Scratch::new("read-only");
+        let file = scratch.file("fixed");
+        let mut may = file.metadata().unwrap().permissions();
+        may.set_readonly(true);
+        std::fs::set_permissions(&file, may).unwrap();
+        let trashed = listed(&trash(&file).unwrap().unwrap()).unwrap();
+        assert_eq!(purge(&trashed), Ok(()));
+        assert_eq!(is_whole(&trashed), [false; 2]);
+    }
+
+    #[test]
+    fn a_folder_in_the_bin_is_no_clip() {
+        let scratch = Scratch::new("folder");
+        let folder = scratch.0.join("x.mp4");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("in it.mp4"), "in it").unwrap();
+        let seen = Rc::default();
+        let _com = Apartment::enter();
+        unsafe { delete(&folder, Witness { seen: Rc::clone(&seen), long: false }) }.unwrap();
+        let data = seen.take().unwrap().unwrap().expect("this drive has a Recycle Bin");
+        let trashed = Trashed { data: data.clone(), ..Trashed::at(&folder, &data) };
+        assert_eq!((listed(&trashed), find(&data), find(&data.join("in it.mp4"))), (None, None, None));
+        assert!(purge(&trashed).is_err() && data.join("in it.mp4").exists());
+        assert_eq!(restore(&trashed), Ok(()));
+        assert!(folder.join("in it.mp4").exists());
     }
 
     #[test]

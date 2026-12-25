@@ -1,5 +1,9 @@
 //! What the player wants of the desktop, whichever one it runs on. How each does it is in its own `native`.
 
+use std::path::{Path, PathBuf};
+
+use crate::library::rebased;
+
 /// How near a new window must come to the clip's own size, or half of it, to open at exactly that.
 const CLEAN: f64 = 0.08;
 /// Smallest picture, in points. The same goes to winit as the smallest inner size.
@@ -73,15 +77,44 @@ pub fn fit(clip: (u32, u32), area: f64, least: [f64; 2], room: [f64; 2]) -> [f64
     [w.max(least[0]), (w / shape).max(least[1])]
 }
 
+/// The system doesn't let the player look into its bin. Only macOS is like that.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Closed;
+
+/// Whether a deleted file may be shown, and deleted for good. The bin belongs to whoever sits here: a player under test sees in it only what
+/// came out of the one folder that MVP_BIN names, and nothing where none is named.
+pub fn may_touch(deleted: &Path) -> bool {
+    if cfg!(test) {
+        // from the folder of a test of this very run, see `Scratch`
+        let end = format!(" {}", std::process::id());
+        return deleted.iter().filter_map(|part| part.to_str()).any(|name| name.starts_with("mvp ") && name.ends_with(&end));
+    }
+    if cfg!(feature = "robot") {
+        let own = std::env::var_os("MVP_BIN").map(PathBuf::from).filter(|own| own.is_absolute() && own.parent().is_some());
+        return own.is_some_and(|own| rebased(deleted, &own, &own).is_some());
+    }
+    true
+}
+
 /// For tests: a path as Windows writes it, the way this system does.
 #[cfg(test)]
-pub fn native_path(windows: &str) -> std::path::PathBuf {
+pub fn native_path(windows: &str) -> PathBuf {
     if cfg!(windows) { windows.into() } else { windows[2..].replace('\\', "/").into() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_sees_nothing_in_the_bin_but_its_own() {
+        let own = format!("C:\\Temp\\mvp undo {}\\a.mp4", std::process::id());
+        assert!(may_touch(&native_path(&own)));
+        for other in ["C:\\Clips\\a.mp4", "C:\\Temp\\mvp undo 0\\a.mp4", "C:\\mvp\\a.mp4"] {
+            assert!(!may_touch(&native_path(other)), "{other}");
+        }
+    }
 
     #[test]
     fn a_new_window_takes_the_shape_of_the_clip() {

@@ -1,25 +1,35 @@
-use std::ffi::CString;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::io::{self, ErrorKind, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use objc2::rc::{autoreleasepool, Retained};
+use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{
-    NSError, NSFeatureUnsupportedError, NSFileManager, NSFileNoSuchFileError, NSFileReadNoPermissionError, NSFileReadNoSuchFileError,
-    NSFileWriteNoPermissionError, NSFileWriteOutOfSpaceError, NSFileWriteVolumeReadOnlyError, NSURL,
+    NSDate, NSError, NSFeatureUnsupportedError, NSFileManager, NSFileNoSuchFileError, NSFileReadNoPermissionError, NSFileReadNoSuchFileError,
+    NSFileWriteNoPermissionError, NSFileWriteOutOfSpaceError, NSFileWriteVolumeReadOnlyError, NSURLAddedToDirectoryDateKey, NSURL,
 };
 
-use crate::moving::{move_to, reason, whole};
+use crate::desktop::{may_touch, Closed};
+use crate::folder::{in_bin, is_video};
+use crate::moving::{home, move_to, reason, whole};
+use crate::settings;
 
 #[derive(Clone, Debug)]
 pub struct Trashed {
+    /// Only its name in the Trash where nobody knows its folder.
     pub file: PathBuf,
     in_trash: PathBuf,
     still_open: Option<Arc<OpenFile>>,
+    pub when: SystemTime,
+    pub made: SystemTime,
+    pub size: u64,
 }
 
 #[derive(Debug)]
@@ -64,8 +74,12 @@ impl Drop for OpenFile {
 
 pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     let file = std::path::absolute(file).map_err(|e| e.to_string())?;
-    if fs::symlink_metadata(&file).map_err(|e| reason(&e))?.is_dir() {
+    let meta = fs::symlink_metadata(&file).map_err(|e| reason(&e))?;
+    if meta.is_dir() {
         return Err("Not A File".into());
+    }
+    if in_bin(&file) {
+        return Err("Already Deleted".into());
     }
     let open = File::open(&file).ok();
     let in_trash = autoreleasepool(|_| {
@@ -77,7 +91,11 @@ pub fn trash(file: &Path) -> Result<Option<Trashed>, String> {
     let in_trash = in_trash.unwrap_or_default();
     let is_out_of_reach = File::open(&in_trash).is_err();
     let still_open = open.filter(|_| is_out_of_reach).and_then(OpenFile::new).map(Arc::new);
-    Ok(Some(Trashed { file, in_trash, still_open }))
+    if in_trash.is_absolute() && !cfg!(test) {
+        remember(&in_trash, &file);
+    }
+    let now = SystemTime::now();
+    Ok(Some(Trashed { file, in_trash, still_open, when: now, made: meta.modified().unwrap_or(now), size: meta.len() }))
 }
 
 fn short_reason(error: &NSError) -> String {
@@ -93,6 +111,10 @@ fn short_reason(error: &NSError) -> String {
 }
 
 impl Trashed {
+    pub fn data(&self) -> &Path {
+        &self.in_trash
+    }
+
     pub fn is_there(&self) -> bool {
         self.still_open.is_some() || self.in_trash.exists()
     }
@@ -115,7 +137,8 @@ impl Trashed {
 
     #[cfg(test)]
     pub fn at(file: &Path, in_trash: &Path) -> Trashed {
-        Trashed { file: file.to_path_buf(), in_trash: in_trash.to_path_buf(), still_open: None }
+        let (when, made) = (SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+        Trashed { file: file.to_path_buf(), in_trash: in_trash.to_path_buf(), still_open: None, when, made, size: 0 }
     }
 }
 
@@ -125,10 +148,110 @@ pub fn restore(trashed: &Trashed) -> Result<(), String> {
 
 /// All of them or none.
 pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
+    if !all.iter().all(|trashed| trashed.file.is_absolute()) {
+        return Err("Folder Unknown".into());
+    }
     for (i, trashed) in all.iter().enumerate() {
         trashed.leave().inspect_err(|_| all[..i].iter().for_each(Trashed::go_back))?;
     }
     Ok(())
+}
+
+/// Where clips were that this player has moved to the Trash: a line each, what it is called there, a tab, and where it was.
+const REMEMBERED: &str = "recycled.txt";
+const MOST_REMEMBERED: usize = 1000;
+static WRITING: Mutex<()> = Mutex::new(());
+
+fn read_remembered(text: &str) -> HashMap<PathBuf, PathBuf> {
+    text.lines().filter_map(|line| line.split_once('\t')).map(|(there, was)| (there.into(), was.into())).filter(|(_, was): &(PathBuf, PathBuf)| was.is_absolute()).collect()
+}
+
+fn remembered() -> HashMap<PathBuf, PathBuf> {
+    let text = settings::folder().and_then(|dir| settings::read(&dir.join(REMEMBERED)).ok().flatten());
+    text.map(|text| read_remembered(&text)).unwrap_or_default()
+}
+
+fn remember(there: &Path, was: &Path) {
+    let line = format!("{}\t{}", there.display(), was.display());
+    let Some(file) = settings::folder().map(|dir| dir.join(REMEMBERED)).filter(|_| line.matches(char::is_control).count() == 1) else { return };
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(before) = settings::read(&file) else { return };
+    let before = before.unwrap_or_default();
+    let text: String = std::iter::once(line.as_str()).chain(before.lines()).take(MOST_REMEMBERED).map(|line| format!("{line}\n")).collect();
+    let _ = settings::replace(&file, &text);
+}
+
+fn moved_there(file: &Path) -> Option<SystemTime> {
+    autoreleasepool(|_| {
+        let mut value = None;
+        unsafe { NSURL::from_file_path(file)?.getResourceValue_forKey_error(&mut value, NSURLAddedToDirectoryDateKey) }.ok()?;
+        let since = value?.downcast::<NSDate>().ok()?.timeIntervalSince1970();
+        Duration::try_from_secs_f64(since).ok().map(|since| SystemTime::UNIX_EPOCH + since)
+    })
+}
+
+fn local_volumes() -> Vec<PathBuf> {
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) }.max(0) as usize;
+    let mut list: Vec<libc::statfs> = Vec::with_capacity(count + 8);
+    unsafe {
+        let written = libc::getfsstat(list.as_mut_ptr(), (list.capacity() * size_of::<libc::statfs>()) as i32, libc::MNT_NOWAIT);
+        list.set_len((written.max(0) as usize).min(list.capacity()));
+    }
+    let is_local = |volume: &&libc::statfs| volume.f_flags & libc::MNT_LOCAL as u32 != 0;
+    let path = |volume: &libc::statfs| PathBuf::from(OsStr::from_bytes(unsafe { CStr::from_ptr(volume.f_mntonname.as_ptr()) }.to_bytes()));
+    list.iter().filter(is_local).map(path).filter(|path| path.starts_with("/Volumes")).collect()
+}
+
+fn look_at(in_trash: &Path, was: &HashMap<PathBuf, PathBuf>) -> Option<Trashed> {
+    let meta = fs::symlink_metadata(in_trash).ok().filter(fs::Metadata::is_file)?;
+    let file = was.get(in_trash).cloned().or_else(|| in_trash.file_name().map(PathBuf::from)).filter(|file| is_video(file) && may_touch(file))?;
+    let made = meta.modified().ok()?;
+    Some(Trashed { file, in_trash: in_trash.to_path_buf(), still_open: None, when: moved_there(in_trash).unwrap_or(made), made, size: meta.len() })
+}
+
+fn videos_in(trash: &Path, was: &HashMap<PathBuf, PathBuf>) -> Result<Vec<Trashed>, Closed> {
+    match fs::read_dir(trash) {
+        Ok(read) => Ok(read.flatten().filter_map(|e| look_at(&e.path(), was)).collect()),
+        Err(why) if why.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(Closed),
+    }
+}
+
+/// macOS doesn't let a program look into the Trash that hasn't been given Full Disk Access. Whoever may look into this one may look into
+/// those of other disks as well, and isn't asked about each of them.
+pub fn list() -> Result<Vec<Trashed>, Closed> {
+    if cfg!(feature = "robot") && std::env::var_os("MVP_BIN").is_none() {
+        return Ok(Vec::new());
+    }
+    let was = remembered();
+    let mut found = videos_in(&home().ok_or(Closed)?.join(".Trash"), &was)?;
+    let user = unsafe { libc::getuid() }.to_string();
+    for disk in local_volumes() {
+        found.extend(videos_in(&disk.join(".Trashes").join(&user), &was).unwrap_or_default());
+    }
+    found.sort_by_key(|trashed| std::cmp::Reverse(trashed.when));
+    Ok(found)
+}
+
+pub fn find(in_trash: &Path) -> Option<Trashed> {
+    in_bin(in_trash).then(|| look_at(in_trash, &remembered())).flatten()
+}
+
+/// Deletes this very file for good, and not another one that has its name in the Trash since.
+pub fn purge(trashed: &Trashed) -> Result<(), String> {
+    match fs::symlink_metadata(&trashed.in_trash) {
+        Err(why) if why.kind() == ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_file() && in_bin(&trashed.in_trash) && may_touch(&trashed.file) && (meta.len(), meta.modified().ok()) == (trashed.size, Some(trashed.made)) => {}
+        _ => return Err("File Not Found".into()),
+    }
+    fs::remove_file(&trashed.in_trash).map_err(|e| reason(&e))
+}
+
+/// In Finder, where the player may not look into it.
+pub fn open_bin() {
+    if let Some(trash) = home().and_then(|home| NSURL::from_file_path(home.join(".Trash"))) {
+        NSWorkspace::sharedWorkspace().openURL(&trash);
+    }
 }
 
 #[cfg(test)]
@@ -182,7 +305,7 @@ mod tests {
         let still_open = OpenFile::new(File::open(&file).unwrap()).unwrap();
         let gone = scratch.0.join("gone.mp4");
         fs::rename(&file, &gone).unwrap();
-        let trashed = Trashed { file: file.clone(), in_trash: "/nowhere".into(), still_open: Some(Arc::new(still_open)) };
+        let trashed = Trashed { still_open: Some(Arc::new(still_open)), ..Trashed::at(&file, Path::new("/nowhere")) };
         fs::write(&file, "second").unwrap();
         assert_eq!(restore(&trashed), Err("File Name Taken".into()));
         fs::remove_file(&file).unwrap();
@@ -214,6 +337,44 @@ mod tests {
         fs::remove_file(&all[2].file).unwrap();
         assert_eq!(restore_all(&all), Ok(()));
         assert_eq!(all.each_ref().map(|trashed| fs::read_to_string(&trashed.file).unwrap()), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn only_whole_lines_say_where_a_clip_was() {
+        let text = "/Users/me/.Trash/a.mp4\t/Users/me/Movies/a.mp4\n/Users/me/.Trash/b.mp4\n/Users/me/.Trash/c.mp4\tc.mp4\n\n";
+        let was = read_remembered(text);
+        assert_eq!(was.into_iter().collect::<Vec<_>>(), [("/Users/me/.Trash/a.mp4".into(), "/Users/me/Movies/a.mp4".into())]);
+    }
+
+    #[test]
+    fn what_lies_in_the_trash_is_known_by_what_was_written_down() {
+        let scratch = Scratch::new("listed");
+        let trash = scratch.0.join(".Trash");
+        fs::create_dir_all(trash.join("folder.mp4")).unwrap();
+        for name in ["a 2.mp4", "b.mp4", "c.txt"] {
+            fs::write(trash.join(name), name).unwrap();
+        }
+        let known = scratch.0.join("a.mp4");
+        let found = videos_in(&trash, &HashMap::from([(trash.join("a 2.mp4"), known.clone())])).unwrap();
+        // nobody knows where the other one is from, so this could be anybody's
+        assert_eq!(found.iter().map(|t| (&t.file, t.size)).collect::<Vec<_>>(), [(&known, 7)]);
+        assert!(found[0].when.elapsed().is_ok_and(|ago| ago < Duration::from_secs(60)));
+
+        let other = Trashed { size: 8, ..found[0].clone() };
+        assert_eq!(purge(&other), Err("File Not Found".into()));
+        assert_eq!((purge(&found[0]), purge(&found[0])), (Ok(()), Ok(())));
+        assert!(!trash.join("a 2.mp4").exists() && trash.join("b.mp4").exists());
+
+        assert_eq!(videos_in(&scratch.0.join("nowhere"), &HashMap::new()).unwrap().len(), 0);
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+        let closed = videos_in(&trash, &HashMap::new()).unwrap_err();
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(closed, Closed);
+    }
+
+    #[test]
+    fn a_clip_from_an_unknown_folder_stays() {
+        assert_eq!(restore(&Trashed::at(Path::new("a.mp4"), Path::new("/nowhere/a.mp4"))), Err("Folder Unknown".into()));
     }
 
     #[test]

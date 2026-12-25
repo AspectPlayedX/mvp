@@ -124,8 +124,11 @@ impl Watched {
         self.seen.iter().find(|s| s.spelled == file)
     }
 
-    /// It is being watched.
+    /// It is being watched. One in the bin isn't among those that somebody would go on with.
     pub fn note(&mut self, file: &Path, when: SystemTime) {
+        if folder::in_bin(file) {
+            return;
+        }
         let at = self.place_in(file);
         let when = when.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let seen = Seen::new(file.to_path_buf(), when, at);
@@ -233,6 +236,15 @@ mod tests {
         assert_eq!(watched.place_in(&b), 2.5);
         watched.put(&b, None);
         assert_eq!((watched.seen(&b), watched.last(9).len()), (None, 2));
+    }
+
+    #[test]
+    fn what_is_watched_in_the_bin_is_not_remembered() {
+        let mut watched = Watched::default();
+        let clip = folder::bin().join("a.mp4");
+        watched.note(&clip, at(100));
+        watched.leave(&clip, 2.5);
+        assert_eq!((watched.last(9).len(), watched.place_in(&clip), watched.follow(&clip, 3.0)), (0, 0.0, None));
     }
 
     #[test]

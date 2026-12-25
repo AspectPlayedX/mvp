@@ -3,6 +3,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -12,6 +13,7 @@ use eframe::egui::Context;
 
 use crate::folder_art::CARDS;
 use crate::library::Hidden;
+use crate::shell::BIN;
 use crate::VIDEO_EXTENSIONS;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +28,33 @@ pub struct Entry {
 pub fn is_video(path: &Path) -> bool {
     let known = |e: &str| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e));
     path.extension().and_then(|e| e.to_str()).is_some_and(known) && !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
+}
+
+/// Whether it lies in the system's bin, or is that. By its path alone, so that it can be asked anywhere and in every frame.
+pub fn in_bin(path: &Path) -> bool {
+    let mut names = path.iter().map(OsStr::to_string_lossy).peekable();
+    while let Some(name) = names.next() {
+        let is_number = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+        let found = if cfg!(windows) {
+            // capitals differ from disk to disk
+            name.eq_ignore_ascii_case("$Recycle.Bin")
+        } else if cfg!(target_os = "macos") {
+            name == ".Trash" || name == ".Trashes"
+        } else {
+            // the one at home, and those of other disks: each user's own, or one for all with a folder for each
+            let next = names.peek().map(|next| next.as_ref()).unwrap_or_default();
+            name.strip_prefix(".Trash-").is_some_and(is_number) || (name == "Trash" && next == "files") || (name == ".Trash" && is_number(next))
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stands for all that is in the bin, on whatever disk: the page of it goes by this. Never to be opened.
+pub fn bin() -> &'static Path {
+    Path::new(if cfg!(windows) { "$Recycle.Bin" } else if cfg!(target_os = "macos") { ".Trash" } else { "Trash/files" })
 }
 
 /// What to call a clip: its file's name, without the part that says what kind of file it is.
@@ -68,7 +97,11 @@ fn next_to(named: bool, a: &Entry, b: &Entry) -> Ordering {
     if named { names() } else { a.made.cmp(&b.made).then_with(names) }
 }
 
+/// None in the bin, whose files have names of their own there: they have a page to themselves.
 fn videos_in(dir: &Path) -> Vec<Entry> {
+    if in_bin(dir) {
+        return Vec::new();
+    }
     let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
     let entry = |e: std::fs::DirEntry| {
         let path = e.path();
@@ -260,6 +293,9 @@ pub struct Listing {
 
 /// A folder's name, or "D:" for a whole drive.
 pub fn dir_name(dir: &Path) -> String {
+    if in_bin(dir) {
+        return BIN.into();
+    }
     let whole = || if cfg!(windows) { dir.to_string_lossy().trim_end_matches('\\').to_owned() } else { dir.to_string_lossy().into_owned() };
     dir.file_name().map_or_else(whole, |name| name.to_string_lossy().into_owned())
 }
@@ -562,6 +598,39 @@ mod tests {
         // whoever goes into it by hand sees what is there
         assert_eq!(under(&dir.join("Apex"), library.hidden()), ["a", "b"]);
         assert_eq!(numbers(&dir, library.hidden()), [1, 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As the system has it on a disk of its own.
+    const DISK_BIN: &str = if cfg!(windows) { "$RECYCLE.BIN/S-1-5-21" } else if cfg!(target_os = "macos") { ".Trashes/501" } else { ".Trash-1000/files" };
+
+    #[test]
+    fn the_bin_is_known_by_its_path() {
+        let mut all = vec![bin().to_path_buf(), bin().join("a.mp4"), Path::new("clips").join(DISK_BIN).join("$RABC123.mp4")];
+        if cfg!(windows) {
+            all.extend(["C:\\$Recycle.Bin\\S-1-5-21\\$RABC123.mp4", "D:\\$RECYCLE.BIN", "\\\\?\\C:\\$Recycle.Bin\\S-1-5-21\\$RABC123\\a.mp4"].map(PathBuf::from));
+        }
+        for path in &all {
+            assert!(in_bin(path), "{path:?}");
+        }
+        for path in ["C:\\Clips\\Recycle Bin\\a.mp4", "C:\\Clips\\Trash\\a.mp4", "C:\\Clips\\$RABC123.mp4", "C:\\Clips\\.Trash.mp4", "C:\\"] {
+            assert!(!in_bin(&native_path(path)), "{path}");
+        }
+        assert_eq!((dir_name(bin()), in_bin(Path::new(""))), (BIN.into(), false));
+    }
+
+    #[test]
+    fn a_whole_drive_does_not_list_what_was_deleted_from_it() {
+        let [data, note] = ["$RABC123.mp4", "$IABC123.mp4"].map(|name| format!("{DISK_BIN}/{name}"));
+        let within = format!("{DISK_BIN}/$RXYZ987/b.mp4");
+        let dir = place("drive", &[(&data, 1), (&note, 1), (&within, 1), ("Apex/a.mp4", 5)]);
+        assert_eq!(told(&newest_under(std::slice::from_ref(&dir), 9, &Hidden::default())), ["a"]);
+        assert_eq!(told(&all_under(&dir, &Hidden::default())), ["a"]);
+        let bin = dir.join(DISK_BIN);
+        assert_eq!((first_in(&bin), newest_in(&bin, &[]), inside(&bin, &Hidden::default()).clips), (None, None, 0));
+        let mut folder = Folder::default();
+        read(&mut folder, &dir.join(&data));
+        assert_eq!((folder.place(&dir.join(&data)), folder.beside(&dir.join(&data), 1), folder.beside(&dir.join(&data), -1)), (None, None, None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
