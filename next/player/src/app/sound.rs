@@ -138,8 +138,13 @@ impl Hearing {
     }
 
     /// What was made of this clip is about to have its place. It is as loud by itself as the clip was to be by then, see
-    /// `Made::levels`, and what has been set since is still to be done to it.
-    pub fn replaced(&self, clip: &Path, by: &Path, made_at: &[f32]) {
+    /// `Made::levels`, and what has been set since is still to be done to it. None: it was made of others, too, and nobody can tell
+    /// whose tracks those are now, neither how loud they are to be nor which of them were chosen.
+    pub fn replaced(&self, clip: &Path, by: &Path, made_at: Option<&[f32]>) {
+        if made_at.is_none() {
+            self.lock().chosen.forget_audio(clip);
+        }
+        let made_at = made_at.unwrap_or_default();
         let (now, own) = (self.levels(clip), self.levels(by));
         let left = |(track, was): (usize, &f32)| {
             let level = now.get(track).copied().unwrap_or(1.0);
@@ -620,7 +625,7 @@ mod tests {
         let left = |now: &[f32], made_at: &[f32]| {
             let hearing = Hearing::new(true);
             hearing.set_levels(clip, now.to_vec());
-            hearing.replaced(clip, new, made_at);
+            hearing.replaced(clip, new, Some(made_at));
             hearing.levels(clip)
         };
         assert_eq!(left(&[1.0, 0.5], &[1.0, 0.5]), [], "it is in the file");
@@ -633,8 +638,22 @@ mod tests {
         let hearing = Hearing::new(true);
         hearing.set_levels(clip, vec![1.0, 0.5]);
         hearing.set_levels(new, vec![0.8, 1.0]);
-        hearing.replaced(clip, new, &[1.0, 1.0]);
+        hearing.replaced(clip, new, Some(&[1.0, 1.0]));
         assert_eq!((hearing.levels(clip), hearing.levels(new)), (vec![0.8, 1.0], vec![]));
+    }
+
+    #[test]
+    fn what_was_chosen_for_one_clip_says_nothing_about_a_merge() {
+        let (clip, new) = (Path::new("a.mp4"), Path::new("a - Merged.mp4"));
+        let tracks = recording(&["Game", "Mic"]);
+        let heard = |made_at: Option<&[f32]>| {
+            let hearing = Hearing::new(true);
+            hearing.lock().chosen.hear(clip, &audio(&tracks), &[1], false);
+            hearing.replaced(clip, new, made_at);
+            hearing.choose()(clip, &tracks).heard
+        };
+        assert_eq!(heard(Some(&[1.0, 1.0])), [(1, 1.0)], "the same clip, cropped for example");
+        assert_eq!(heard(None), [(1, 1.0), (2, 1.0)], "the microphone is of another clip, too");
     }
 
     #[cfg(windows)]

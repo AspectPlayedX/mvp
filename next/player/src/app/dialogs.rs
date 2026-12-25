@@ -234,8 +234,13 @@ impl Player {
             return;
         }
         let is = |file: &Path| clips.iter().any(|known| same_file(known, file));
-        if is(&self.other.file) {
-            self.read_other(ctx, self.other.file.clone());
+        let about = match &self.panel {
+            // the clip that is open may be the one it is about, and has other tracks now
+            Some(Panel::Fit(_, file) | Panel::Share(_, file) | Panel::Vertical(_, file)) => file.clone(),
+            _ => self.other.file.clone(),
+        };
+        if is(&about) {
+            self.read_other(ctx, about);
             self.other.unheard = true;
         }
         if self.others.files.iter().any(|file| is(file)) {

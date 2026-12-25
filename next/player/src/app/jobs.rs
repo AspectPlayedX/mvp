@@ -985,14 +985,17 @@ impl Player {
             None if stopped == was => false,
             None => return,
         };
+        if swap.originals.len() > 1 && stopped != was {
+            // which of its tracks were heard says nothing about those of all of them
+            self.hearing.forget();
+        }
         self.come_back(ctx, &stopped, Some(&swap.made.file), true, from_start);
     }
 
     fn settle(&mut self, swap: &Swap, was: &Path) {
         let Some((original, others)) = swap.originals.split_first() else { return };
         let there = &swap.made.file;
-        // of several nobody can tell whose tracks those are now
-        self.hearing.replaced(original, was, if others.is_empty() { &swap.made.levels } else { &[] });
+        self.hearing.replaced(original, was, others.is_empty().then_some(&swap.made.levels));
         self.panel.take_if(|panel| panel.ends_with(original, swap.part));
         if swap.part {
             self.watched.leave(original, 0.0);
