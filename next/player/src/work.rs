@@ -121,6 +121,8 @@ pub struct Swap {
     pub originals: Vec<PathBuf>,
     /// it begins somewhere else than the first one does
     pub part: bool,
+    /// it was made for nothing else, though it may have had to wait for that
+    pub meant: bool,
 }
 
 /// What it takes to undo such a swap.
@@ -538,7 +540,7 @@ impl Job<'_> {
     fn take_place(&mut self, original: PathBuf, part: bool) -> Result<(), String> {
         let made = self.made.take().ok_or("No File")?;
         // it fits already: this is the original
-        if made.unchanged { Ok(()) } else { self.replace(Swap { made, originals: vec![original], part }, false) }
+        if made.unchanged { Ok(()) } else { self.replace(Swap { made, originals: vec![original], part, meant: true }, false) }
     }
 
     /// Of several, one that has to stay as it is doesn't keep the others from their places.
@@ -561,7 +563,7 @@ impl Job<'_> {
     /// Whatever goes wrong here, every file is still there, an original in the Recycle Bin at worst. `own`: what was made is a
     /// file of its own.
     fn replace(&mut self, swap: Swap, own: bool) -> Result<(), String> {
-        let Swap { mut made, mut originals, part } = swap;
+        let Swap { mut made, mut originals, part, meant } = swap;
         // once one of them was gone, somebody may have given it that name: it doesn't go with them
         let original = originals.first().filter(|original| !same_file(original, &made.file)).cloned().ok_or("Original Not Found")?;
         originals.retain(|file| !same_file(file, &made.file));
@@ -646,8 +648,8 @@ impl Job<'_> {
         }
         made.unchanged = false;
         let binned: Option<Vec<Trashed>> = binned.into_iter().rev().collect();
-        let back = binned.map(|binned| Box::new(Back { there: made.file.clone(), was: lay.clone(), own, dated, left: stamp(&made.file), binned }));
-        (self.send)(Msg::Replaced { swap: Swap { made: made.clone(), originals, part }, was: lay, back });
+        let back = binned.map(|binned| Box::new(Back { there: made.file.clone(), was: lay.clone(), own: !meant, dated, left: stamp(&made.file), binned }));
+        (self.send)(Msg::Replaced { swap: Swap { made: made.clone(), originals, part, meant }, was: lay, back });
         if done.is_ok() {
             self.finish(made);
         }
@@ -913,7 +915,7 @@ mod tests {
     }
 
     fn swap(made: &Path, originals: &[&Path]) -> Swap {
-        Swap { made: Made { file: made.to_path_buf(), ..Made::default() }, originals: originals.iter().map(|file| file.to_path_buf()).collect(), part: false }
+        Swap { made: Made { file: made.to_path_buf(), ..Made::default() }, originals: originals.iter().map(|file| file.to_path_buf()).collect(), part: false, meant: false }
     }
 
     fn fit(target_bytes: u64) -> Step {
@@ -1171,7 +1173,7 @@ mod tests {
             assert_eq!(room.files(), ["bin", "clip.mp4"], "{:?}", heard.said);
             let made = heard.made.last().unwrap();
             assert_eq!((made.file.as_path(), (made.width, made.height)), (room.clip.as_path(), size));
-            assert_eq!(heard.replaced, [Swap { made: made.clone(), originals: vec![room.clip.clone()], part: false }]);
+            assert_eq!(heard.replaced, [Swap { made: made.clone(), originals: vec![room.clip.clone()], part: false, meant: true }]);
             assert!(fs::read(room.folder.join("bin/clip.mp4")).unwrap() == original && fs::read(&room.clip).unwrap() != original);
             assert_eq!(fs::metadata(&room.clip).unwrap().modified().unwrap(), was);
             fs::rename(room.folder.join("bin/clip.mp4"), &room.clip).unwrap();
@@ -1384,6 +1386,19 @@ mod tests {
         assert_eq!(back.there, kept);
         assert_eq!(undo(&room, WORLD, &[back]), ["0 is back, clip - Blur.mkv"]);
         assert!(all_of(&room.folder) == before);
+    }
+
+    #[test]
+    fn what_had_to_wait_for_its_place_goes_to_the_bin_all_the_same() {
+        let Some(room) = Room::new("waited") else { return };
+        let made = room.folder.join("clip (converted).mp4");
+        fs::write(&made, "recoded").unwrap();
+        // something else still needed the original when it was done, and so it lay beside that for a while
+        let swap = Swap { meant: true, ..swap(&made, &[&room.clip]) };
+        let back = room.run(WORLD, vec![Step::Exchange(vec![swap])], &Canceller::default(), |_| {}).back;
+        assert_eq!(undo(&room, WORLD, &back), ["0 is back"]);
+        assert_eq!(room.files(), ["bin", "clip.mp4"]);
+        assert_eq!(fs::read(room.folder.join("bin/clip (converted).mp4")).unwrap(), b"recoded");
     }
 
     #[test]

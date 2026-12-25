@@ -376,14 +376,19 @@ fn replaces(what: &Do) -> bool {
     matches!(what, Do::Replace(_))
 }
 
-/// Whether one of them does.
+/// Whether it moves files, the other way round too.
+fn moves(what: &Do) -> bool {
+    replaces(what) || matches!(what, Do::Undo(_))
+}
+
+/// Whether one of them puts a file in the place of another one.
 fn can_replace(buttons: &[(&'static str, Do)]) -> bool {
     buttons.iter().any(|(_, what)| replaces(what))
 }
 
 /// Whether there is more to do with the files after that, and so the buttons stay.
 fn leaves_more(buttons: &[(&'static str, Do)], what: &Do) -> bool {
-    matches!(what, Do::Copy(..)) || matches!(what, Do::CopyAll(_) | Do::Show(_)) && can_replace(buttons)
+    matches!(what, Do::Copy(..)) || matches!(what, Do::CopyAll(_) | Do::Show(_)) && buttons.iter().any(|(_, what)| moves(what))
 }
 
 /// Whoever plays what was made is likely to want it in the original's place after that: only Play has done its work then.
@@ -1120,7 +1125,7 @@ impl Player {
             _ => return self.failed(&title, &why, errand),
         };
         let (originals, part) = errand.sources();
-        let swap = Swap { made: made.clone(), originals, part };
+        let swap = Swap { made: made.clone(), originals, part, meant: errand.replaces() };
         if errand.replaces() && swapped.is_empty() && !made.unchanged {
             // something else needs the original first
             self.exchange(ctx, vec![swap], errand.asked);
@@ -1493,7 +1498,7 @@ impl Player {
         while let Some((at, name, what)) = next.pop() {
             let fill = if next.is_empty() { Fill::Light } else { Fill::Quiet };
             let clicked = if small(what) { folder(ui, at) } else { theme::button_at(ui, at, Id::unique(("job-next", name)), name, fill, true).clicked() };
-            if clicked && !((replaces(what) || matches!(what, Do::Undo(_))) && done.since.elapsed() < LANDED) {
+            if clicked && !(moves(what) && done.since.elapsed() < LANDED) {
                 chosen = Some(what.clone());
             }
         }
@@ -1596,7 +1601,7 @@ impl Player {
             for (i, ((name, what), width)) in toast.actions.iter().zip(&actions).enumerate() {
                 let button = Rect::from_min_size(pos2(x + 2.0, rect.top() + 4.0), vec2(width - 1.0, 28.0));
                 x += width;
-                if word_button(ui, button, name, what, i == 0) && !(replaces(what) && toast.landed.elapsed() < LANDED) {
+                if word_button(ui, button, name, what, i == 0) && !(moves(what) && toast.landed.elapsed() < LANDED) {
                     chosen = Some(what.clone());
                 }
             }
@@ -1737,7 +1742,7 @@ mod tests {
     /// `made` for these.
     fn exchange(originals: &[&str], made: &str) -> Errand {
         let made = Made { file: made.into(), ..Made::default() };
-        errand(None, Step::Exchange(vec![Swap { made, originals: originals.iter().map(PathBuf::from).collect(), part: false }]), Then::Exchange)
+        errand(None, Step::Exchange(vec![Swap { made, originals: originals.iter().map(PathBuf::from).collect(), part: false, meant: false }]), Then::Exchange)
     }
 
     fn job(errand: Errand) -> Option<Job> {
@@ -1882,5 +1887,8 @@ mod tests {
         assert!(leaves_more(&[copy(), replace()], &copy().1) && leaves_more(&[replace()], &show));
         assert!(!leaves_more(&[copy()], &copy().1) && !leaves_more(&[copy()], &show));
         assert!(!leaves_more(&[copy(), replace()], &replace().1));
+        // and so does what takes that back
+        let undo = || ("Undo", Do::Undo(Instant::now()));
+        assert!(leaves_more(&[copy(), undo()], &copy().1) && !leaves_more(&[copy(), undo()], &undo().1));
     }
 }

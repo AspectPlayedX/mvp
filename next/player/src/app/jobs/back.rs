@@ -10,6 +10,7 @@ use super::super::files::Deed;
 use super::super::Player;
 use super::{Do, Job, Then};
 use crate::chosen::{same_file, Choice};
+use crate::panels::Piece;
 use crate::trim::Trim;
 use crate::watched::Seen;
 use crate::work::{file_name, Back, Step};
@@ -59,6 +60,8 @@ pub struct Replaced {
     since: About,
     /// it was the last cut
     cut: bool,
+    /// what had been added of the first original, to be merged
+    pieces: Vec<Piece>,
     stood: Option<Stood>,
 }
 
@@ -66,6 +69,17 @@ impl Replaced {
     /// Whether a moment in the new file is that moment in the original.
     fn is_same(&self) -> bool {
         !self.part && self.originals.len() == 1
+    }
+}
+
+/// The clip has its name again. Of what is to be merged under that name, only what had been added before is of the clip: the rest
+/// is of the new file, which is `there` now.
+fn hand_over(pieces: &mut [Piece], mut before: Vec<Piece>, clip: &Path, there: &Path) {
+    for piece in pieces.iter_mut().filter(|piece| same_file(&piece.source, clip)) {
+        match before.iter().position(|known| (known.range, &known.heard) == (piece.range, &piece.heard)) {
+            Some(known) => _ = before.remove(known),
+            None => piece.source = there.to_path_buf(),
+        }
     }
 }
 
@@ -93,7 +107,9 @@ impl Player {
         });
         let (originals, made) = (back.originals().map(|file| self.about(file)).collect(), self.about(&back.was));
         let cut = self.last_cut.as_ref().is_some_and(|last| last.file == back.was);
-        Replaced { back, part, originals, made, since: About::default(), cut, stood }
+        let is = |piece: &&Piece| back.originals().next().is_some_and(|original| same_file(&piece.source, original));
+        let pieces = self.pieces.iter().filter(is).cloned().collect();
+        Replaced { back, part, originals, made, since: About::default(), cut, pieces, stood }
     }
 
     /// Now it is, and Ctrl+Z can take that back.
@@ -141,7 +157,7 @@ impl Player {
 
     /// Whoever knows the new file by the name of the original knows the original again.
     pub(super) fn settle_back(&mut self, replaced: &Replaced, to: Option<&Path>) {
-        let Replaced { back, part, originals, made, since, cut, .. } = replaced;
+        let Replaced { back, part, originals, made, since, cut, pieces, .. } = replaced;
         let (there, now) = (&back.there, self.about(&back.there));
         let files: Vec<&Path> = back.originals().collect();
         self.jobs.batch.lose(there);
@@ -156,6 +172,9 @@ impl Player {
                 last.file = to.to_path_buf();
                 last
             });
+        }
+        if let Some(to) = to {
+            hand_over(&mut self.pieces, pieces.clone(), files[0], to);
         }
         let mut starred = false;
         for (i, (file, about)) in files.iter().zip(originals).enumerate() {
@@ -234,8 +253,19 @@ mod tests {
         /// Something in the place of this clip.
         pub fn of(clip: &str) -> Replaced {
             let back = Back::of(Path::new(clip), Path::new("made"), &[Path::new(clip)]);
-            Replaced { back, part: false, originals: vec![About::default()], made: About::default(), since: About::default(), cut: false, stood: None }
+            Replaced { back, part: false, originals: vec![About::default()], made: About::default(), since: About::default(), cut: false, pieces: Vec::new(), stood: None }
         }
+    }
+
+    #[test]
+    fn what_was_to_be_merged_of_the_new_file_is_not_of_the_clip() {
+        let piece = |source: &str, range| Piece { source: source.into(), range, heard: None };
+        // the clip and a part of it had been added, then its blur, and once that had the clip's name, all of it again
+        let before = vec![piece("clip.mp4", None), piece("clip.mp4", Some((1.0, 2.0)))];
+        let mut pieces = [before.clone(), vec![piece("other.mp4", None), piece("clip.mp4", Some((3.0, 4.0))), piece("clip.mp4", None)]].concat();
+        hand_over(&mut pieces, before, Path::new("clip.mp4"), Path::new("clip - Blur.mp4"));
+        let sources = pieces.iter().map(|piece| piece.source.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(sources, ["clip.mp4", "clip.mp4", "other.mp4", "clip - Blur.mp4", "clip - Blur.mp4"]);
     }
 
     #[test]
