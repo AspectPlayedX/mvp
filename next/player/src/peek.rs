@@ -304,21 +304,65 @@ struct Shot {
     image: ColorImage,
 }
 
+/// How a question to mpv ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// mpv is where it was sent, and has a picture of that
+    There,
+    /// it took too long, or nobody was there when its frame was: it is worth another try
+    Late,
+    /// there won't be any
+    Nothing,
+}
+
+/// What mpv has said to the last question. It does one thing after the other and tells of each, also of a file that was given
+/// up on meanwhile. So nothing counts until it has taken this very question, and then begun with it.
+struct Answer {
+    /// mpv takes the question by saying its number
+    number: u64,
+    asked: Instant,
+    /// a file is opened for it, rather than another spot gone to in the one that is open
+    opens: bool,
+    taken: bool,
+    begun: bool,
+    /// a frame has come, and it isn't the one before once more
+    new: bool,
+    end: Option<End>,
+}
+
+impl Answer {
+    fn hear(&mut self, event: c_int, number: u64, error: c_int) {
+        let begins = if self.opens { ffi::EVENT_START_FILE } else { ffi::EVENT_SEEK };
+        match event {
+            ffi::EVENT_COMMAND_REPLY if number == self.number && error < 0 => self.end = Some(End::Nothing),
+            ffi::EVENT_COMMAND_REPLY if number == self.number => self.taken = true,
+            _ if event == begins => self.begun |= self.taken,
+            // A frame may have come and gone. Of a file that was just opened mpv has it then, or `picture` finds that there is
+            // none. After a jump it could as well be the one before.
+            ffi::EVENT_PLAYBACK_RESTART if self.begun => self.end = Some(if self.new || self.opens { End::There } else { End::Late }),
+            // the end of the file before is announced too, ahead of the new one's start
+            ffi::EVENT_END_FILE if self.begun => self.end = Some(End::Nothing),
+            ffi::EVENT_SHUTDOWN => self.end = Some(End::Nothing),
+            _ => {}
+        }
+    }
+}
+
 /// The second mpv. Pictures are drawn by its software renderer into plain memory, already scaled down.
 struct Camera {
     handle: *mut Handle,
     render: *mut RenderContext,
     open: Option<PathBuf>,
+    /// how many questions there have been
+    asked: u64,
+    /// what takes longer is given up on
+    patience: Duration,
     /// several threads decode it
     many: bool,
     /// the graphics card decodes the open file, or is to from the next picture on
     card: bool,
     slow: bool,
-    /// the clip's shape, width over height
-    shape: f64,
     pixels: Vec<u32>,
-    /// the size `pixels` was last drawn at
-    drawn: [usize; 2],
     /// the last picture didn't come in time
     late: bool,
 }
@@ -334,7 +378,7 @@ impl Camera {
         if handle.is_null() {
             return None;
         }
-        let mut camera = Camera { handle, render: ptr::null_mut(), open: None, many: false, card: false, slow: false, shape: 16.0 / 9.0, pixels: Vec::new(), drawn: [0, 0], late: false };
+        let mut camera = Camera { handle, render: ptr::null_mut(), open: None, asked: 0, patience: PATIENCE, many: false, card: false, slow: false, pixels: Vec::new(), late: false };
         for (name, value) in [
             ("vo", "libmpv"),
             ("audio", "no"),
@@ -372,91 +416,105 @@ impl Camera {
         Some(camera)
     }
 
-    fn command(&self, args: &[&str]) {
-        ffi::with_args(args, |args| unsafe { ffi::mpv_command_async(self.handle, 0, args) });
-    }
-
     fn close_file(&mut self) {
         if self.open.take().is_some() {
             ffi::with_args(&["stop"], |args| unsafe { ffi::mpv_command(self.handle, args) });
         }
     }
 
-    /// `more`: there will be more pictures of the same file. For a single one, threads only cost time and memory.
+    /// A picture, together with what mpv says about it. `more`: there will be more pictures of the same file. For a single one,
+    /// threads only cost time and memory.
     fn shoot(&mut self, question: &Question, exact: bool, more: bool) -> Option<Shot> {
-        // mpv has no frame past the last one; a hair before the end there always is one
-        let at = question.at.max(0.0);
-        let began = Instant::now();
-        let another = self.open.as_deref() != Some(&question.path) || (more && !self.many);
-        let fresh = another || self.slow && !self.card;
-        if fresh {
-            self.open = Some(question.path.clone());
-            (self.card, self.slow, self.many) = (!another, false, more);
-            let (seek, decoder) = (if exact { "yes" } else { "no" }, if self.card { "auto-copy-safe" } else { "no" });
-            let options = format!("start={at:.3},hr-seek={seek},hwdec={decoder},vd-lavc-threads={}", if more { 4 } else { 1 });
-            ffi::load(&question.path.to_string_lossy(), &options, |args| unsafe { ffi::mpv_command_async(self.handle, 0, args) });
-        } else {
-            self.command(&["seek", &format!("{at:.3}"), if exact { "absolute+exact" } else { "absolute+keyframes" }]);
-        }
-        if !self.wait(fresh, question.fit) {
+        let mut answer = self.ask(question, exact, more);
+        let end = loop {
+            self.attend(&mut answer);
+            if let Some(end) = answer.end {
+                break end;
+            }
+        };
+        self.late = end == End::Late;
+        if end != End::There {
             // mpv may stay at a file that it can't show anything of
             self.close_file();
             return None;
         }
         // opening the file is slow either way
-        self.slow |= !fresh && began.elapsed() > SLOW[exact as usize];
-        // Only now is it safe to ask mpv for values: while a frame waits to be drawn, mpv waits for this thread.
-        let shape = unsafe { Some((ffi::get_f64(self.handle, "dwidth")?, ffi::get_f64(self.handle, "dheight")?)) };
-        if let Some((w, h)) = shape.filter(|(w, h)| *w > 0.0 && *h > 0.0) {
-            self.shape = w / h;
+        self.slow |= !answer.opens && answer.asked.elapsed() > SLOW[exact as usize];
+        self.picture(question)
+    }
+
+    fn ask(&mut self, question: &Question, exact: bool, more: bool) -> Answer {
+        // mpv has no frame past the last one; a hair before the end there always is one
+        let at = question.at.max(0.0);
+        self.asked += 1;
+        let (number, asked) = (self.asked, Instant::now());
+        let another = self.open.as_deref() != Some(&question.path) || (more && !self.many);
+        let opens = another || self.slow && !self.card;
+        let send = |args| unsafe { ffi::mpv_command_async(self.handle, number, args) };
+        if opens {
+            (self.card, self.slow, self.many) = (!another, false, more);
+            let (seek, decoder) = (if exact { "yes" } else { "no" }, if self.card { "auto-copy-safe" } else { "no" });
+            let options = format!("start={at:.3},hr-seek={seek},hwdec={decoder},vd-lavc-threads={}", if more { 4 } else { 1 });
+            ffi::load(&question.path.to_string_lossy(), &options, send);
+            self.open = Some(question.path.clone());
+        } else {
+            ffi::with_args(&["seek", &format!("{at:.3}"), if exact { "absolute+exact" } else { "absolute+keyframes" }], send);
         }
-        let size = fit_shape(self.shape, question.fit);
-        if self.drawn != size && !self.draw(size) {
+        Answer { number, asked, opens, taken: false, begun: false, new: false, end: None }
+    }
+
+    /// Take in the next thing mpv says, which is returned, and a frame if it has one.
+    fn attend(&mut self, answer: &mut Answer) -> c_int {
+        let left = self.patience.saturating_sub(answer.asked.elapsed());
+        let event = unsafe { &*ffi::mpv_wait_event(self.handle, left.as_secs_f64().min(0.25)) };
+        if event.event_id == ffi::EVENT_NONE && left.is_zero() {
+            answer.end = Some(End::Late);
+        } else {
+            answer.hear(event.event_id, event.reply_userdata, event.error);
+        }
+        answer.new |= self.take_frame();
+        event.event_id
+    }
+
+    /// Take the next frame out of mpv's way: it waits for that, and says it is done only then. Nothing is drawn yet. Ahead of
+    /// a new file's first frame comes the last one of the file before once more, and one that nobody takes within 200 ms, as on
+    /// a busy PC, isn't offered again: what was drawn here last could be of another file. Returns whether it isn't the one
+    /// before.
+    fn take_frame(&self) -> bool {
+        let mut info = ffi::FrameInfo::default();
+        unsafe { ffi::mpv_render_context_get_info(self.render, RenderParam::new(ffi::RENDER_PARAM_NEXT_FRAME_INFO, &raw mut info)) };
+        if info.flags & ffi::FRAME_PRESENT == 0 {
+            return false;
+        }
+        let (skip, no_wait): (c_int, c_int) = (1, 0);
+        let mut params = [
+            RenderParam::new(ffi::RENDER_PARAM_SKIP_RENDERING, &raw const skip),
+            RenderParam::new(ffi::RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &raw const no_wait),
+            RenderParam::END,
+        ];
+        unsafe { ffi::mpv_render_context_render(self.render, params.as_mut_ptr()) };
+        info.flags & ffi::FRAME_REDRAW == 0
+    }
+
+    /// The frame mpv is at, and what it says about that. Only once it is there: until then either may still be of the file
+    /// before, and while a frame waits to be taken mpv doesn't answer.
+    fn picture(&mut self, question: &Question) -> Option<Shot> {
+        let number = |name| unsafe { ffi::get_f64(self.handle, name) };
+        // a file has these from its first frame on, so without them there was none
+        let shape = number("dwidth")? / number("dheight")?;
+        let (at, duration) = (number("time-pos").unwrap_or(question.at), number("duration").unwrap_or(0.0));
+        let size = fit_shape(shape, question.fit);
+        if !self.draw(size) {
             return None;
         }
-        let number = |name| unsafe { ffi::get_f64(self.handle, name) };
-        let (position, duration) = (number("time-pos").unwrap_or(at), number("duration").unwrap_or(0.0));
-        let pixels = self.pixels[..size[0] * size[1]].iter().map(|p| {
+        let pixels = self.pixels.iter().map(|p| {
             let [r, g, b, _] = p.to_le_bytes();
             Color32::from_rgb(r, g, b)
         });
-        Some(Shot { at: position, duration, image: ColorImage::new(size, pixels.collect()) })
+        Some(Shot { at, duration, image: ColorImage::new(size, pixels.collect()) })
     }
 
-    /// Draw whatever mpv has to draw until the jump is done. mpv only calls it done once its frame has been drawn.
-    fn wait(&mut self, fresh: bool, fit: [u32; 2]) -> bool {
-        let began = Instant::now();
-        let mut loaded = !fresh;
-        (self.drawn, self.late) = ([0, 0], false);
-        while began.elapsed() < PATIENCE {
-            let event = unsafe { &*ffi::mpv_wait_event(self.handle, 0.25) };
-            let id = event.event_id;
-            match id {
-                ffi::EVENT_START_FILE => loaded = false,
-                ffi::EVENT_FILE_LOADED => loaded = true,
-                // the end of the file before is announced too, ahead of the new one's start
-                ffi::EVENT_END_FILE if !event.data.is_null() => {
-                    if unsafe { (*(event.data as *const ffi::RawEndFile)).reason } == ffi::END_FILE_REASON_ERROR {
-                        return false;
-                    }
-                }
-                ffi::EVENT_SHUTDOWN => return false,
-                ffi::EVENT_COMMAND_REPLY if event.error < 0 => return false,
-                _ => {}
-            }
-            if unsafe { ffi::mpv_render_context_update(self.render) } & ffi::RENDER_UPDATE_FRAME != 0 {
-                // the clip before is the best guess for this one's shape; a wrong guess is drawn again afterwards
-                self.draw(fit_shape(self.shape, fit));
-            }
-            if id == ffi::EVENT_PLAYBACK_RESTART && loaded {
-                return self.drawn != [0, 0];
-            }
-        }
-        self.late = true;
-        false
-    }
-
-    /// Draw mpv's current frame. No other call to mpv may come before this one while it has a frame waiting.
+    /// Draw mpv's current frame.
     fn draw(&mut self, size: [usize; 2]) -> bool {
         self.pixels.resize(size[0] * size[1], 0);
         let dimensions = size.map(|n| n as c_int);
@@ -469,9 +527,7 @@ impl Camera {
             RenderParam::new(ffi::RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &raw const no_wait),
             RenderParam::END,
         ];
-        let done = unsafe { ffi::mpv_render_context_render(self.render, params.as_mut_ptr()) } >= 0;
-        self.drawn = if done { size } else { [0, 0] };
-        done
+        unsafe { ffi::mpv_render_context_render(self.render, params.as_mut_ptr()) >= 0 }
     }
 }
 
@@ -565,5 +621,169 @@ mod tests {
         peek.hover(Path::new("b.mp4"), 5.0, [256, 144]);
         assert!(matches!(next_task(&peek.desk, &None), Task::LetGo));
         assert!(matches!(next_task(&peek.desk, &None), Task::Answer { exact: false, .. }));
+    }
+
+    /// What mpv says, each with the number of the question and how it went.
+    fn heard(opens: bool, new: bool, said: &[(c_int, u64, c_int)]) -> Option<End> {
+        let mut answer = Answer { number: 7, asked: Instant::now(), opens, taken: false, begun: false, new, end: None };
+        for (i, (event, number, error)) in said.iter().enumerate() {
+            assert_eq!(answer.end, None, "already before the {i}th");
+            answer.hear(*event, *number, *error);
+        }
+        answer.end
+    }
+
+    #[test]
+    fn nothing_counts_before_mpv_has_begun_with_the_question() {
+        use ffi::{EVENT_COMMAND_REPLY as REPLY, EVENT_END_FILE as END, EVENT_FILE_LOADED as LOADED, EVENT_PLAYBACK_RESTART as DONE, EVENT_SEEK as SEEK, EVENT_START_FILE as START};
+        let say = |event| (event, 0, 0);
+        // the file before was given up on while it was being opened, and everything about it is still to come
+        let before = [(REPLY, 6, 0), say(START), say(LOADED), say(SEEK), say(DONE), say(END), (REPLY, 6, -1)];
+        let with = |more: &[(c_int, u64, c_int)]| [&before[..], more].concat();
+        assert_eq!(heard(true, true, &before), None);
+        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(DONE), say(END)])), None, "it is still about the one before");
+        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(END), say(START), say(LOADED), say(SEEK)])), None);
+        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(END), say(START), say(LOADED), say(SEEK), say(DONE)])), Some(End::There));
+        // one that can't be opened, and one that mpv won't even try
+        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(START), say(END)])), Some(End::Nothing));
+        assert_eq!(heard(true, true, &with(&[(REPLY, 7, -1)])), Some(End::Nothing));
+        // a jump, while the one before it is still under way
+        assert_eq!(heard(false, true, &[(REPLY, 6, 0), say(SEEK), say(DONE), (REPLY, 7, 0), say(DONE)]), None);
+        assert_eq!(heard(false, true, &[(REPLY, 6, 0), say(SEEK), (REPLY, 7, 0), say(DONE), say(SEEK), say(DONE)]), Some(End::There));
+        // nobody took the frame in time, if there was one
+        assert_eq!(heard(false, false, &[(REPLY, 7, 0), say(SEEK), say(DONE)]), Some(End::Late));
+        assert_eq!(heard(true, false, &[(REPLY, 7, 0), say(START), say(DONE)]), Some(End::There));
+    }
+
+    /// Clips that can be told apart, gone again at the end.
+    struct Clips {
+        folder: PathBuf,
+        ffmpeg: PathBuf,
+    }
+
+    impl Clips {
+        /// None without ffmpeg: what needs it isn't tested then.
+        fn new(name: &str) -> Option<Clips> {
+            let ffmpeg = match std::env::var_os("RECODER_TEST_FFMPEG_DIR").map(PathBuf::from) {
+                Some(dir) => dir.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX)),
+                None => recoder::find_tools().ffmpeg?,
+            };
+            let folder = std::env::temp_dir().join(format!("mvp-peek-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            Some(Clips { folder, ffmpeg })
+        }
+
+        /// A clip with a second of each of these colours, and no more than its first frame to jump to.
+        fn make(&self, colours: &[&str]) -> PathBuf {
+            let file = self.folder.join(format!("{}.mp4", colours.join("-")));
+            let mut ffmpeg = std::process::Command::new(&self.ffmpeg);
+            ffmpeg.args(["-v", "error"]);
+            for colour in colours {
+                ffmpeg.args(["-f", "lavfi", "-i", &format!("color={colour}:s=1280x720:r=30:d=1")]);
+            }
+            ffmpeg.args(["-filter_complex", &format!("concat=n={}", colours.len()), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "300"]);
+            assert!(ffmpeg.arg(&file).status().unwrap().success());
+            file
+        }
+    }
+
+    impl Drop for Clips {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// The colour of a picture, when it is said to be from and how long the clip is said to be, both in tenths of a second.
+    fn told(shot: Option<Shot>) -> Option<(&'static str, i32, i32)> {
+        let Shot { at, duration, image } = shot?;
+        let middle = image.pixels()[image.pixels().len() / 2 + image.width() / 2];
+        let colour = match [middle.r(), middle.g(), middle.b()].map(|part| part > 128) {
+            [true, false, false] => "red",
+            [false, true, false] => "lime",
+            [false, false, true] => "blue",
+            _ => "none of them",
+        };
+        Some((colour, (at * 10.0).round() as i32, (duration * 10.0).round() as i32))
+    }
+
+    /// Long enough for mpv to be done with whatever it was asked, though nobody takes its frames.
+    const AWAY: Duration = Duration::from_millis(700);
+
+    #[test]
+    fn a_clip_never_gets_the_picture_of_the_one_before() {
+        let Some(clips) = Clips::new("clips") else { return };
+        let [red, lime, blue] = [["red"; 4].as_slice(), &["lime"; 5], &["blue"; 6]].map(|colours| clips.make(colours));
+        let broken = clips.folder.join("broken.mp4");
+        std::fs::write(&broken, "nothing of the kind").unwrap();
+        let ask = |path: &Path| Question { path: path.to_path_buf(), at: 3.0, fit: [160, 320], exact: false };
+        let (is_red, is_lime, is_blue) = (Some(("red", 0, 40)), Some(("lime", 0, 50)), Some(("blue", 0, 60)));
+        let mut camera = Camera::new().unwrap();
+        let began = Instant::now();
+        assert_eq!(told(camera.shoot(&ask(&red), false, false)), is_red);
+        let usual = began.elapsed();
+
+        // the PC is so busy that nobody takes the next one's frame in time
+        let mut answer = camera.ask(&ask(&lime), false, false);
+        while answer.end.is_none() {
+            if camera.attend(&mut answer) == ffi::EVENT_FILE_LOADED {
+                thread::sleep(AWAY);
+            }
+        }
+        assert_eq!(answer.end, Some(End::There));
+        assert_eq!(told(camera.picture(&ask(&lime))), is_lime, "after an absence");
+        assert_eq!(told(camera.shoot(&ask(&blue), false, false)), is_blue);
+
+        // given up on, or let go of, with all that mpv says about it still to come
+        for (before, close) in [(&red, true), (&red, false), (&broken, true)] {
+            camera.ask(&ask(before), false, false);
+            thread::sleep(AWAY);
+            if close {
+                camera.close_file();
+            }
+            assert_eq!(told(camera.shoot(&ask(&lime), false, false)), is_lime, "after {before:?}, closed: {close}");
+            assert_eq!(told(camera.shoot(&ask(&blue), false, false)), is_blue);
+        }
+        assert_eq!((told(camera.shoot(&ask(&broken), false, false)), camera.late), (None, false));
+
+        // given up on at any moment, from the very first to the one where it is there after all
+        for part in 0..40 {
+            camera.patience = usual * part / 20;
+            let first = told(camera.shoot(&ask(&red), false, false));
+            assert!(first == is_red || first.is_none() && camera.late, "{first:?}");
+            camera.patience = PATIENCE;
+            assert_eq!(told(camera.shoot(&ask(&lime), false, false)), is_lime, "after {part}/20 of the time");
+        }
+    }
+
+    #[test]
+    fn a_moment_never_gets_the_picture_of_another() {
+        let Some(clips) = Clips::new("moments") else { return };
+        let clip = clips.make(&["red", "lime", "blue"]);
+        let ask = |at| Question { path: clip.clone(), at, fit: [160, 90], exact: true };
+        let (is_red, is_lime, is_blue) = (Some(("red", 5, 30)), Some(("lime", 15, 30)), Some(("blue", 25, 30)));
+        let mut camera = Camera::new().unwrap();
+        assert_eq!(told(camera.shoot(&ask(0.5), true, true)), is_red);
+        let began = Instant::now();
+        assert_eq!(told(camera.shoot(&ask(2.5), true, true)), is_blue);
+        let usual = began.elapsed();
+        // nobody listens to where the first jump gets to, or takes its frame
+        camera.ask(&ask(1.5), true, true);
+        thread::sleep(AWAY);
+        assert_eq!(told(camera.shoot(&ask(0.5), true, true)), is_red);
+        // the next one overtakes it
+        camera.ask(&ask(2.5), true, true);
+        assert_eq!(told(camera.shoot(&ask(1.5), true, true)), is_lime);
+        // given up on at any moment, and let go of now and then
+        for part in 0..40 {
+            camera.patience = usual * part / 20;
+            let first = told(camera.shoot(&ask(2.5), true, true));
+            assert!(first == is_blue || first.is_none() && camera.late, "{first:?}");
+            camera.patience = PATIENCE;
+            if part % 4 == 0 {
+                camera.close_file();
+            }
+            assert_eq!(told(camera.shoot(&ask(0.5), true, true)), is_red, "after {part}/20 of the time");
+            assert_eq!(told(camera.shoot(&ask(1.5), true, true)), is_lime);
+        }
     }
 }
