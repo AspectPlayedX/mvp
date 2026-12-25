@@ -1379,7 +1379,8 @@ impl eframe::App for Player {
         #[cfg(target_os = "linux")]
         shell::hand_over_clipboard();
         if let Some(player) = self.next.take() {
-            shell::start_again(&player, open.as_deref());
+            // it may have been moved in the last moment
+            shell::start_again(&player, open.as_deref().filter(|clip| clip.exists()));
         }
         self.cinema.free();
         self.transport.mpv.free_renderer();

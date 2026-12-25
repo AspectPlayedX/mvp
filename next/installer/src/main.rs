@@ -72,6 +72,7 @@ fn main() {
         return;
     }
     if window::run().is_err() {
+        window::cannot_draw();
         std::process::exit(1);
     }
 }

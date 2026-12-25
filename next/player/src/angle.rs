@@ -4,7 +4,7 @@
 //! don't work, the card's own OpenGL does it.
 
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use eframe::glow::{self, HasContext as _};
@@ -14,6 +14,9 @@ use raw_window_handle::{RawDisplayHandle, WindowsDisplayHandle};
 use windows::core::HSTRING;
 use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS};
 use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+
+/// Nothing else draws here.
+static LAST: AtomicBool = AtomicBool::new(false);
 
 /// Have it draw, if it is there. Before anything is made that needs the graphics card.
 pub fn prefer() {
@@ -43,12 +46,19 @@ pub fn is_on() -> bool {
 /// Whether this is any good, if it is to draw. Where Direct3D 11 doesn't work it makes do with version 9, or has the processor draw.
 pub fn is_fit(gl: &glow::Context) -> bool {
     // SAFETY: eframe has made its context the current one
-    !is_on() || gl.version().is_embedded && gl.version().major >= 3 && !unsafe { gl.get_parameter_string(glow::RENDERER) }.contains("Basic Render")
+    let by_card = || LAST.load(Ordering::Relaxed) || !unsafe { gl.get_parameter_string(glow::RENDERER) }.contains("Basic Render");
+    !is_on() || gl.version().is_embedded && gl.version().major >= 3 && by_card()
 }
 
 /// No more of it. False if it wasn't used anyway.
 pub fn give_up() -> bool {
     PREFER_EGL.swap(false, Ordering::Relaxed)
+}
+
+/// It again, after it was given up: without a graphics driver nothing else works, and the processor has to do.
+pub fn make_do() {
+    LAST.store(true, Ordering::Relaxed);
+    PREFER_EGL.store(true, Ordering::Relaxed);
 }
 
 #[cfg(test)]

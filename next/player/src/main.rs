@@ -166,7 +166,13 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     let ended = match run(options.clone(), &mut begun) {
         // nothing has begun yet: the same again, drawn the other way
-        Err(_) if begun.is_some() && angle::give_up() => run(options, &mut begun),
+        Err(_) if begun.is_some() && angle::give_up() => match run(options.clone(), &mut begun) {
+            Err(_) if begun.is_some() => {
+                angle::make_do();
+                run(options, &mut begun)
+            }
+            ended => ended,
+        },
         ended => ended,
     };
     #[cfg(not(windows))]

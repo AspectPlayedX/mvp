@@ -12,6 +12,7 @@ use super::{Do, Job, Then};
 use crate::chosen::{same_file, Choice};
 use crate::folder::Paths;
 use crate::panels::Piece;
+use crate::shell::Trashed;
 use crate::trim::Trim;
 use crate::watched::Seen;
 use crate::work::{file_name, Back, Step};
@@ -67,6 +68,18 @@ pub struct Replaced {
 }
 
 impl Replaced {
+    /// The originals that were favourites, in the bin.
+    pub fn favourites(&self) -> impl Iterator<Item = &Trashed> {
+        self.back.in_bin().zip(&self.originals).filter(|(_, about)| about.starred).map(|(trashed, _)| trashed)
+    }
+
+    /// The star is gone from this file, but not because somebody took it off.
+    pub fn unstarred(&mut self, file: &Path) {
+        if same_file(&self.back.there, file) {
+            self.since.starred = false;
+        }
+    }
+
     /// Whether a moment in the new file is that moment in the original.
     fn is_same(&self) -> bool {
         !self.part && self.originals.len() == 1

@@ -146,12 +146,20 @@ impl Deeds {
             }
             // the original of something that has its place
             Deed::Replaced(all) => {
+                let favourites = all.iter().flat_map(|replaced| replaced.favourites()).filter(|trashed| gone.has(trashed.data()));
+                known.extend(favourites.map(|trashed| Binned { trashed: trashed.clone(), was_open: false, starred: true }));
                 all.retain(|replaced| !replaced.back.needs(gone));
                 !all.is_empty()
             }
             Deed::Shifted(_) => true,
         });
         known
+    }
+
+    /// This file was deleted, and its star went with it. If it has the place of an original, nobody has taken the star off that.
+    fn unstarred(&mut self, file: &Path) {
+        let replaced = self.0.iter_mut().filter_map(|(_, deed)| if let Deed::Replaced(all) = deed { Some(all) } else { None });
+        replaced.flatten().for_each(|replaced| replaced.unstarred(file));
     }
 
     /// A file or a folder is somewhere else now, and may be taken back before that is.
@@ -311,6 +319,7 @@ impl Player {
                     let starred = result.is_ok() && self.library.is_starred(&path);
                     if starred {
                         self.library.star(&path, false);
+                        self.deeds.unstarred(&path);
                         unstarred = true;
                     }
                     match result {
@@ -722,9 +731,9 @@ impl Player {
                 let wait = self.closed(&files);
                 self.ask(ctx, RESTORING, move || {
                     let _ = wait.recv();
-                    let restore = |binned: Binned| {
+                    let restore = |mut binned: Binned| {
                         wait_until_free(binned.trashed.data());
-                        let (restored, left) = bring_back(&binned.trashed);
+                        let (restored, left) = bring_back(&mut binned.trashed);
                         (binned, restored, left)
                     };
                     Answer::Restored(when, all.into_iter().map(restore).collect())
@@ -1000,7 +1009,9 @@ impl Player {
 
 /// Out of the bin again. If it can't, also whether it can be tried once more: not if somebody else has emptied the bin, but a drive that
 /// isn't there may come back.
-fn bring_back(trashed: &Trashed) -> (Result<(), String>, bool) {
+fn bring_back(trashed: &mut Trashed) -> (Result<(), String>, bool) {
+    // the original it had replaced may have its name again: then it goes beside that. This would be in the way of every older deed otherwise
+    trashed.file = recoder::unique_path(std::mem::take(&mut trashed.file));
     let restored = shell::restore(trashed);
     let failed = restored.is_err();
     if failed && trashed.is_gone() { (Err(format!("Not In {BIN}")), false) } else { (restored, failed) }
@@ -1137,13 +1148,28 @@ mod tests {
         // somebody else has emptied the bin
         let temp = std::env::temp_dir();
         let top = if cfg!(windows) { temp.ancestors().last().unwrap() } else { &temp };
-        let emptied = Trashed::at(&temp.join("clip.mp4"), &top.join(folder::bin()).join("mvp-emptied.mp4"));
-        assert_eq!(bring_back(&emptied), (Err(format!("Not In {BIN}")), false));
+        let mut emptied = Trashed::at(&temp.join("clip.mp4"), &top.join(folder::bin()).join("mvp-emptied.mp4"));
+        assert_eq!(bring_back(&mut emptied), (Err(format!("Not In {BIN}")), false));
         // the drive was pulled out, and comes back with everything on it
         let bin = if cfg!(windows) { "$RECYCLE.BIN/S-1-5-21" } else if cfg!(target_os = "macos") { ".Trashes/501" } else { ".Trash-1000/files" };
         let letters = || ('A'..='Z').rev().map(|letter| PathBuf::from(format!("{letter}:\\"))).find(|drive| !drive.exists()).unwrap();
         let drive = if cfg!(windows) { letters() } else { "/Volumes/nowhere".into() };
-        assert_eq!(bring_back(&Trashed::at(&drive.join("clip.mp4"), &drive.join(bin).join("clip.mp4"))), (Err("Drive Not Found".into()), true));
+        assert_eq!(bring_back(&mut Trashed::at(&drive.join("clip.mp4"), &drive.join(bin).join("clip.mp4"))), (Err("Drive Not Found".into()), true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_clip_whose_name_is_taken_by_then_comes_back_beside_that() {
+        let dir = std::env::temp_dir().join(format!("mvp-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, "deleted").unwrap();
+        let mut trashed = shell::trash(&file).unwrap().expect("this drive has a Recycle Bin");
+        std::fs::write(&file, "the original").unwrap();
+        assert_eq!(bring_back(&mut trashed), (Ok(()), false));
+        let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+        assert_eq!((trashed.file.as_path(), read(&trashed.file), read(&file)), (dir.join("clip (2).mp4").as_path(), "deleted".to_owned(), "the original".to_owned()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]

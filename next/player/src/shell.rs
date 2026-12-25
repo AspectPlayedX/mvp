@@ -222,7 +222,12 @@ fn clear_old_in(folder: &Path) {
         let number = file.file_stem().and_then(|name| Path::new(name).extension()).and_then(OsStr::to_str);
         file.extension().is_some_and(|ending| ending == "old") && number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
     };
-    let old: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(is_old).collect();
+    let files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    // while there are new ones that don't have their name yet, an update is at work, and may have to go back to these
+    if files.iter().any(|file| file.extension().is_some_and(|ending| ending == "new")) {
+        return;
+    }
+    let old: Vec<PathBuf> = files.into_iter().filter(is_old).collect();
     // a disk may let go of the name of a program that runs
     if old.iter().all(|file| std::fs::OpenOptions::new().write(true).open(file).is_ok()) {
         old.iter().for_each(|file| drop(std::fs::remove_file(file)));
@@ -938,6 +943,11 @@ mod tests {
         assert_eq!((there(), old.exists()), (5, true));
         running.kill().unwrap();
         running.wait().unwrap();
+        let new = scratch.0.join("swscale-9.dll.new");
+        std::fs::write(&new, "x").unwrap();
+        clear_old_in(&scratch.0);
+        assert!(old.exists(), "an update is at work");
+        std::fs::remove_file(&new).unwrap();
         let since = std::time::Instant::now();
         while old.exists() && since.elapsed() < Duration::from_secs(10) {
             clear_old_in(&scratch.0);

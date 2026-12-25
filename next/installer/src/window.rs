@@ -168,6 +168,13 @@ fn folder() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("mvp")
 }
 
+/// Without a graphics driver there is no OpenGL to draw the window with. Windows can still say so.
+pub fn cannot_draw() {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
+    let _ = unsafe { MessageBoxW(None, w!("No Graphics Driver"), &HSTRING::from(format!("{NAME} Setup")), MB_ICONWARNING) };
+}
+
 pub fn run() -> eframe::Result {
     let ready = thread::spawn(Ready::new);
     let me = std::env::current_exe().unwrap_or_default();

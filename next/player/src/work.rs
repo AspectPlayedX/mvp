@@ -160,6 +160,11 @@ impl Back {
         self.own && self.was == file
     }
 
+    /// The originals in the bin, the first one first.
+    pub fn in_bin(&self) -> impl Iterator<Item = &Trashed> {
+        self.binned.iter().rev()
+    }
+
     /// Where each of them lies in the bin, as far as the system tells, and where it was.
     pub fn binned(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.binned.iter().rev().map(|trashed| (trashed.data(), trashed.file.as_path())).filter(|(data, _)| !data.as_os_str().is_empty())
