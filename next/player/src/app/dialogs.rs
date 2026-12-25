@@ -28,7 +28,7 @@ use crate::panels::{
 use crate::presets::Presets;
 use crate::transport::Now;
 use crate::trim::Trim;
-use crate::work::{self, Step, Swap};
+use crate::work::{self, Step};
 use crate::{motion, shader, shell, theme, upload};
 
 /// The part of a dialog it can be moved by, if that is wanted: down to below its title.
@@ -225,11 +225,11 @@ impl Player {
     }
 
     /// Another file has the place of a clip now, and the dialog that is open knows the one before.
-    pub(super) fn read_again(&mut self, ctx: &Context, swap: &Swap) {
+    pub(super) fn read_again(&mut self, ctx: &Context, clips: &[PathBuf]) {
         if self.panel.is_none() {
             return;
         }
-        let is = |file: &Path| swap.originals.iter().chain([&swap.made.file]).any(|known| same_file(known, file));
+        let is = |file: &Path| clips.iter().any(|known| same_file(known, file));
         if is(&self.other.file) {
             self.read_other(ctx, self.other.file.clone());
             self.other.unheard = true;

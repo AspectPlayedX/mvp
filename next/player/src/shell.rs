@@ -17,7 +17,8 @@ use std::time::Duration;
 use eframe::egui::{ColorImage, Context};
 use windows::core::{implement, w, Ref, Result as Answer, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, E_ABORT, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE, HGLOBAL, HWND,
+    GlobalFree, E_ABORT, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HANDLE,
+    HGLOBAL, HWND,
 };
 use windows::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, LCS_GM_IMAGES};
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH};
@@ -99,6 +100,7 @@ pub fn why(error: &std::io::Error) -> String {
         Some(32) => "The File Is In Use".into(),
         Some(5) => "No Access".into(),
         Some(183) => "The Name Is Taken".into(),
+        Some(112) => "Disk Full".into(),
         _ => error.to_string(),
     }
 }
@@ -130,9 +132,9 @@ pub fn move_to(from: &Path, to: &Path) -> Result<(), String> {
 /// The same, but on another disk the original stays. Returns whether it did.
 pub fn bring_to(from: &Path, to: &Path) -> Result<bool, String> {
     let within = |from: &Path, to: &Path| unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVEFILE_WRITE_THROUGH) };
-    let Err(why) = within(from, to) else { return Ok(false) };
-    if why.code() != ERROR_NOT_SAME_DEVICE.to_hresult() {
-        return Err(reason(why.code()));
+    let Err(refused) = within(from, to) else { return Ok(false) };
+    if refused.code() != ERROR_NOT_SAME_DEVICE.to_hresult() {
+        return Err(reason(refused.code()));
     }
     // the dot in front keeps the player from offering it meanwhile
     let half = to.with_file_name(format!(".{}.{}.moving", to.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
@@ -142,7 +144,7 @@ pub fn bring_to(from: &Path, to: &Path) -> Result<bool, String> {
         let copy = std::fs::File::options().write(true).open(&half)?;
         copy.set_times(times).and_then(|()| copy.sync_all())
     });
-    let there = copied.map_err(|e| e.to_string()).and_then(|()| within(&half, to).map_err(|e| reason(e.code())));
+    let there = copied.map_err(|e| why(&e)).and_then(|()| within(&half, to).map_err(|e| reason(e.code())));
     if let Err(why) = there {
         let _ = std::fs::remove_file(&half);
         return Err(why);
@@ -402,19 +404,46 @@ unsafe fn delete(file: &Path, witness: Witness) -> Answer<()> {
     job.PerformOperations()
 }
 
+impl Trashed {
+    /// Whether the bin still has it.
+    pub fn is_there(&self) -> bool {
+        self.data.exists()
+    }
+
+    /// Out of the bin, which keeps its note about the file.
+    fn leave(&self) -> Result<(), String> {
+        let _ = self.file.parent().map(std::fs::create_dir_all);
+        unsafe { MoveFileExW(&HSTRING::from(self.data.as_path()), &HSTRING::from(self.place().as_path()), MOVEFILE_COPY_ALLOWED) }.map_err(|e| reason(e.code()))
+    }
+
+    /// And in again, under the same note.
+    fn go_back(&self) {
+        patiently(|| unsafe { MoveFileExW(&HSTRING::from(self.place().as_path()), &HSTRING::from(self.data.as_path()), MOVEFILE_COPY_ALLOWED) }.is_ok());
+    }
+
+    /// Where it was, spelled the one way that Windows takes for more than 260 characters.
+    fn place(&self) -> PathBuf {
+        let folder = self.file.parent().and_then(|folder| folder.canonicalize().ok());
+        folder.zip(self.file.file_name()).map_or_else(|| self.file.clone(), |(folder, name)| folder.join(name))
+    }
+
+    #[cfg(test)]
+    pub fn at(file: &Path, data: &Path) -> Trashed {
+        Trashed { file: file.to_path_buf(), data: data.to_path_buf() }
+    }
+}
+
 /// Puts a file back from the Recycle Bin, but never over another one that has its name by now.
 pub fn restore(trashed: &Trashed) -> Result<(), String> {
-    let Trashed { file, data } = trashed;
-    let mut to = file.clone();
-    if let (Some(folder), Some(name)) = (file.parent(), file.file_name()) {
-        let _ = std::fs::create_dir_all(folder);
-        // spelled the one way that Windows takes for more than 260 characters
-        if let Ok(folder) = folder.canonicalize() {
-            to = folder.join(name);
-        }
+    restore_all(std::slice::from_ref(trashed))
+}
+
+/// The same for several: all of them or none.
+pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
+    for (i, trashed) in all.iter().enumerate() {
+        trashed.leave().inspect_err(|_| all[..i].iter().for_each(Trashed::go_back))?;
     }
-    unsafe { MoveFileExW(&HSTRING::from(data.as_path()), &HSTRING::from(to.as_path()), MOVEFILE_COPY_ALLOWED) }.map_err(|e| reason(e.code()))?;
-    if let Some(note) = note_about(data) {
+    for note in all.iter().filter_map(|trashed| note_about(&trashed.data)) {
         let _ = std::fs::remove_file(note);
     }
     Ok(())
@@ -437,6 +466,8 @@ fn reason(code: HRESULT) -> String {
         "File Not Found".into()
     } else if is(&[ERROR_ALREADY_EXISTS.to_hresult()]) {
         "File Name Taken".into()
+    } else if is(&[ERROR_DISK_FULL.to_hresult()]) {
+        "Disk Full".into()
     } else {
         format!("Windows Error {:#010x}", code.0)
     }
@@ -580,6 +611,27 @@ mod tests {
         std::fs::remove_file(&first.file).unwrap();
         assert_eq!(restore(&second), Ok(()));
         assert_eq!(std::fs::read_to_string(&second.file).unwrap(), "second");
+    }
+
+    #[test]
+    fn several_come_back_together_or_not_at_all() {
+        let scratch = Scratch::new("together");
+        let all = ["one", "two", "three"].map(|name| {
+            let file = scratch.0.join(format!("{name}.mp4"));
+            std::fs::write(&file, name).unwrap();
+            trash(&file).unwrap().unwrap()
+        });
+        let notes = all.each_ref().map(|trashed| note_about(&trashed.data).unwrap());
+        // the last of them can't: the bin has the others again as if nothing had been
+        std::fs::write(&all[2].file, "another").unwrap();
+        assert_eq!(restore_all(&all), Err("File Name Taken".into()));
+        assert!(all.iter().all(Trashed::is_there) && notes.iter().all(|note| note.exists()));
+        assert!(!all[0].file.exists() && !all[1].file.exists());
+        assert_eq!(std::fs::read_to_string(&all[2].file).unwrap(), "another");
+        std::fs::remove_file(&all[2].file).unwrap();
+        assert_eq!(restore_all(&all), Ok(()));
+        assert_eq!(all.each_ref().map(|trashed| std::fs::read_to_string(&trashed.file).unwrap()), ["one", "two", "three"]);
+        assert!(!all.iter().any(Trashed::is_there) && !notes.iter().any(|note| note.exists()));
     }
 
     #[test]

@@ -173,6 +173,8 @@ Both are in the right-click menu, next to Fit For Discord, Share and Re-encode. 
 
 Whatever makes a file out of a clip (Fit For Discord, Blur, CTT Upscale, Vertical Crop, Re-encode) offers `Replace Original` when it is done, and `Replace Originals` after a merge or a fit of several. The new file gets the clip's place, name and date, and the original goes to the Recycle Bin. For all but Blur and Merge it can also be chosen beforehand, under `Output`. If something else still needs the clip, that is done first.
 
+`Undo` beside that message, or Ctrl+Z, takes it back until the player is closed: the original returns from the Recycle Bin to its place, and the new file to where it was before. One that was only made to take that place goes to the Recycle Bin instead. Several clips that were replaced together come back together.
+
 Fit For Discord, Vertical Crop and Merge mix the audio tracks into one, so a recording with separate tracks keeps them only in the original.
 
 ## Leaving things out

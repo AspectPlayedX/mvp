@@ -21,7 +21,7 @@ const FILM: f64 = 300.0;
 const SOON: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq)]
-struct Seen {
+pub struct Seen {
     path: PathBuf,
     /// as paths are compared
     spelled: String,
@@ -147,6 +147,22 @@ impl Watched {
         self.find(file).map_or(0.0, |s| s.at)
     }
 
+    /// All that is known about this clip, to be `put` back some day.
+    pub fn seen(&self, file: &Path) -> Option<Seen> {
+        self.find(file).cloned()
+    }
+
+    /// This is what is known about it, whatever came since.
+    pub fn put(&mut self, file: &Path, seen: Option<Seen>) {
+        let spelled = folder::spelled(file);
+        self.seen.retain(|s| s.spelled != spelled);
+        if let Some(Seen { when, at, .. }) = seen {
+            let place = self.seen.iter().position(|s| s.when <= when).unwrap_or(self.seen.len());
+            self.seen.insert(place, Seen { path: file.to_path_buf(), spelled, when, at });
+        }
+        self.changed = true;
+    }
+
     /// The last `count` and when that was, the very last first.
     pub fn last(&self, count: usize) -> Vec<(PathBuf, SystemTime)> {
         self.seen.iter().take(count).map(|s| (s.path.clone(), UNIX_EPOCH + Duration::from_secs(s.when))).collect()
@@ -198,6 +214,25 @@ mod tests {
         assert!(Watched::parse("nonsense\n12 x D:\\a.mp4\n12 nan D:\\a.mp4\n").seen.iter().all(|s| s.at == 0.0));
         (0..MOST as u64 + 9).for_each(|i| watched.note(Path::new(&format!("{i}.mp4")), at(i)));
         assert_eq!(watched.seen.len(), MOST);
+    }
+
+    #[test]
+    fn what_was_known_about_a_clip_can_be_put_back() {
+        let mut watched = Watched::default();
+        let [a, b, c] = ["D:\\Clips\\a.mp4", "D:\\Clips\\b.mp4", "D:\\Clips\\c.mp4"].map(native_path);
+        for (clip, when) in [(&a, 100), (&b, 200), (&c, 300)] {
+            watched.note(clip, at(when));
+        }
+        watched.leave(&b, 2.5);
+        let before = watched.seen(&b);
+        // something else has had its name for a while
+        watched.leave(&b, 0.0);
+        watched.note(&b, at(400));
+        watched.put(&b, before);
+        assert_eq!(watched.last(9), [(c.clone(), at(300)), (b.clone(), at(200)), (a.clone(), at(100))]);
+        assert_eq!(watched.place_in(&b), 2.5);
+        watched.put(&b, None);
+        assert_eq!((watched.seen(&b), watched.last(9).len()), (None, 2));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::Context;
 use recoder::{
@@ -23,7 +23,8 @@ use recoder::{
 };
 
 use crate::chosen::same_file;
-use crate::shell;
+use crate::library::rebased;
+use crate::shell::{self, Trashed};
 use crate::upload::{self, Host, Shared};
 
 /// What ffmpeg can encode with on this machine. Probing test-encodes on the graphics card, so it is done once,
@@ -80,6 +81,8 @@ pub enum Step {
     Replace { original: PathBuf, part: bool },
     /// The same with what was made some time ago to be a file of its own, and stays one if nothing comes of it.
     Exchange(Vec<Swap>),
+    /// What has taken the place of its originals leaves it, and they come back from the Recycle Bin.
+    GoBack(Vec<Back>),
 }
 
 /// What a step has made, for the interface to put into words.
@@ -120,6 +123,66 @@ pub struct Swap {
     pub part: bool,
 }
 
+/// What it takes to undo such a swap.
+#[derive(Clone, Debug)]
+pub struct Back {
+    /// where the new file is, and where it was until then
+    pub there: PathBuf,
+    pub was: PathBuf,
+    /// it was a file of its own, and not only made to take the place
+    own: bool,
+    /// Its dates from before it got those of the original.
+    dated: Option<fs::Metadata>,
+    /// What it is known by. Anything else under its name is somebody else's.
+    left: Option<(u64, SystemTime)>,
+    /// The originals in the bin. The first one comes last: its place is the one that has to be free by then.
+    binned: Vec<Trashed>,
+}
+
+impl Back {
+    #[cfg(test)]
+    pub fn of(there: &Path, was: &Path, originals: &[&Path]) -> Back {
+        let binned = originals.iter().rev().map(|file| Trashed::at(file, Path::new("bin"))).collect();
+        Back { there: there.to_path_buf(), was: was.to_path_buf(), own: true, dated: None, left: None, binned }
+    }
+
+    /// Where the originals were, the first one first.
+    pub fn originals(&self) -> impl Iterator<Item = &Path> {
+        self.binned.iter().rev().map(|trashed| trashed.file.as_path())
+    }
+
+    /// Whether the new file was there, under a name of its own.
+    pub fn was_at(&self, file: &Path) -> bool {
+        self.own && self.was == file
+    }
+
+    /// Every place it has to do with.
+    pub fn places(&self) -> impl Iterator<Item = &Path> {
+        [self.there.as_path(), &self.was].into_iter().chain(self.originals())
+    }
+
+    /// The new file, or a folder with any of them in it, is somewhere else now. The originals would have gone along.
+    pub fn follow(&mut self, old: &Path, new: &Path) {
+        let there = self.there.clone();
+        let files = self.binned.iter_mut().map(|trashed| &mut trashed.file).chain([&mut self.there, &mut self.was]);
+        // any other file that has one of their names by now is none of these
+        for file in files.filter(|file| **file == there || !same_file(file, old)) {
+            rebased(file, old, new).into_iter().for_each(|place| *file = place);
+        }
+    }
+}
+
+/// Size and date of a file.
+fn stamp(file: &Path) -> Option<(u64, SystemTime)> {
+    fs::metadata(file).ok().and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
+}
+
+/// Not every disk keeps a date to the second.
+fn is_same(a: (u64, SystemTime), b: (u64, SystemTime)) -> bool {
+    let apart = a.1.duration_since(b.1).unwrap_or_else(|earlier| earlier.duration());
+    a.0 == b.0 && apart <= Duration::from_secs(2)
+}
+
 pub enum Msg {
     /// a new step began, with this file
     Stage { title: String, file: String },
@@ -134,10 +197,16 @@ pub enum Msg {
     /// waits for that or for being cancelled. If nobody has it open, drop it right away. Send something instead, and the
     /// original stays: something else still needs it as it is.
     LetGo { file: PathBuf, closed: Sender<()> },
-    /// It has its place, and these originals are in the Recycle Bin. `was`: what the new file was called until then.
-    Replaced { swap: Swap, was: PathBuf },
+    /// It has its place, and these originals are in the Recycle Bin. `was`: what the new file was called until then. `back` is
+    /// None where one of them was deleted for good, because Windows has no bin for it and asked.
+    Replaced { swap: Swap, was: PathBuf, back: Option<Box<Back>> },
     /// This original stays although others go, and why.
     Kept { file: PathBuf, why: String },
+    /// Of those that were to go back, this one has: its originals are in their places. `to`: where the new file is now, if it
+    /// isn't in the Recycle Bin.
+    Returned { which: usize, to: Option<PathBuf> },
+    /// This one hasn't: everything about it is as it was. `again`: another try may go better.
+    Stays { which: usize, why: String, again: bool },
     /// Why the job ends early, in a few words; "Cancelled" when it was. Comes once at most, and nothing but `Finished`
     /// comes after it.
     Failed(String),
@@ -160,12 +229,15 @@ pub struct Input {
 
 /// Run the steps in a thread.
 pub fn spawn(ctx: &Context, tools: &Tools, encoders: &Encoders, input: Input, steps: Vec<Step>, cancel: &Canceller) -> Receiver<Msg> {
-    spawn_with(World { recycle, bring: shell::bring_to, upload: upload::upload }, ctx, tools, encoders, input, steps, cancel)
+    spawn_with(World { recycle: shell::trash, restore: shell::restore_all, bring: shell::bring_to, upload: upload::upload }, ctx, tools, encoders, input, steps, cancel)
 }
 
 /// Whatever reaches beyond the files of a job. Tests have a world of their own.
 struct World {
-    recycle: fn(&Path) -> Result<(), String>,
+    /// see `shell::trash`
+    recycle: fn(&Path) -> Result<Option<Trashed>, String>,
+    /// all of them or none
+    restore: fn(&[Trashed]) -> Result<(), String>,
     /// see `shell::bring_to`
     bring: fn(&Path, &Path) -> Result<bool, String>,
     upload: fn(&Path, Host, Option<&str>, &Canceller, &mut dyn FnMut(f64)) -> Result<String, String>,
@@ -196,6 +268,24 @@ const IN_USE: &str = "File In Use";
 /// How it begins when the original is gone and nothing has taken its place: trying again would be of no use.
 pub const RECYCLED: &str = "Original Recycled";
 const NO_SCRATCH: &str = "Temporary Folder Not Writable";
+
+/// Why something isn't undone, and whether another try may go better.
+struct Stays {
+    why: String,
+    again: bool,
+}
+
+impl From<String> for Stays {
+    fn from(why: String) -> Stays {
+        Stays { why, again: true }
+    }
+}
+
+impl From<&str> for Stays {
+    fn from(why: &str) -> Stays {
+        why.to_owned().into()
+    }
+}
 
 struct Job<'a> {
     world: World,
@@ -275,6 +365,7 @@ impl Job<'_> {
                 }
                 Step::Replace { original, part } => self.take_place(original, part)?,
                 Step::Exchange(swaps) => self.exchange(swaps)?,
+                Step::GoBack(all) => self.go_back(&all)?,
             }
         }
         Ok(())
@@ -504,6 +595,8 @@ impl Job<'_> {
         if let Some(held) = originals.iter().find(|file| several && !shell::is_free(file)) {
             return Err(format!("{} In Use. {kept}", file_name(held)));
         }
+        // Windows gives a file the date of the one that had its name a moment ago, so its own is only known until it moves
+        let dated = fs::metadata(&made.file).ok();
         // the Clip Folder may be on another disk: beside the original all that is left to do is give it that one's name
         let (lay, mut copied) = (made.file.clone(), false);
         if own && lay.parent() != original.parent() {
@@ -526,15 +619,16 @@ impl Job<'_> {
         }
         // From here on it takes a moment, and stopping half-way would help nobody
         let recorded = fs::metadata(&original).ok();
-        if let Err(why) = patiently(|| (self.world.recycle)(&original)) {
+        let first = patiently(|| (self.world.recycle)(&original)).map_err(|why| {
             go_back(&made.file);
-            return Err(match why.as_str() {
+            match why.as_str() {
                 // Windows had no bin for it and asked
                 CANCELLED => kept.into(),
                 _ => format!("{why}. {kept}"),
-            });
-        }
-        originals.retain(|file| *file == original || self.goes_as_well(file));
+            }
+        })?;
+        let mut binned = vec![first];
+        originals.retain(|file| *file == original || self.goes_as_well(file, &mut binned));
         // a clip in another format keeps its own extension
         let name = original.with_extension(made.file.extension().unwrap_or_default());
         let mut done = Ok(());
@@ -551,7 +645,9 @@ impl Job<'_> {
             let _ = fs::remove_file(&lay);
         }
         made.unchanged = false;
-        (self.send)(Msg::Replaced { swap: Swap { made: made.clone(), originals, part }, was: lay });
+        let binned: Option<Vec<Trashed>> = binned.into_iter().rev().collect();
+        let back = binned.map(|binned| Box::new(Back { there: made.file.clone(), was: lay.clone(), own, dated, left: stamp(&made.file), binned }));
+        (self.send)(Msg::Replaced { swap: Swap { made: made.clone(), originals, part }, was: lay, back });
         if done.is_ok() {
             self.finish(made);
         }
@@ -559,11 +655,88 @@ impl Job<'_> {
     }
 
     /// Another clip that a merged video was made of. By now that has nearly got its place: this one goes, or it stays.
-    fn goes_as_well(&self, file: &Path) -> bool {
-        let Err(why) = patiently(|| (self.world.recycle)(file)) else { return true };
-        let why = if why == CANCELLED { "Kept".into() } else { why };
-        (self.send)(Msg::Kept { file: file.to_path_buf(), why });
-        false
+    fn goes_as_well(&self, file: &Path, binned: &mut Vec<Option<Trashed>>) -> bool {
+        let gone = patiently(|| (self.world.recycle)(file)).map(|trashed| binned.push(trashed));
+        if let Err(why) = &gone {
+            let why = if why == CANCELLED { "Kept".into() } else { why.clone() };
+            (self.send)(Msg::Kept { file: file.to_path_buf(), why });
+        }
+        gone.is_ok()
+    }
+
+    /// What was replaced in one go, the last of it first. One that has to stay as it is doesn't keep the others from going back.
+    fn go_back(&self, all: &[Back]) -> Result<(), String> {
+        for (which, back) in all.iter().enumerate().rev() {
+            match self.give_way(back) {
+                Ok(to) => (self.send)(Msg::Returned { which, to }),
+                Err(Stays { why, .. }) if why == CANCELLED => return Err(why),
+                Err(Stays { why, again }) => (self.send)(Msg::Stays { which, why, again }),
+            }
+        }
+        Ok(())
+    }
+
+    /// The new file leaves the place of its originals, and they come back. Nothing is deleted or recycled before they are there, and
+    /// until then every step can be taken back, so whatever goes wrong, all is as it was. Returns where the new file is from then
+    /// on, if it isn't in the bin.
+    fn give_way(&self, back: &Back) -> Result<Option<PathBuf>, Stays> {
+        let Back { there, was, own, dated, left, binned } = back;
+        self.begin("Undoing", file_name(there))?;
+        if !self.let_go(there)? {
+            return Err(IN_USE.into());
+        }
+        let never = |why: String| Stays { why, again: false };
+        if !binned.iter().all(Trashed::is_there) {
+            return Err(never(format!("Not In {}", shell::BIN)));
+        }
+        // it may have been deleted since, which leaves only the originals to see to
+        let is_there = there.exists();
+        if is_there && !left.zip(stamp(there)).is_some_and(|(left, now)| is_same(left, now)) {
+            return Err(never(format!("{} Has Changed", file_name(there))));
+        }
+        if back.originals().any(|file| file.exists() && !same_file(file, there)) {
+            return Err("File Name Taken".into());
+        }
+        if !shell::is_free(there) {
+            return Err(IN_USE.into());
+        }
+        // Out of the way, but no further than one rename from where it was. A copy on another disk is whole before that
+        let (mut aside, mut copy) = (there.clone(), None);
+        let put_back = |aside: &Path, copy: &Option<PathBuf>| {
+            if aside != there {
+                let _ = patiently(|| shell::move_to(aside, there));
+            }
+            copy.iter().for_each(|copy| _ = fs::remove_file(copy));
+        };
+        if is_there && *own && !same_file(there, was) {
+            let _ = was.parent().map(fs::create_dir_all);
+            let home = recoder::unique_path(was.clone());
+            if patiently(|| (self.world.bring)(there, &home))? { copy = Some(home) } else { aside = home }
+            if self.cancel.is_cancelled() {
+                put_back(&aside, &copy);
+                return Err(CANCELLED.into());
+            }
+        }
+        if is_there && aside == *there && !same_file(there, was) {
+            let beside = recoder::unique_path(there.with_file_name(file_name(was)));
+            patiently(|| shell::move_to(there, &beside)).inspect_err(|_| put_back(there, &copy))?;
+            aside = beside;
+        }
+        patiently(|| (self.world.restore)(binned)).inspect_err(|_| put_back(&aside, &copy))?;
+        if !is_there {
+            return Ok(None);
+        }
+        if *own {
+            if copy.is_some() {
+                let _ = fs::remove_file(&aside);
+            }
+            let home = copy.unwrap_or(aside);
+            keep_date(&home, dated.clone());
+            return Ok(Some(home));
+        }
+        // the originals don't go again because of this one: it stays beside them then
+        let recycled = patiently(|| (self.world.recycle)(&aside));
+        Ok(recycled.is_err().then_some(aside))
     }
 
     /// Ask the player to close this file, and wait until it has, or the job is called off. A question that nobody takes up is
@@ -602,13 +775,8 @@ fn keep_date(file: &Path, original: Option<fs::Metadata>) {
     let _ = fs::File::options().write(true).open(file).and_then(|file| file.set_times(times));
 }
 
-/// Move a file to the Recycle Bin.
-fn recycle(file: &Path) -> Result<(), String> {
-    shell::trash(file).map(drop)
-}
-
 /// Virus scanners and Explorer look into files for a moment, and whoever has just closed one may not be done with it.
-fn patiently(mut act: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+fn patiently<T>(mut act: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         match act() {
@@ -635,14 +803,15 @@ mod tests {
     }
 
     /// The bin is a folder next to the clips.
-    fn to_bin(file: &Path) -> Result<(), String> {
+    fn to_bin(file: &Path) -> Result<Option<Trashed>, String> {
         let bin = file.with_file_name("bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::rename(file, bin.join(file.file_name().unwrap())).map_err(|e| e.to_string())
+        let data = recoder::unique_path(bin.join(file.file_name().unwrap()));
+        fs::rename(file, &data).map(|()| Some(Trashed::at(file, &data))).map_err(|e| e.to_string())
     }
 
     const LINK: &str = "https://files.catbox.moe/abc123.mp4";
-    const WORLD: World = World { recycle: to_bin, bring: shell::bring_to, upload: |_, _, _, _, _| Ok(LINK.into()) };
+    const WORLD: World = World { recycle: to_bin, restore: shell::restore_all, bring: shell::bring_to, upload: |_, _, _, _, _| Ok(LINK.into()) };
 
     /// A folder with three seconds of a test picture and two tracks of sound, gone again at the end.
     struct Room {
@@ -658,6 +827,8 @@ mod tests {
         said: Vec<String>,
         made: Vec<Made>,
         replaced: Vec<Swap>,
+        /// what it takes to undo that
+        back: Vec<Back>,
         uploaded: Option<Shared>,
     }
 
@@ -715,10 +886,13 @@ mod tests {
                         Some("uploaded".into())
                     }
                     Msg::LetGo { file, .. } => Some(format!("let go of {}", file_name(&file))),
-                    Msg::Replaced { swap, .. } => {
+                    Msg::Replaced { swap, back, .. } => {
                         heard.replaced.push(swap);
+                        heard.back.extend(back.map(|back| *back));
                         None
                     }
+                    Msg::Returned { which, to } => Some(format!("{which} is back{}", to.map_or_else(String::new, |to| format!(", {}", file_name(&to))))),
+                    Msg::Stays { which, why, again } => Some(format!("{which} stays: {why}{}", if again { ", try again" } else { "" })),
                     Msg::Kept { file, why } => Some(format!("kept {}: {why}", file_name(&file))),
                     Msg::Failed(why) => Some(format!("failed: {why}")),
                     Msg::Finished => Some("finished".into()),
@@ -1119,6 +1293,253 @@ mod tests {
         write();
         let heard = room.run(World { recycle: |_| Err("Access Denied".into()), ..WORLD }, steps(), &Canceller::default(), |_| {});
         assert_eq!(heard.said[heard.said.len() - 2..], ["failed: Access Denied. Both Files Kept", "finished"]);
+    }
+
+    /// Everything in the room: names, contents and dates, both of them where there are two.
+    fn all_of(folder: &Path) -> Vec<(PathBuf, Vec<u8>, [Option<SystemTime>; 2])> {
+        let mut all = Vec::new();
+        for file in fs::read_dir(folder).unwrap().flatten().map(|entry| entry.path()) {
+            if file.is_dir() {
+                all.extend(all_of(&file));
+            } else {
+                let meta = fs::metadata(&file).unwrap();
+                let made = meta.created().ok().filter(|_| !cfg!(target_os = "linux"));
+                all.push((file.clone(), fs::read(&file).unwrap(), [meta.modified().ok(), made]));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    /// Takes these back, and returns what was said after the player had let go of the files.
+    fn undo(room: &Room, world: World, back: &[Back]) -> Vec<String> {
+        let mut said = room.run(world, vec![Step::GoBack(back.to_vec())], &Canceller::default(), |_| {}).said;
+        assert_eq!(said.pop().unwrap(), "finished");
+        said.retain(|said| !said.starts_with("Undoing: ") && !said.starts_with("let go of "));
+        said
+    }
+
+    /// `made` in the place of these, and how to undo that.
+    fn exchanged(room: &Room, world: World, made: &Path, originals: &[&Path]) -> Back {
+        let mut heard = room.run(world, vec![Step::Exchange(vec![swap(made, originals)])], &Canceller::default(), |_| {});
+        heard.back.pop().unwrap_or_else(|| panic!("{:?}", heard.said))
+    }
+
+    #[test]
+    fn a_replaced_original_comes_back_as_it_was() {
+        let Some(room) = Room::new("undo") else { return };
+        let before = all_of(&room.folder);
+        let first = room.run(WORLD, room.recoded(), &Canceller::default(), |_| {}).back.remove(0);
+        let once = all_of(&room.folder);
+        // twice in a row: the second is made of the first
+        let second = room.run(WORLD, room.recoded(), &Canceller::default(), |_| {}).back.remove(0);
+        assert_eq!(room.files(), ["bin", "clip.mp4"]);
+        let again = fs::read(&room.clip).unwrap();
+        // not that one yet: what is in its place now is something else
+        let said = undo(&room, WORLD, std::slice::from_ref(&first));
+        assert!(said == ["0 stays: clip.mp4 Has Changed"] && fs::read(&room.clip).unwrap() == again, "{said:?}");
+        let said = undo(&room, WORLD, &[second]);
+        assert_eq!((said, room.files()), (vec!["0 is back".into()], vec!["bin".into(), "clip.mp4".into()]));
+        assert!(all_of(&room.folder).iter().filter(|(file, ..)| *file != room.folder.join("bin/clip (converted).mp4")).eq(&once));
+        // what was only made to take the place is in the bin, under the name it was made with
+        assert!(fs::read(room.folder.join("bin/clip (converted).mp4")).unwrap() == again);
+        assert_eq!(undo(&room, WORLD, &[first]), ["0 is back"]);
+        assert_eq!(all_of(&room.folder).into_iter().filter(|(file, ..)| *file == room.clip).collect::<Vec<_>>(), before);
+        assert_eq!(all_of(&room.folder).len(), 3, "and nothing of it is lost");
+    }
+
+    #[test]
+    fn what_had_a_place_of_its_own_goes_back_there() {
+        let Some(room) = Room::new("own") else { return };
+        let elsewhere = room.folder.join("clips");
+        fs::create_dir_all(&elsewhere).unwrap();
+        // beside the original and in another folder, in the same format and in another
+        for blurred in [room.folder.join("clip - Blur.mp4"), room.folder.join("clip - Blur.mkv"), elsewhere.join("clip - Blur.mkv")] {
+            fs::write(&blurred, "blurred").unwrap();
+            let before = all_of(&room.folder);
+            let back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+            assert_eq!(back.there, room.clip.with_extension(blurred.extension().unwrap()));
+            assert!(!blurred.exists());
+            assert_eq!(undo(&room, WORLD, std::slice::from_ref(&back)), [format!("0 is back, {}", file_name(&blurred))]);
+            assert!(all_of(&room.folder) == before, "names, contents and dates");
+            // its name is somebody else's by now, or its folder is gone
+            let back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+            fs::write(&blurred, "another").unwrap();
+            let numbered = recoder::unique_path(blurred.clone());
+            assert_eq!(undo(&room, WORLD, std::slice::from_ref(&back)), [format!("0 is back, {}", file_name(&numbered))]);
+            assert_eq!([&blurred, &numbered].map(|file| fs::read(file).unwrap()), [b"another".to_vec(), b"blurred".to_vec()]);
+            [&blurred, &numbered].into_iter().for_each(|file| fs::remove_file(file).unwrap());
+        }
+        let blurred = elsewhere.join("clip - Blur.mp4");
+        fs::write(&blurred, "blurred").unwrap();
+        let back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+        fs::remove_dir(&elsewhere).unwrap();
+        assert_eq!(undo(&room, WORLD, &[back]), ["0 is back, clip - Blur.mp4"]);
+        assert_eq!(fs::read(&blurred).unwrap(), b"blurred");
+        // one that never got the name, because another clip has it
+        let kept = room.folder.join("clip - Blur.mkv");
+        [&kept, &room.folder.join("clip.mkv")].into_iter().for_each(|file| fs::write(file, file_name(file)).unwrap());
+        let before = all_of(&room.folder);
+        let back = exchanged(&room, WORLD, &kept, &[&room.clip]);
+        assert_eq!(back.there, kept);
+        assert_eq!(undo(&room, WORLD, &[back]), ["0 is back, clip - Blur.mkv"]);
+        assert!(all_of(&room.folder) == before);
+    }
+
+    #[test]
+    fn all_clips_that_a_video_was_merged_of_come_back() {
+        let Some(room) = Room::new("apart") else { return };
+        let (made, [one, two, three]) = merged(&room);
+        let before = all_of(&room.folder);
+        let back = exchanged(&room, WORLD, &made, &[&one, &two, &three]);
+        assert!(back.originals().eq([&one, &two, &three]), "the first one first");
+        // the name of one of them is taken: all is as it was, and not only that one
+        let replaced = all_of(&room.folder);
+        fs::write(&three, "another").unwrap();
+        assert_eq!(undo(&room, WORLD, std::slice::from_ref(&back)), ["0 stays: File Name Taken, try again"]);
+        assert_eq!(fs::read(&three).unwrap(), b"another");
+        fs::remove_file(&three).unwrap();
+        assert!(all_of(&room.folder) == replaced);
+        assert_eq!(undo(&room, WORLD, &[back]), ["0 is back, merged.mp4"]);
+        assert!(all_of(&room.folder) == before);
+    }
+
+    #[test]
+    fn nothing_is_lost_when_an_undo_fails_half_way() {
+        let Some(room) = Room::new("half-way") else { return };
+        fn copy(from: &Path, to: &Path) -> Result<bool, String> {
+            fs::copy(from, to).map(|_| true).map_err(|e| e.to_string())
+        }
+        fn full(_: &[Trashed]) -> Result<(), String> {
+            Err("Disk Full".into())
+        }
+        let clips = room.folder.join("clips");
+        fs::create_dir_all(&clips).unwrap();
+        let blurred = clips.join("clip - Blur.mp4");
+        fs::write(&blurred, "blurred").unwrap();
+        let own = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+        let as_it_was = |back: &Back, world: World, says: &str| {
+            let before = all_of(&room.folder);
+            assert_eq!(undo(&room, world, std::slice::from_ref(back)), [says]);
+            assert!(all_of(&room.folder) == before, "{says}");
+        };
+        // the original can't come back: neither where the new file was moved out of its way, nor where it was copied to another disk
+        as_it_was(&own, World { restore: full, ..WORLD }, "0 stays: Disk Full, try again");
+        as_it_was(&own, World { restore: full, bring: copy, ..WORLD }, "0 stays: Disk Full, try again");
+        // that disk has no room for it
+        as_it_was(&own, World { bring: |_, _| Err("Disk Full".into()), ..WORLD }, "0 stays: Disk Full, try again");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new().read(true).share_mode(3).open(&room.clip).unwrap();
+            as_it_was(&own, WORLD, "0 stays: File In Use, try again");
+            drop(held);
+        }
+        // called off while it is copied
+        static CALLED_OFF: OnceLock<Canceller> = OnceLock::new();
+        let slow = World {
+            bring: |from, to| {
+                CALLED_OFF.wait().cancel();
+                copy(from, to)
+            },
+            ..WORLD
+        };
+        let before = all_of(&room.folder);
+        let heard = room.run(slow, vec![Step::GoBack(vec![own.clone()])], CALLED_OFF.get_or_init(Canceller::default), |_| {});
+        assert_eq!(heard.said[2..], ["failed: Cancelled", "finished"]);
+        assert!(all_of(&room.folder) == before);
+        // and at last
+        assert_eq!(undo(&room, World { bring: copy, ..WORLD }, &[own]), ["0 is back, clip - Blur.mp4"]);
+        assert_eq!((room.files(), fs::read(&blurred).unwrap()), (vec!["bin".into(), "clip.mp4".into(), "clips".into()], b"blurred".to_vec()));
+
+        // one that was only made to take the place: it stays beside the original when it can't go to the bin
+        let original = fs::read(&room.clip).unwrap();
+        let made = room.run(WORLD, room.recoded(), &Canceller::default(), |_| {}).back.remove(0);
+        as_it_was(&made, World { restore: full, ..WORLD }, "0 stays: Disk Full, try again");
+        let new = fs::read(&room.clip).unwrap();
+        for (refusal, stuck) in [("no bin", World { recycle: |_| Err("Cancelled".into()), ..WORLD }), ("no right", World { recycle: |_| Err("Access Denied".into()), ..WORLD })] {
+            assert_eq!(undo(&room, stuck, std::slice::from_ref(&made)), ["0 is back, clip (converted).mp4"], "{refusal}");
+            let beside = room.folder.join("clip (converted).mp4");
+            assert!(fs::read(&room.clip).unwrap() == original && fs::read(&beside).unwrap() == new, "{refusal}");
+            // once more
+            to_bin(&room.clip).unwrap();
+            fs::rename(&beside, &room.clip).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_can_never_be_undone_says_so_and_touches_nothing() {
+        let Some(room) = Room::new("never") else { return };
+        let blurred = room.folder.join("clip - Blur.mp4");
+        fs::write(&blurred, "blurred").unwrap();
+        // Windows had no bin for it, asked, and was told to go on
+        let nuked = World { recycle: |file| fs::remove_file(file).map(|()| None).map_err(|e| e.to_string()), ..WORLD };
+        let spare = room.folder.join("spare.mp4");
+        fs::copy(&room.clip, &spare).unwrap();
+        let heard = room.run(nuked, vec![Step::Exchange(vec![swap(&blurred, &[&spare])])], &Canceller::default(), |_| {});
+        assert_eq!((heard.replaced.len(), heard.back.len()), (1, 0));
+        fs::rename(&spare, &blurred).unwrap();
+        // somebody has put something else in its place, or worked on it
+        let back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+        let ours = room.folder.join("ours.mp4");
+        fs::rename(&room.clip, &ours).unwrap();
+        fs::write(&room.clip, "somebody's").unwrap();
+        assert_eq!(undo(&room, WORLD, std::slice::from_ref(&back)), ["0 stays: clip.mp4 Has Changed"]);
+        assert_eq!(fs::read(&room.clip).unwrap(), b"somebody's");
+        // it is gone altogether: the original comes back all the same
+        fs::remove_file(&room.clip).unwrap();
+        assert_eq!(undo(&room, WORLD, &[back]), ["0 is back"]);
+        assert_eq!(room.files(), ["bin", "clip.mp4", "ours.mp4"]);
+        // the bin was emptied
+        fs::rename(&ours, &blurred).unwrap();
+        let back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+        fs::remove_dir_all(room.folder.join("bin")).unwrap();
+        assert_eq!(undo(&room, WORLD, &[back]), [format!("0 stays: Not In {}", shell::BIN)]);
+        assert_eq!((room.files(), fs::read(&room.clip).unwrap()), (vec!["clip.mp4".into()], b"blurred".to_vec()));
+    }
+
+    #[test]
+    fn of_several_each_goes_back_to_its_own_place() {
+        let Some(room) = Room::new("each-back") else { return };
+        let files = ["a", "b", "c"].map(|name| (room.folder.join(format!("{name} - Fit.mp4")), room.folder.join(format!("{name}.mkv"))));
+        files.iter().for_each(|(made, original)| [made, original].iter().for_each(|file| fs::write(file, file_name(file)).unwrap()));
+        let before = all_of(&room.folder);
+        let steps = vec![Step::Exchange(files.iter().map(|(made, original)| swap(made, &[original])).collect())];
+        let back = room.run(WORLD, steps, &Canceller::default(), |_| {}).back;
+        assert_eq!(back.len(), 3);
+        // one that has to stay doesn't keep the others
+        fs::write(&files[1].1, "another").unwrap();
+        assert_eq!(undo(&room, WORLD, &back), ["2 is back, c - Fit.mp4", "1 stays: File Name Taken, try again", "0 is back, a - Fit.mp4"]);
+        assert_eq!(room.files(), ["a - Fit.mp4", "a.mkv", "b.mkv", "b.mp4", "bin", "c - Fit.mp4", "c.mkv", "clip.mp4"]);
+        fs::remove_file(&files[1].1).unwrap();
+        assert_eq!(undo(&room, WORLD, &back[1..2]), ["0 is back, b - Fit.mp4"]);
+        assert!(all_of(&room.folder) == before);
+    }
+
+    #[test]
+    fn the_way_back_goes_along_when_files_are_moved() {
+        let Some(room) = Room::new("along") else { return };
+        let blurred = room.folder.join("clip - Blur.mp4");
+        fs::write(&blurred, "blurred").unwrap();
+        let mut back = exchanged(&room, WORLD, &blurred, &[&room.clip]);
+        let as_before = back.clone();
+        // the clip gets another name: its original would have it too
+        let ace = room.folder.join("ace.mp4");
+        fs::rename(&room.clip, &ace).unwrap();
+        back.follow(&room.clip, &ace);
+        assert!(back.there == ace && back.originals().eq([&ace]) && back.was == blurred);
+        // another file under the name it had once has nothing to do with it
+        back.follow(&blurred, &room.folder.join("other.mp4"));
+        back.follow(&room.clip, &room.folder.join("other.mp4"));
+        assert!(back.there == ace && back.was == blurred);
+        assert_eq!(undo(&room, WORLD, std::slice::from_ref(&back)), ["0 is back, clip - Blur.mp4"]);
+        assert_eq!((room.files(), fs::read(&blurred).unwrap()), (vec!["ace.mp4".into(), "bin".into(), "clip - Blur.mp4".into()], b"blurred".to_vec()));
+        // and there and back again
+        back.follow(&ace, &room.clip);
+        assert!(back.places().eq(as_before.places()));
+        let best = room.folder.join("Best");
+        back.follow(&room.folder, &best);
+        assert!(back.places().all(|place| place.parent() == Some(&best)));
     }
 
     #[test]

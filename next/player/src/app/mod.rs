@@ -277,7 +277,7 @@ pub struct Player {
     picker: Picker<files::Purpose>,
     /// what other threads are finding out or doing
     asked: Vec<files::Asked>,
-    /// what was recycled, moved and renamed since the start, for Ctrl+Z
+    /// what was recycled, moved, renamed and replaced since the start, for Ctrl+Z
     deeds: files::Deeds,
     library: Library,
     watched: Watched,
@@ -297,8 +297,9 @@ pub struct Player {
     named: f64,
     /// Ctrl and an arrow: which way, and when
     jumped: Option<(bool, f64)>,
-    /// Ctrl+Z was pressed before Windows was done with the last one
-    undo_next: bool,
+    /// Ctrl+Z was pressed so many times before the last one was done, or the button of one of them, which is known by when that was
+    /// asked for
+    undo_next: Vec<Option<Instant>>,
     /// the file held over the window, and what dropping it would do
     held: Option<(Vec<PathBuf>, files::Dropped)>,
     /// clips uploaded from here, oldest first
@@ -439,7 +440,7 @@ impl Player {
             naming: None,
             named: f64::NEG_INFINITY,
             jumped: None,
-            undo_next: false,
+            undo_next: Vec::new(),
             held: None,
             shared: settings::load_uploads(),
             uploads_unsaved: false,

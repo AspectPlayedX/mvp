@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use recoder::MediaInfo;
 
 use super::Player;
-use crate::chosen::{Before, Chosen, Shown};
+use crate::chosen::{Before, Choice as ByHand, Chosen, Shown};
 use crate::folder::spelled;
 use crate::library::rebased;
 use crate::mpv::{Choose, Flags, Kind, Track, Tracks, Voice};
@@ -159,6 +159,15 @@ impl Hearing {
         let to = |file: String| rebased(Path::new(&file), old, new).map_or(file, |there| spelled(&there));
         taste.levels = all.into_iter().map(|(file, levels)| (to(file), levels)).collect();
         taste.chosen.moved(old, new);
+    }
+
+    /// The tracks that were chosen for this clip by hand.
+    pub fn chosen_for(&self, file: &Path) -> Option<ByHand> {
+        self.lock().chosen.of(file).cloned()
+    }
+
+    pub fn choose_for(&self, file: &Path, tracks: Option<ByHand>) {
+        self.lock().chosen.put(file, tracks);
     }
 
     /// The subtitles that were added to this clip, or lie beside it, if those are the ones to be seen.

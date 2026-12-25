@@ -92,15 +92,43 @@ fn short_reason(error: &NSError) -> String {
     }
 }
 
+impl Trashed {
+    pub fn is_there(&self) -> bool {
+        self.still_open.is_some() || self.in_trash.exists()
+    }
+
+    fn leave(&self) -> Result<(), String> {
+        let _ = self.file.parent().map(fs::create_dir_all);
+        match &self.still_open {
+            Some(still_open) => still_open.bring_to(&self.file).map_err(|e| reason(&e)),
+            None => move_to(&self.in_trash, &self.file),
+        }
+    }
+
+    /// Of one that is still open only a copy has left, and nobody can tell whether the Trash still has the file itself.
+    fn go_back(&self) {
+        let _ = match &self.still_open {
+            Some(_) => trash(&self.file).map(drop),
+            None => move_to(&self.file, &self.in_trash),
+        };
+    }
+
+    #[cfg(test)]
+    pub fn at(file: &Path, in_trash: &Path) -> Trashed {
+        Trashed { file: file.to_path_buf(), in_trash: in_trash.to_path_buf(), still_open: None }
+    }
+}
+
 pub fn restore(trashed: &Trashed) -> Result<(), String> {
-    let Trashed { file, in_trash, still_open } = trashed;
-    if let Some(folder) = file.parent() {
-        let _ = fs::create_dir_all(folder);
+    restore_all(std::slice::from_ref(trashed))
+}
+
+/// All of them or none.
+pub fn restore_all(all: &[Trashed]) -> Result<(), String> {
+    for (i, trashed) in all.iter().enumerate() {
+        trashed.leave().inspect_err(|_| all[..i].iter().for_each(Trashed::go_back))?;
     }
-    match still_open {
-        Some(still_open) => still_open.bring_to(file).map_err(|e| reason(&e)),
-        None => move_to(in_trash, file),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -168,6 +196,24 @@ mod tests {
         fs::remove_file(&file).unwrap();
         still_open.copy_to(&file).unwrap();
         is_back();
+    }
+
+    #[test]
+    fn several_come_back_together_or_not_at_all() {
+        let scratch = Scratch::new("together");
+        let all = ["one", "two", "three"].map(|name| {
+            let file = scratch.0.join(format!("{name}.mp4"));
+            fs::write(&file, name).unwrap();
+            trash(&file).unwrap().unwrap()
+        });
+        // the last of them can't: the trash has the others again as if nothing had been
+        fs::write(&all[2].file, "another").unwrap();
+        assert_eq!(restore_all(&all), Err("File Name Taken".into()));
+        assert!(all.iter().all(Trashed::is_there) && !all[0].file.exists() && !all[1].file.exists());
+        assert_eq!(fs::read_to_string(&all[2].file).unwrap(), "another");
+        fs::remove_file(&all[2].file).unwrap();
+        assert_eq!(restore_all(&all), Ok(()));
+        assert_eq!(all.each_ref().map(|trashed| fs::read_to_string(&trashed.file).unwrap()), ["one", "two", "three"]);
     }
 
     #[test]

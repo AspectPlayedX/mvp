@@ -1,6 +1,8 @@
 //! What runs beside the player, and how the player answers. Cutting, fitting and uploading go on in a strip at the top
 //! while the clip stays usable; what a key has done is said in a pill; what has become of something, in a toast.
 
+mod back;
+
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -26,8 +28,10 @@ use crate::transport::Now;
 use crate::trim::Trim;
 use crate::upload::Shared;
 use crate::update::{self, Update};
-use crate::work::{self, Made, Msg, Step, Swap};
+use crate::work::{self, Back, Made, Msg, Step, Swap};
 use crate::{icons, motion, panels, shell};
+
+pub use back::Replaced;
 
 /// Where everything here hangs, from the top of the window.
 const TOP: f32 = 48.0;
@@ -40,7 +44,7 @@ const FRESH: Duration = Duration::from_secs(5);
 /// What offers something waits for whoever is in another window, but not for ever: its time runs so many times slower.
 const PATIENT: u32 = 8;
 
-/// What offers to replace a file may come up where another button was a moment ago, and doesn't take a click meant for that.
+/// What moves files may come up where another button was a moment ago, and doesn't take a click meant for that.
 const LANDED: Duration = Duration::from_millis(500);
 
 /// The picture in the strip is a small one, and changes this seldom.
@@ -68,6 +72,8 @@ pub enum Then {
     Replace,
     /// The same with what was made before.
     Exchange,
+    /// These are taken back.
+    Undo(Vec<Replaced>),
 }
 
 /// Something to be done, once it is its turn.
@@ -78,6 +84,8 @@ pub struct Errand {
     then: Then,
     /// for whoever has asked and wants to know how it is getting on
     ticket: u64,
+    /// when that was. Several that were asked for together have this in common, and are taken back together
+    asked: Instant,
 }
 
 impl Errand {
@@ -129,7 +137,7 @@ impl Errand {
 
     /// Whether files only change places.
     fn is_exchange(&self) -> bool {
-        matches!(self.then, Then::Exchange)
+        matches!(self.then, Then::Exchange | Then::Undo(_))
     }
 
     /// What is to change places.
@@ -160,6 +168,7 @@ impl Errand {
         let all = self.steps.iter().flat_map(|step| match step {
             Step::Replace { original, .. } => vec![original.as_path()],
             Step::Exchange(swaps) => swaps.iter().flat_map(|swap| swap.originals.iter().chain([&swap.made.file])).map(PathBuf::as_path).collect(),
+            Step::GoBack(all) => all.iter().flat_map(Back::places).collect(),
             _ => Vec::new(),
         });
         all.collect()
@@ -236,9 +245,12 @@ struct Job {
     let_go: Option<(PathBuf, Sender<()>)>,
     /// that was granted: whoever comes now has to wait until it is over
     moving: bool,
-    /// what has its place, what that was called before, and whether the player has heard of it yet
-    replaced: Vec<(Swap, PathBuf)>,
+    /// what has its place, what that was called before, how to go back, and whether the player has heard of it yet
+    replaced: Vec<(Swap, PathBuf, Option<Box<Back>>)>,
     settled: usize,
+    /// the same the other way round: which have gone back, and where to; and which have not, why, and whether to try again
+    returned: Vec<(usize, Option<PathBuf>)>,
+    stays: Vec<(usize, String, bool)>,
     /// originals that had to stay, and why
     kept: Vec<(PathBuf, String)>,
     over: bool,
@@ -247,8 +259,8 @@ struct Job {
 impl Job {
     fn new(rx: Receiver<Msg>, cancel: Canceller, errand: Errand) -> Job {
         let (title, now) = (String::new(), Instant::now());
-        let (replaced, kept) = (Vec::new(), Vec::new());
-        Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, watched: false, doubted: false, error: None, made: None, uploaded: None, let_go: None, moving: false, replaced, settled: 0, kept, over: false }
+        let (replaced, returned, stays, kept) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Job { rx, cancel, errand, title, file: String::new(), since: now, began: now, share: None, look: None, watched: false, doubted: false, error: None, made: None, uploaded: None, let_go: None, moving: false, replaced, settled: 0, returned, stays, kept, over: false }
     }
 
     /// Take in what the worker has said. No `ctx`: nobody is looking any more.
@@ -272,11 +284,21 @@ impl Job {
                 Msg::Failed(why) => self.error = Some(why),
                 Msg::Uploaded(shared) => self.uploaded = Some(shared),
                 Msg::LetGo { file, closed } => self.let_go = Some((file, closed)),
-                Msg::Replaced { swap, was } => self.replaced.push((swap, was)),
+                Msg::Replaced { swap, was, back } => self.replaced.push((swap, was, back)),
                 Msg::Kept { file, why } => self.kept.push((file, why)),
+                Msg::Returned { which, to } => self.returned.push((which, to)),
+                Msg::Stays { which, why, again } => self.stays.push((which, why, again)),
                 Msg::Finished => self.over = true,
             }
         }
+    }
+
+    /// What has gone back since the last call, and where to.
+    fn newly_returned(&mut self) -> Vec<(Replaced, Option<PathBuf>)> {
+        let Then::Undo(all) = &self.errand.then else { return Vec::new() };
+        let new = self.returned[self.settled..].iter().map(|(which, to)| (all[*which].clone(), to.clone())).collect();
+        self.settled = self.returned.len();
+        new
     }
 
     /// "42% · 0:18 left"
@@ -304,7 +326,8 @@ pub enum Do {
     /// each takes the place of what it was made of
     Replace(Vec<Swap>),
     Retry(Errand),
-    Undo,
+    /// what was asked for then
+    Undo(Instant),
     /// show this folder again
     Unhide(PathBuf),
     CopyAll(Vec<PathBuf>),
@@ -326,6 +349,7 @@ pub struct LastCut {
 }
 
 /// Where the open clip was when it had to be closed, because its file was about to be replaced.
+#[derive(Clone)]
 pub struct Stopped {
     file: PathBuf,
     at: f64,
@@ -394,6 +418,7 @@ fn whose(file: &Path, why: &str) -> String {
 /// Several clips that were asked for together.
 #[derive(Default)]
 struct Batch {
+    asked: Option<Instant>,
     of: usize,
     made: Vec<Made>,
     /// those of them that could still take the place of their clip
@@ -407,6 +432,15 @@ impl Batch {
     /// Whether this is about one of them.
     fn has(&self, swap: &Swap) -> bool {
         self.made.iter().any(|made| made.file == swap.made.file)
+    }
+
+    /// It was one of them, and that has been taken back.
+    fn lose(&mut self, file: &Path) {
+        if let Some(place) = self.made.iter().position(|made| made.file == file) {
+            self.made.remove(place);
+            self.of -= 1;
+            self.replaced = self.replaced.saturating_sub(1);
+        }
     }
 
     /// What there is to say about them now that all are done, but for those that wait among these to be put in their places.
@@ -470,6 +504,7 @@ impl Jobs {
         let job = self.cut.as_ref().filter(|job| job.began.elapsed() > QUIET)?;
         let does = match job.title.as_str() {
             "Fitting" => "Fitting",
+            _ if matches!(job.errand.then, Then::Undo(_)) => "Undoing",
             _ if job.errand.is_exchange() => "Replacing",
             _ => "Cutting",
         };
@@ -534,6 +569,21 @@ impl Jobs {
 
     pub fn is_cutting(&self) -> bool {
         self.cut.is_some()
+    }
+
+    fn moving(&self) -> impl Iterator<Item = &Job> {
+        [&self.cut, &self.long].into_iter().flatten().filter(|job| job.moving || job.errand.is_exchange())
+    }
+
+    /// Files are changing places, or about to.
+    pub fn is_replacing(&self) -> bool {
+        self.moving().next().is_some()
+    }
+
+    /// Whether one of these does, or lies in one of these folders.
+    pub fn is_moving(&self, files: &[PathBuf]) -> bool {
+        let is = |place: &&Path| files.iter().any(|file| rebased(place, file, file).is_some());
+        self.moving().filter(|job| !job.over).any(|job| job.errand.moves().iter().any(is))
     }
 
     pub fn cancel_cut(&mut self) -> bool {
@@ -716,15 +766,25 @@ impl Player {
         self.has_offers() || self.pill.is_some()
     }
 
+    /// These offers aren't made any more.
+    pub(super) fn withdraw(&mut self, which: impl Fn(&Do) -> bool) {
+        let made = |buttons: &[(&'static str, Do)]| buttons.iter().any(|(_, what)| which(what));
+        self.jobs.done.take_if(|done| made(&done.buttons));
+        self.toast.take_if(|toast| made(&toast.actions));
+        self.jobs.aside.retain(|(_, actions)| !made(actions));
+    }
+
     /// The same kind of thing for several clips, one after the other. They are told of together.
     pub(super) fn run_all(&mut self, ctx: &Context, all: Vec<(PathBuf, Step)>, replace: bool) {
         if !self.is_batch_running() {
             self.jobs.batch = Batch::default();
         }
+        let asked = *self.jobs.batch.asked.get_or_insert_with(Instant::now);
         self.jobs.batch.of += all.len();
         for (file, step) in all {
             let place = replace.then(|| Step::Replace { original: file.clone(), part: false });
-            self.run(ctx, Some(file), [step].into_iter().chain(place).collect(), Then::FitAll);
+            let errand = self.errand(Some(file), [step].into_iter().chain(place).collect(), Then::FitAll, asked);
+            self.take_on(ctx, errand);
         }
     }
 
@@ -735,10 +795,26 @@ impl Player {
 
     /// The ticket is for `Jobs::render_of`.
     pub(super) fn run(&mut self, ctx: &Context, input: Option<PathBuf>, steps: Vec<Step>, then: Then) -> u64 {
-        self.jobs.ticket += 1;
-        let ticket = self.jobs.ticket;
-        self.take_on(ctx, Errand { input, steps, then, ticket });
+        let errand = self.errand(input, steps, then, Instant::now());
+        let ticket = errand.ticket;
+        self.take_on(ctx, errand);
         ticket
+    }
+
+    fn errand(&mut self, input: Option<PathBuf>, steps: Vec<Step>, then: Then, asked: Instant) -> Errand {
+        self.jobs.ticket += 1;
+        Errand { input, steps, then, ticket: self.jobs.ticket, asked }
+    }
+
+    /// Each takes the place of what it was made of.
+    fn exchange(&mut self, ctx: &Context, swaps: Vec<Swap>, asked: Instant) {
+        // whatever offers the same: by now it has been done
+        let ours = |other: &Swap| swaps.iter().any(|swap| swap.made.file == other.made.file);
+        let same = |what: &Do| matches!(what, Do::Replace(others) if others.iter().any(ours));
+        self.jobs.exchange.take_if(|(.., what)| same(what));
+        self.withdraw(same);
+        let errand = self.errand(None, vec![Step::Exchange(swaps)], Then::Exchange, asked);
+        self.take_on(ctx, errand);
     }
 
     fn take_on(&mut self, ctx: &Context, errand: Errand) {
@@ -817,18 +893,9 @@ impl Player {
             Do::Fit(path, heard) => self.open_fit_for(ctx, path, heard),
             Do::Show(path) => shell::show_in_folder(&path),
             Do::Finish { source, cut } => self.open_after(ctx, source, cut),
-            Do::Replace(swaps) => {
-                // whatever offers the same: by now it has been done
-                let ours = |other: &Swap| swaps.iter().any(|swap| swap.made.file == other.made.file);
-                let same = |what: &Do| matches!(what, Do::Replace(others) if others.iter().any(ours));
-                self.jobs.done.take_if(|done| done.buttons.iter().any(|(_, what)| same(what)));
-                self.jobs.exchange.take_if(|(.., what)| same(what));
-                self.toast.take_if(|toast| toast.actions.iter().any(|(_, what)| same(what)));
-                self.jobs.aside.retain(|(_, actions)| !actions.iter().any(|(_, what)| same(what)));
-                self.run(ctx, None, vec![Step::Exchange(swaps)], Then::Exchange);
-            }
-            Do::Retry(errand) => self.take_on(ctx, errand),
-            Do::Undo => self.undo(ctx),
+            Do::Replace(swaps) => self.exchange(ctx, swaps, Instant::now()),
+            Do::Retry(errand) => self.take_on(ctx, Errand { asked: Instant::now(), ..errand }),
+            Do::Undo(when) => self.undo(ctx, Some(when)),
             Do::Unhide(dir) => self.hide(ctx, &dir, false),
             Do::CopyAll(files) => self.copy_files(ctx, files),
             Do::Merge => self.show_merge(ctx),
@@ -854,9 +921,11 @@ impl Player {
             let slot = if cut { &mut self.jobs.cut } else { &mut self.jobs.long };
             let Some(job) = slot else { continue };
             job.poll(Some(ctx));
-            let (asked, new) = (job.let_go.take().filter(|_| !job.over), job.replaced[job.settled..].to_vec());
-            job.settled = job.replaced.len();
-            new.into_iter().for_each(|(swap, was)| self.follow(ctx, &swap, &was));
+            let (asked, returned) = (job.let_go.take().filter(|_| !job.over), job.newly_returned());
+            let (new, when) = (job.replaced.get(job.settled..).unwrap_or_default().to_vec(), job.errand.asked);
+            job.settled = job.settled.max(job.replaced.len());
+            new.into_iter().for_each(|(swap, was, back)| self.follow(ctx, &swap, &was, back, when));
+            returned.into_iter().for_each(|(replaced, to)| self.returned(ctx, &replaced, to.as_deref()));
             if let Some((file, closed)) = asked {
                 self.make_way(cut, file, closed);
                 continue;
@@ -880,6 +949,9 @@ impl Player {
             // the next one first: what there is to say about this one goes by whether the strip is taken
             self.start_next(ctx);
             self.finish(ctx, job);
+            if !self.undo_next.is_empty() {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -905,9 +977,11 @@ impl Player {
 
     /// Something has taken the place of its originals, and is the first of them to whoever knows that one. `was`: what it was
     /// called itself.
-    fn follow(&mut self, ctx: &Context, swap: &Swap, was: &Path) {
+    fn follow(&mut self, ctx: &Context, swap: &Swap, was: &Path, back: Option<Box<Back>>, when: Instant) {
+        let before = back.map(|back| self.before(*back, swap.part));
         self.settle(swap, was);
-        self.read_again(ctx, swap);
+        before.into_iter().for_each(|replaced| self.after(when, replaced));
+        self.read_again(ctx, &swap.originals.iter().chain([&swap.made.file]).cloned().collect::<Vec<_>>());
         let Some(stopped) = self.stopped.as_ref().map(|stopped| stopped.file.clone()) else { return };
         let from_start = match swap.originals.iter().position(|original| *original == stopped) {
             Some(place) => place > 0 || swap.part,
@@ -1001,6 +1075,13 @@ impl Player {
     }
 
     fn finish(&mut self, ctx: &Context, job: Job) {
+        if matches!(job.errand.then, Then::Undo(_)) {
+            return self.undone(ctx, job);
+        }
+        let undo = self.deeds.has(job.errand.asked).then_some(("Undo", Do::Undo(job.errand.asked)));
+        if (job.moving || job.errand.is_exchange()) && undo.is_none() {
+            self.call_off_undo();
+        }
         let Job { errand, cancel, title, error, made, uploaded, replaced: swapped, kept, .. } = job;
         let why = sentence(error.as_deref().unwrap_or("Unexpected Error"));
         let went = match (&made, &error) {
@@ -1042,14 +1123,14 @@ impl Player {
         let swap = Swap { made: made.clone(), originals, part };
         if errand.replaces() && swapped.is_empty() && !made.unchanged {
             // something else needs the original first
-            self.act(ctx, Do::Replace(vec![swap]));
+            self.exchange(ctx, vec![swap], errand.asked);
             if batch {
                 self.jobs.batch.made.push(made);
                 self.batch_over();
             }
             return;
         }
-        let has_gone = |swap: &&Swap| swapped.iter().any(|(done, _)| done.made.file == swap.made.file);
+        let has_gone = |swap: &&Swap| swapped.iter().any(|(done, ..)| done.made.file == swap.made.file);
         let left: Vec<_> = errand.swaps().iter().filter(|swap| !has_gone(swap)).cloned().collect();
         let was = errand.input.and_then(|input| std::fs::metadata(input).ok()).map_or(0, |m| m.len());
         match errand.then {
@@ -1106,21 +1187,22 @@ impl Player {
             // told of together with the others
             Then::Exchange if late => self.jobs.batch.replaced += swapped.len(),
             Then::Replace | Then::Exchange => {
-                let (gone, size) = swapped.iter().fold((0, 0), |(gone, size), (swap, _)| (gone + swap.originals.len(), size + swap.made.size));
+                let (gone, size) = swapped.iter().fold((0, 0), |(gone, size), (swap, ..)| (gone + swap.originals.len(), size + swap.made.size));
                 let title = how_many(gone, gone + kept.len());
                 let says = kept.first().map_or_else(|| recoder::human_size(size), |(file, why)| whose(file, why));
                 let mut buttons: Vec<_> = (!left.is_empty()).then(|| ("Retry", Do::Replace(left))).into_iter().collect();
                 if errand.steps.iter().any(|step| matches!(step, Step::Fit { .. })) {
                     buttons.push(("Copy", Do::Copy(made.file.clone(), Heard::default())));
                 }
+                buttons.extend(undo);
                 if self.jobs.done.as_ref().is_some_and(|done| can_replace(&done.buttons)) {
                     // something else waits there for the same
                     return self.offer(format!("{title} · {says}"), buttons);
                 }
                 self.done(&title, says, buttons, None);
             }
-            // it would have ended with a link
-            Then::Share => {}
+            // it would have ended with a link, and that has been seen to
+            Then::Share | Then::Undo(_) => {}
         }
     }
 
@@ -1135,9 +1217,10 @@ impl Player {
         }
         let running = [&self.jobs.cut, &self.jobs.long].into_iter().flatten().map(|job| &job.errand);
         let (title, facts) = batch.says(running.chain(&self.jobs.waiting));
-        let Batch { made, swaps, .. } = batch;
+        let Batch { asked, made, swaps, .. } = batch;
         let copy = ("Copy", Do::CopyAll(made.into_iter().map(|made| made.file).collect()));
-        self.done(&title, facts, [copy].into_iter().chain((!swaps.is_empty()).then(|| replace_button(swaps))).collect(), None);
+        let undo = asked.filter(|when| self.deeds.has(*when)).map(|when| ("Undo", Do::Undo(when)));
+        self.done(&title, facts, [copy].into_iter().chain((!swaps.is_empty()).then(|| replace_button(swaps))).chain(undo).collect(), None);
     }
 
     fn done(&mut self, title: &str, facts: String, buttons: Vec<(&'static str, Do)>, file: Option<PathBuf>) {
@@ -1183,7 +1266,8 @@ impl Player {
         let title = failure(&errand, step);
         // a cut is still marked, and one key away; whatever was to be replaced is to be looked at first
         let again = !errand.is_cut() && !matches!(errand.then, Then::Replace) && !why.starts_with(work::RECYCLED);
-        let retry: Vec<_> = again.then_some(("Retry", Do::Retry(errand))).into_iter().collect();
+        let undo = self.deeds.has(errand.asked).then_some(("Undo", Do::Undo(errand.asked)));
+        let retry: Vec<_> = again.then_some(("Retry", Do::Retry(errand))).into_iter().chain(undo).collect();
         // said where the longer jobs say it, until it is closed, unless one of those is there now or something waits there
         let kept = self.jobs.done.as_ref().is_some_and(|done| can_replace(&done.buttons));
         self.jobs.failed = true;
@@ -1223,8 +1307,9 @@ impl Player {
             std::thread::sleep(Duration::from_millis(5));
         }
         // what took the place of a clip under another name is that clip the next time too
-        for (swap, was) in [&cut, &long].into_iter().flatten().flat_map(|job| &job.replaced[job.settled..]) {
-            self.settle(swap, was);
+        for job in [&mut cut, &mut long].into_iter().flatten() {
+            job.replaced.get(job.settled..).unwrap_or_default().iter().for_each(|(swap, was, _)| self.settle(swap, was));
+            job.newly_returned().iter().for_each(|(replaced, to)| self.settle_back(replaced, to.as_deref()));
         }
         self.watched.save();
         let copied = cut.filter(|job| job.error.is_none() && matches!(job.errand.then, Then::Cut { copy: true, .. })).and_then(|job| job.made);
@@ -1408,7 +1493,7 @@ impl Player {
         while let Some((at, name, what)) = next.pop() {
             let fill = if next.is_empty() { Fill::Light } else { Fill::Quiet };
             let clicked = if small(what) { folder(ui, at) } else { theme::button_at(ui, at, Id::unique(("job-next", name)), name, fill, true).clicked() };
-            if clicked && !(replaces(what) && done.since.elapsed() < LANDED) {
+            if clicked && !((replaces(what) || matches!(what, Do::Undo(_))) && done.since.elapsed() < LANDED) {
                 chosen = Some(what.clone());
             }
         }
@@ -1627,17 +1712,18 @@ fn drag_file(ui: &mut Ui, name: &str, center: Pos2) -> bool {
 mod tests {
     use super::super::dialogs::in_place;
     use super::*;
+    use crate::desktop::native_path;
     use recoder::CodecKey;
     use std::sync::mpsc::channel;
 
     fn errand(clip: Option<&str>, step: Step, then: Then) -> Errand {
-        Errand { input: clip.map(PathBuf::from), steps: vec![step], then, ticket: 0 }
+        Errand { input: clip.map(PathBuf::from), steps: vec![step], then, ticket: 0, asked: Instant::now() }
     }
 
     fn recode(clip: &str, replace: bool) -> Errand {
         let step = Step::Convert { codec: CodecKey::H264, quality: 50, hardware: false };
         let (steps, then) = in_place(replace, Path::new(clip), step, Then::Recode);
-        Errand { input: Some(clip.into()), steps, then, ticket: 0 }
+        Errand { input: Some(clip.into()), steps, then, ticket: 0, asked: Instant::now() }
     }
 
     fn part(clip: &str, range: Option<(f64, f64)>) -> Part {
@@ -1656,6 +1742,12 @@ mod tests {
 
     fn job(errand: Errand) -> Option<Job> {
         Some(Job::new(channel().1, Canceller::default(), errand))
+    }
+
+    /// The way back for that.
+    fn undo(original: &str, made: &str) -> Errand {
+        let back = Back::of(Path::new(original), Path::new(made), &[Path::new(original)]);
+        errand(None, Step::GoBack(vec![back]), Then::Undo(Vec::new()))
     }
 
     /// In a few letters what waits, in its order.
@@ -1700,7 +1792,7 @@ mod tests {
         // one that hasn't come to that yet is made to wait itself
         let cut = Step::Cut(panels::quick_cut(Path::new("a"), 1.0, 2.0, &crate::settings::Settings::default()));
         let steps = vec![cut, Step::Replace { original: "a".into(), part: true }];
-        jobs.cut = job(Errand { input: None, steps, then: Then::Replace, ticket: 0 });
+        jobs.cut = job(Errand { input: None, steps, then: Then::Replace, ticket: 0, asked: Instant::now() });
         jobs.queue(recode("a", false));
         jobs.cut.iter_mut().for_each(|job| job.moving = true);
         assert!(jobs.next().is_none());
@@ -1710,6 +1802,31 @@ mod tests {
         jobs.long = job(recode("c", false));
         jobs.queue(recode("d", false));
         assert!(jobs.next().is_none());
+    }
+
+    #[test]
+    fn nothing_begins_with_a_clip_that_is_on_its_way_back() {
+        let mut jobs = Jobs { cut: job(undo("a", "a - Blur")), ..Jobs::default() };
+        assert!(jobs.is_replacing() && !jobs.cut.as_ref().unwrap().errand.is_long());
+        let moving = |file: &str| jobs.is_moving(&[file.into()]);
+        assert_eq!([moving("a"), moving("a - Blur"), moving("b")], [true, true, false]);
+        for next in [recode("a", false), recode("a - Blur", false), merge(vec![part("b", None), part("a", None)])] {
+            jobs.queue(next);
+            assert!(jobs.next().is_none());
+            jobs.waiting.clear();
+        }
+        jobs.queue(recode("b", true));
+        assert!(jobs.next().is_some());
+        // nor is it taken back while something needs it as it is
+        assert!(undo("a", "a - Blur").disturbs(&recode("a", false)) && !undo("a", "a - Blur").disturbs(&recode("b", true)));
+        // what lies in a folder goes along with that
+        let [clip, made, folder, other] = ["D:\\Clips\\a.mp4", "D:\\Clips\\b.mp4", "D:\\Clips", "D:\\Clip"].map(native_path);
+        let mut jobs = Jobs { cut: job(undo(clip.to_str().unwrap(), made.to_str().unwrap())), ..Jobs::default() };
+        assert!(jobs.is_moving(&[folder]) && !jobs.is_moving(&[other]));
+        jobs.cut = job(recode("a", true));
+        assert!(!jobs.is_replacing(), "it is only being made");
+        jobs.cut.iter_mut().for_each(|job| job.moving = true);
+        assert!(jobs.is_replacing());
     }
 
     #[test]
@@ -1750,6 +1867,11 @@ mod tests {
         assert_eq!(says(batch(2, 0), &["b"]), both("2 Originals Replaced", "3.0 MB · 1 Replaced Later"));
         assert_eq!(says(batch(1, 1), &["b"]), both("Original Replaced", "3.0 MB · 1 Already Fits · 1 Replaced Later"));
         assert_eq!(says(batch(0, 0), &["a", "b", "c"]), both("3 Clips Fitted", "3.0 MB · 3 Replaced Later"));
+        // one was taken back while the others were still being made
+        let mut two = batch(3, 0);
+        two.lose(Path::new("b"));
+        two.lose(Path::new("x"));
+        assert_eq!(says(two, &[]), both("2 Originals Replaced", "2.0 MB"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ mod trash_bin;
 
 pub use crate::moving::{bring_to, home, is_free, move_into, move_to, on_thread, rename, why};
 use crate::VIDEO_EXTENSIONS;
-pub use trash_bin::{restore, trash, Trashed};
+pub use trash_bin::{restore, restore_all, trash, Trashed};
 
 pub const BIN: &str = "Trash";
 pub const RECYCLE: &str = "Trash";

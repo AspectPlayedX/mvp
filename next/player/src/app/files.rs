@@ -10,7 +10,7 @@ use eframe::egui::{self, vec2, ColorImage, Context, Id, Order, Rect, Stroke, Str
 
 use recoder::Tools;
 
-use super::jobs::Do;
+use super::jobs::{Do, Replaced};
 use super::picked::clips;
 use super::sound::Heard;
 use super::{Facts, Player};
@@ -87,10 +87,11 @@ pub enum Shift {
 }
 
 /// What Ctrl+Z takes back.
-enum Deed {
+pub enum Deed {
     Recycled(Vec<Binned>),
     /// from where to where
     Shifted(Vec<(PathBuf, PathBuf)>),
+    Replaced(Vec<Replaced>),
 }
 
 pub struct Deeds(Vec<(Instant, Deed)>);
@@ -100,16 +101,48 @@ impl Deeds {
         Deeds(Vec::new())
     }
 
-    /// In the order in which they were asked for, which isn't always the one in which they are done.
-    fn keep(&mut self, when: Instant, deed: Deed) {
-        self.0.push((when, deed));
-        self.0.sort_by_key(|(when, _)| *when);
+    /// In the order in which they were asked for, which isn't always the one in which they are done. Clips that were to be
+    /// replaced in one go are one deed, though each has its turn.
+    pub fn keep(&mut self, when: Instant, deed: Deed) {
+        match (self.find(Some(when)).map(|place| &mut self.0[place].1), deed) {
+            (Some(Deed::Replaced(all)), Deed::Replaced(more)) => all.extend(more),
+            (_, deed) => {
+                self.0.push((when, deed));
+                self.0.sort_by_key(|(when, _)| *when);
+            }
+        }
+    }
+
+    /// The one that was asked for then, or else the last.
+    fn find(&self, which: Option<Instant>) -> Option<usize> {
+        which.map_or(self.0.len().checked_sub(1), |when| self.0.iter().position(|(at, _)| *at == when))
+    }
+
+    /// Whether what was asked for then can be taken back.
+    pub fn has(&self, when: Instant) -> bool {
+        self.find(Some(when)).is_some()
+    }
+
+    fn is_replaced(&self, which: Option<Instant>) -> bool {
+        self.find(which).is_some_and(|place| matches!(self.0[place].1, Deed::Replaced(_)))
+    }
+
+    fn take(&mut self, which: Option<Instant>) -> Option<(Instant, Deed)> {
+        self.find(which).map(|place| self.0.remove(place))
+    }
+
+    /// A file or a folder is somewhere else now, and may be taken back before that is.
+    fn follow(&mut self, old: &Path, new: &Path) {
+        let replaced = self.0.iter_mut().filter_map(|(_, deed)| if let Deed::Replaced(all) = deed { Some(all) } else { None });
+        replaced.flatten().for_each(|replaced| replaced.back.follow(old, new));
     }
 }
 
 const RECYCLING: &str = "Recycling";
+const RESTORING: &str = "Restoring";
 const MOVING: &str = "Moving";
 const RENAMING: &str = "Renaming";
+const UNDOING: &str = "Undoing";
 
 /// The clip that takes the place of the one at `at` when all of `gone` go: the next one that stays, or else the last before.
 pub fn instead<'a>(list: &'a [Entry], at: &Path, gone: &[PathBuf]) -> Option<&'a Path> {
@@ -182,14 +215,31 @@ impl Player {
         for answer in answers {
             self.answer(ctx, answer);
         }
-        if self.undo_next && !self.is_undoable_soon() {
-            self.undo(ctx);
+        if self.undo_next.first().is_some_and(|which| !self.is_undoable_soon(*which)) {
+            let which = self.undo_next.remove(0);
+            self.undo(ctx, which);
         }
     }
 
-    /// Something that Ctrl+Z takes back is still being done.
-    fn is_undoable_soon(&self) -> bool {
-        self.asked.iter().any(|asked| [RECYCLING, MOVING, RENAMING].contains(&asked.what))
+    /// Something that Ctrl+Z takes back is still being done, or taken back. And a file can only leave its place once a cut that is
+    /// being made is done, which takes a moment.
+    fn is_undoable_soon(&self, which: Option<Instant>) -> bool {
+        let busy = self.asked.iter().any(|asked| [RECYCLING, RESTORING, MOVING, RENAMING, UNDOING].contains(&asked.what));
+        busy || self.jobs.is_replacing() || self.jobs.is_cutting() && self.deeds.is_replaced(which)
+    }
+
+    /// What Ctrl+Z was pressed for came to nothing, and it wasn't meant for what was done before that.
+    pub(super) fn call_off_undo(&mut self) {
+        self.undo_next.retain(Option::is_some);
+    }
+
+    /// Whether one of these is changing places just now, or lies in what is. Then it is said, too.
+    fn is_busy(&mut self, files: &[PathBuf]) -> bool {
+        let busy = self.jobs.is_moving(files);
+        if busy {
+            self.tell("File In Use");
+        }
+        busy
     }
 
     fn answer(&mut self, ctx: &Context, answer: Answer) {
@@ -239,14 +289,16 @@ impl Player {
                     self.keep_library();
                 }
                 // there is nothing to bring back of what is still there, or gone for good
-                self.undo_next &= !binned.is_empty();
+                if binned.is_empty() {
+                    self.call_off_undo();
+                }
                 let some = |n: usize, does: &str| if count == 1 { does.to_owned() } else { format!("{} {does}", clips(n)) };
                 match (binned.len(), failed) {
                     (0, Some(why)) if why == "Cancelled" => self.tell(why),
                     (0, Some(why)) => self.regret(NOT_RECYCLED, &why),
                     (0, None) => self.tell(some(deleted, "Deleted")),
-                    (n, None) => self.offer(if count == 1 { format!("Moved To {BIN}") } else { format!("{} Moved To {BIN}", clips(n)) }, vec![("Undo", Do::Undo)]),
-                    (n, Some(why)) => self.offer(format!("{n} Of {count} Moved To {BIN}: {why}"), vec![("Undo", Do::Undo)]),
+                    (n, None) => self.offer(if count == 1 { format!("Moved To {BIN}") } else { format!("{} Moved To {BIN}", clips(n)) }, vec![("Undo", Do::Undo(when))]),
+                    (n, Some(why)) => self.offer(format!("{n} Of {count} Moved To {BIN}: {why}"), vec![("Undo", Do::Undo(when))]),
                 }
                 if !binned.is_empty() {
                     self.deeds.keep(when, Deed::Recycled(binned));
@@ -286,6 +338,7 @@ impl Player {
                     Some(why) => self.regret("Restoring Failed", &why),
                 }
                 if !left.is_empty() {
+                    self.call_off_undo();
                     self.deeds.keep(when, Deed::Recycled(left));
                 }
             }
@@ -534,6 +587,9 @@ impl Player {
     }
 
     fn bin(&mut self, ctx: &Context, files: Vec<PathBuf>, next: Option<PathBuf>) {
+        if self.is_busy(&files) {
+            return;
+        }
         files.iter().for_each(|path| self.folder.leaves(path));
         self.last_cut.take_if(|last| files.contains(&last.file));
         // its picture may be being made just now
@@ -563,17 +619,18 @@ impl Player {
         self.ask(ctx, "Deleting", move || Answer::PresetGone(shell::trash(&file).map(drop)));
     }
 
-    /// What was recycled, moved or renamed last is as it was before. A clip that was open is opened again.
-    pub(super) fn undo(&mut self, ctx: &Context) {
+    /// What was recycled, moved, renamed or replaced last is as it was before, or what was asked for then. A clip that was open is
+    /// opened again.
+    pub(super) fn undo(&mut self, ctx: &Context, which: Option<Instant>) {
         // still being done: it is taken back as soon as it is
-        self.undo_next = self.is_undoable_soon();
-        if self.undo_next {
-            return;
+        if self.is_undoable_soon(which) {
+            return self.undo_next.push(which);
         }
-        let Some((when, deed)) = self.deeds.0.pop() else { return };
+        let Some((when, deed)) = self.deeds.take(which) else { return };
         self.hush();
+        self.withdraw(|what| matches!(what, Do::Undo(at) if *at == when));
         match deed {
-            Deed::Recycled(all) => self.ask(ctx, "Restoring", move || {
+            Deed::Recycled(all) => self.ask(ctx, RESTORING, move || {
                 let restore = |binned: Binned| {
                     let restored = shell::restore(&binned.trashed);
                     (binned, restored)
@@ -584,6 +641,7 @@ impl Player {
                 let back = all.into_iter().map(|(from, to)| (to, from)).collect();
                 self.shift(ctx, when, Shift::Undo, back);
             }
+            Deed::Replaced(all) => self.put_back(ctx, when, all),
         }
     }
 
@@ -610,6 +668,11 @@ impl Player {
 
     /// Each from where it is to where it is to be, which is a folder for one that is moved.
     fn shift(&mut self, ctx: &Context, when: Instant, shift: Shift, all: Vec<(PathBuf, PathBuf)>) {
+        let files: Vec<PathBuf> = all.iter().map(|(old, _)| old.clone()).collect();
+        if self.is_busy(&files) {
+            files.iter().for_each(|file| self.folder.has_left(file));
+            return;
+        }
         // whoever has it open here closes it first, and the open clip comes back from its new place
         let open = self.clip.as_ref().map(|c| c.path.clone()).filter(|open| all.iter().any(|(old, _)| open.starts_with(old)));
         let (closed, wait) = channel();
@@ -617,7 +680,7 @@ impl Player {
         let what = match shift {
             Shift::Rename => RENAMING,
             Shift::Move => MOVING,
-            Shift::Undo => "Undoing",
+            Shift::Undo => UNDOING,
         };
         self.ask(ctx, what, move || {
             let _ = wait.recv();
@@ -645,6 +708,7 @@ impl Player {
                 self.start.seek = Some(new.clone());
             }
             self.relocated(old, new);
+            self.deeds.follow(old, new);
         }
         // the marks stay with it, and so does the moment it was at
         let open = self.clip.as_ref().map(|c| c.path.clone()).unwrap_or_default();
@@ -661,7 +725,9 @@ impl Player {
             None => self.look_again(ctx),
         }
         let count = all.len();
-        self.undo_next &= !there.is_empty();
+        if there.is_empty() {
+            self.call_off_undo();
+        }
         match (shift, failed) {
             (Shift::Rename, None) => self.tell("Renamed"),
             (Shift::Rename, Some(why)) => self.regret("Rename Failed", why),
@@ -670,10 +736,10 @@ impl Player {
             (Shift::Move, None) => {
                 let dir = there[0].1.parent().map(dir_name).unwrap_or_default();
                 let what = if count == 1 { "Moved".into() } else { format!("{} Moved", clips(count)) };
-                self.offer(format!("{what} To {dir}"), vec![("Undo", Do::Undo)]);
+                self.offer(format!("{what} To {dir}"), vec![("Undo", Do::Undo(when))]);
             }
             (Shift::Move, Some(why)) if there.is_empty() => self.regret("Move Failed", why),
-            (Shift::Move, Some(why)) => self.offer(format!("{} Of {count} Moved: {why}", there.len()), vec![("Undo", Do::Undo)]),
+            (Shift::Move, Some(why)) => self.offer(format!("{} Of {count} Moved: {why}", there.len()), vec![("Undo", Do::Undo(when))]),
         }
         if shift != Shift::Undo && !there.is_empty() {
             self.deeds.keep(when, Deed::Shifted(there));
@@ -801,7 +867,28 @@ mod tests {
         let (first, second) = (Instant::now(), Instant::now() + Duration::from_millis(5));
         deeds.keep(second, Deed::Shifted(vec![("b".into(), "c".into())]));
         deeds.keep(first, Deed::Recycled(Vec::new()));
-        assert!(matches!(deeds.0.pop(), Some((when, Deed::Shifted(_))) if when == second));
+        assert!(matches!(deeds.take(None), Some((when, Deed::Shifted(_))) if when == second));
+        // the button of an earlier one is about that one
+        deeds.keep(second, Deed::Shifted(Vec::new()));
+        assert!(matches!(deeds.take(Some(first)), Some((_, Deed::Recycled(_)))) && !deeds.has(first) && deeds.has(second));
+        assert!(deeds.take(Some(first)).is_none(), "and about none once that is taken back");
+    }
+
+    #[test]
+    fn clips_that_are_replaced_in_one_go_are_taken_back_in_one() {
+        let mut deeds = Deeds::new();
+        let (all, one) = (Instant::now(), Instant::now() + Duration::from_millis(5));
+        deeds.keep(all, Deed::Replaced(vec![Replaced::of("a")]));
+        deeds.keep(one, Deed::Replaced(vec![Replaced::of("x")]));
+        // it took longer than what was asked for later
+        deeds.keep(all, Deed::Replaced(vec![Replaced::of("b")]));
+        deeds.follow(Path::new("b"), Path::new("c"));
+        assert!(deeds.is_replaced(None) && deeds.is_replaced(Some(all)));
+        let mut last = || match deeds.take(None) {
+            Some((_, Deed::Replaced(all))) => all.iter().map(|replaced| replaced.back.there.display().to_string()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!([last(), last(), last()], [vec!["x".to_owned()], vec!["a".into(), "c".into()], Vec::new()]);
     }
 
     #[cfg(windows)]

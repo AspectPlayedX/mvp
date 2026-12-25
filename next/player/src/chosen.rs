@@ -30,8 +30,9 @@ pub enum Subtitles {
     File(PathBuf),
 }
 
+/// What was chosen for a clip.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Choice {
+pub struct Choice {
     /// empty when nothing was chosen
     audio: Vec<Mark>,
     subtitles: Option<Subtitles>,
@@ -185,7 +186,7 @@ impl Chosen {
         }
     }
 
-    fn of(&self, clip: &Path) -> Option<&Choice> {
+    pub fn of(&self, clip: &Path) -> Option<&Choice> {
         self.clips.iter().find(|(path, _)| same_file(path, clip)).map(|(_, choice)| choice)
     }
 
@@ -196,6 +197,18 @@ impl Chosen {
         self.clips.insert(0, (clip.to_path_buf(), choice));
         self.clips.truncate(MOST);
         &mut self.clips[0].1
+    }
+
+    /// This is what was chosen for it, whatever came since.
+    pub fn put(&mut self, clip: &Path, choice: Option<Choice>) {
+        if self.of(clip) == choice.as_ref() {
+            return;
+        }
+        match choice {
+            Some(choice) => *self.choice(clip) = choice,
+            None => self.clips.retain(|(path, _)| !same_file(path, clip)),
+        }
+        self.save();
     }
 
     /// These tracks are to be heard. In a film that is a language, and the next one is to be heard in it too.

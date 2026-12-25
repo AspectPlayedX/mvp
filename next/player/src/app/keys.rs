@@ -84,7 +84,7 @@ impl Player {
         if fresh_with(ctx, Modifiers::CTRL, Key::Z) && !self.undo_trim() {
             // back before the first mark; and from there to the clip recycled last, even when its folder is empty now
             if self.trim.take().is_none() {
-                self.undo(ctx);
+                self.undo(ctx, None);
             }
         }
         let now = self.transport.now();
