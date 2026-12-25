@@ -474,6 +474,14 @@ pub mod menu {
         }
     }
 
+    /// Back to where it came from.
+    pub fn restore(p: &Painter, c: Pos2, color: Color32) {
+        let bow = (-8..=8).map(|i| (i as f32 * std::f32::consts::FRAC_PI_2 / 8.0).sin_cos()).map(|(y, x)| (2.6 + 4.0 * x, 1.8 - 4.0 * y)).rev();
+        let way: Vec<_> = bow.chain([(-3.0, 5.8)]).collect();
+        line(p, c, color, &way);
+        pointer(p, c, color, (2.6, -2.2), (-6.8, -2.2), 3.4);
+    }
+
     /// What was cut last: a play triangle in two pieces, as in the player's own mark.
     pub fn last_cut(p: &Painter, c: Pos2, color: Color32) {
         filled(p, c, color, &[(-6.0, -7.0), (-2.2, -4.8), (-2.2, 4.8), (-6.0, 7.0)]);
@@ -572,12 +580,12 @@ pub mod menu {
 
     /// All of them, to look at and to compare.
     #[cfg(test)]
-    pub const ALL: [(&str, Icon); 41] = [
+    pub const ALL: [(&str, Icon); 42] = [
         ("trim", trim), ("cut", cut), ("cut and copy", cut_and_copy), ("export", export), ("fit", fit), ("blur", blur), ("upscale", upscale),
         ("vertical", vertical), ("share", share), ("recode", recode), ("add to merge", add_to_merge), ("merge", merge), ("repeat", repeat),
         ("repeat part", repeat_part), ("picture", picture), ("star", star), ("star full", star_full), ("copy", copy), ("rename", rename),
         ("show in folder", show_in_folder), ("new folder", new_folder), ("hidden folders", hidden_folders), ("enter", enter), ("unhide", unhide),
-        ("hide", hide), ("recycle", recycle), ("last cut", last_cut), ("finish", finish), ("newest", newest), ("speed", speed), ("audio", audio),
+        ("hide", hide), ("recycle", recycle), ("restore", restore), ("last cut", last_cut), ("finish", finish), ("newest", newest), ("speed", speed), ("audio", audio),
         ("track volume", track_volume), ("subtitles", subtitles), ("look", look), ("on top", on_top), ("open", open), ("directory", directory),
         ("uploads", uploads), ("shortcuts", shortcuts), ("settings", settings), ("play", play),
     ];

@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use eframe::egui::style::ScrollAnimation;
 use eframe::egui::{
-    pos2, scroll_area, vec2, Align2, FocusDirection, FontId, Id, Rangef, Rect, Role, ScrollArea, Sense, TextureHandle, Ui, UiBuilder, Vec2, WidgetInfo,
+    pos2, scroll_area, vec2, Align2, FocusDirection, FontId, Id, Painter, Pos2, Rangef, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
 use super::dialogs::Panel;
@@ -17,8 +17,8 @@ use super::pull::{welcome, Over};
 use super::start::{is_again, menu_asked, reach, Does, Look, Tile};
 use super::{Facts, Player};
 use crate::clock::Day;
-use crate::folder::{dir_name, Entry, Inside};
-use crate::folder_art::{self, Art, CARD};
+use crate::folder::{dir_name, in_bin, Entry, Inside};
+use crate::folder_art::{self, Art, Bin, CARD};
 use crate::settings::Settings;
 use crate::theme::{self, T1, T2};
 use crate::told::{told, Caption};
@@ -376,6 +376,8 @@ pub struct Shown {
     pub clips: Vec<Entry>,
     /// what is said of each clip
     pub captions: Vec<Caption>,
+    /// where each was, on the page of the bin: the files are called something else there
+    pub known: Vec<PathBuf>,
     /// the day each belongs to; none where they aren't in the order of their days
     pub days: Vec<Day>,
     today: Option<Day>,
@@ -392,7 +394,7 @@ fn newest<'a>(dirs: &'a [Dir], clips: &'a [Entry], good: impl Fn(&Path) -> bool)
     if !clips.is_empty() {
         return clips.iter().filter(|e| good(&e.path)).max_by_key(|e| e.made).map(|e| e.path.as_path());
     }
-    let seen = || dirs.iter().filter(|dir| !dir.hidden);
+    let seen = || dirs.iter().filter(|dir| !dir.hidden && !in_bin(&dir.path));
     // until it is known what is in all of them the light stays
     if seen().any(|dir| dir.inside.is_none()) {
         return None;
@@ -408,7 +410,7 @@ impl Shown {
         let days: Vec<Day> = days.unwrap_or_default().into_iter().map(Day::of).collect();
         let newest = newest(&dirs, &clips, |_| true).map(Path::to_path_buf);
         let captions = clips.iter().enumerate().map(|(i, e)| told(&e.path).caption(e.made, days.get(i).copied(), today)).collect();
-        Shown { dirs, clips, captions, days, today: Some(today), sizes: Vec::new(), lead: false, newest }
+        Shown { dirs, clips, captions, known: Vec::new(), days, today: Some(today), sizes: Vec::new(), lead: false, newest }
     }
 
     /// What lights the page, as long as there is a picture of it: if not, the next newest.
@@ -417,8 +419,9 @@ impl Shown {
         if broken.contains(light) { newest(&self.dirs, &self.clips, |path| !broken.contains(path)).map(Path::to_path_buf) } else { Some(light.clone()) }
     }
 
+    /// Whether there is nothing on it but the way to the bin.
     pub fn is_empty(&self) -> bool {
-        self.dirs.is_empty() && self.clips.is_empty()
+        self.dirs.iter().all(|dir| in_bin(&dir.path)) && self.clips.is_empty()
     }
 
     fn at(&self, i: usize) -> &Path {
@@ -444,6 +447,13 @@ struct Did {
 }
 
 impl Player {
+    /// Words in the middle of the window go no higher than this where there is a row of folders over them.
+    pub(super) fn under_folders(&self, window: Rect) -> Rect {
+        let foot = window.top() + chrome::TITLE + Shelf::of(window.width(), Sizes::of(&self.settings), 1, 0, false, false).folders_foot();
+        let down = (foot + 16.0).min(window.bottom() - 16.0) - window.center().y;
+        window.translate(vec2(0.0, down.max(0.0)))
+    }
+
     /// The page, from the title bar down to the foot of the window. `go`: the keyboard begins here.
     pub(super) fn shelf(&mut self, ui: &mut Ui, f: &Facts, salt: impl Hash + std::fmt::Debug, shown: &Shown, go: bool) -> Option<Chose> {
         let ctx = ui.ctx().clone();
@@ -508,6 +518,9 @@ impl Player {
         if !shown.dirs.is_empty() && self.start.art.as_ref().is_none_or(|art| !art.fits(&ctx, folder.0, color)) {
             self.start.art = Some(Art::new(&ctx, folder.0, color));
         }
+        if shown.dirs.iter().any(|dir| in_bin(&dir.path)) && self.start.bin_art.as_ref().is_none_or(|art| !art.fits(&ctx, folder.0, color)) {
+            self.start.bin_art = Some(Bin::new(&ctx, folder.0, color));
+        }
         let output = ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             theme::calm_scroll(ui);
             if motion::reduced(&ctx) {
@@ -553,8 +566,16 @@ impl Player {
                         if ui.is_rect_visible(at) {
                             covers.extend(newest.iter().cloned().enumerate());
                         }
-                        let cards: Vec<_> = newest.iter().map(|clip| self.start.covers.get(clip).map(|(cover, _)| cover)).collect();
-                        folder_tile(ui, at, folder, dir, self.start.art.as_ref(), &cards, now, self.about.is(path), over.as_ref())
+                        let look = Look { first: now, lit: self.about.is(path), ..Look::default() };
+                        if in_bin(path) {
+                            let full = dir.inside.as_ref().is_some_and(|inside| inside.clips > 0);
+                            let paint = |p: &Painter, at, lift, light| self.start.bin_art.iter().for_each(|art| art.paint(p, at, full, lift, light));
+                            folder_tile(ui, at, folder, dir, paint, true, look, over.as_ref())
+                        } else {
+                            let cards: Vec<_> = newest.iter().map(|clip| self.start.covers.get(clip).map(|(cover, _)| cover)).collect();
+                            let paint = |p: &Painter, at, lift, light| self.start.art.iter().for_each(|art| art.paint(p, at, &cards, lift, light));
+                            folder_tile(ui, at, folder, dir, paint, !cards.is_empty(), look, over.as_ref())
+                        }
                     } else {
                         let i = i - shown.dirs.len();
                         let at = shelf.clip(i).translate(first);
@@ -564,6 +585,7 @@ impl Player {
                         let picture = self.start.pictures.get(path);
                         let tile = Tile {
                             path,
+                            known: shown.known.get(i).map_or(path, PathBuf::as_path),
                             zoom,
                             caption: &shown.captions[i],
                             day: shown.days.get(i).map(|day| (*day, shown.today.unwrap_or(*day))),
@@ -700,21 +722,20 @@ fn day_line(ui: &Ui, across: Rect, zoom: Zoom, name: &str, date: Option<String>,
     }
 }
 
+/// `paint` draws it there, opened up so far, and with less light if it is hidden. `opens`: there is something to see in it.
 #[allow(clippy::too_many_arguments)]
-fn folder_tile(ui: &mut Ui, rect: Rect, size: Folders, dir: &Dir, art: Option<&Art>, cards: &[Option<&TextureHandle>], first: bool, lit: bool, over: Option<&Over>) -> Does {
+fn folder_tile(ui: &mut Ui, rect: Rect, size: Folders, dir: &Dir, paint: impl FnOnce(&Painter, Pos2, f32, f32), opens: bool, look: Look, over: Option<&Over>) -> Does {
     let (name, inside) = (dir_name(&dir.path), dir.inside.as_ref().map(counted).unwrap_or_default());
     let response = ui.interact(rect, Id::unique(("folder", &dir.path)), Sense::click());
-    let reached = reach(ui, &response, rect, first, 16.0);
+    let reached = reach(ui, &response, rect, look.first, 16.0);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}, {}{inside}", if dir.hidden { "Hidden, " } else { "" })));
     let takes = over.is_some_and(|over| over.into(ui, rect, &dir.path));
     // it opens up a little for the pointer, and further for what is to go in
-    let open = if takes { 1.0 } else if response.hovered() && !cards.is_empty() { 0.6 } else { 0.0 };
+    let open = if takes { 1.0 } else if response.hovered() && opens { 0.6 } else { 0.0 };
     let open = motion::spring(ui.ctx(), response.id.with("open"), open, 0.2);
     let (p, hidden) = (ui.painter(), dir.hidden);
-    p.rect_filled(rect, 8.0, theme::veiled(ui, &response, if lit { 8.0 } else { 0.0 }, 8.0, 14.0));
-    if let Some(art) = art {
-        art.paint(p, rect.min + Vec2::splat(AROUND), cards, open, if hidden { 0.4 } else { 1.0 });
-    }
+    p.rect_filled(rect, 8.0, theme::veiled(ui, &response, if look.lit { 8.0 } else { 0.0 }, 8.0, 14.0));
+    paint(p, rect.min + Vec2::splat(AROUND), open, if hidden { 0.4 } else { 1.0 });
     let words = Rect::from_x_y_ranges(rect.left() + size.indent()..=rect.right() - AROUND, rect.top() + AROUND + size.art().y..=rect.bottom() - AROUND);
     let (line, font) = (words.with_max_y(words.top() + 22.0), theme::strong(14.0));
     theme::fading_text(p, line, &name, font.clone(), if hidden { theme::T3 } else { T1 });
@@ -784,6 +805,9 @@ mod tests {
         let page = Shown::of(vec![Dir { path: "Legends".into(), inside: None, hidden: false }, dir("Old", &[9, 2], false)], Vec::new(), None, at(100));
         assert_eq!(lit(&page, &[]), None);
         assert_eq!(lit(&Shown::of(vec![dir("Empty", &[], false)], Vec::new(), None, at(100)), &[]), None);
+        // nor is it waited for what is in the bin
+        let bin = Dir { path: crate::folder::bin().to_path_buf(), inside: None, hidden: false };
+        assert_eq!(lit(&Shown::of(vec![bin, dir("Old", &[9, 2], false)], Vec::new(), None, at(100)), &[]).as_deref(), Some("Old/9.mp4"));
     }
 
     #[test]

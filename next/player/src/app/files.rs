@@ -10,12 +10,14 @@ use eframe::egui::{self, vec2, ColorImage, Context, Id, Order, Rect, Stroke, Str
 
 use recoder::Tools;
 
+use super::dialogs::Panel;
 use super::jobs::{Do, Replaced};
 use super::picked::clips;
 use super::sound::Heard;
 use super::{Facts, Player};
+use crate::chosen::same_file;
 use crate::features::Feature;
-use crate::folder::{dir_name, Entry};
+use crate::folder::{dir_name, in_bin, Entry};
 use crate::library::rebased;
 use crate::shell::{self, Trashed, BIN, NOT_RECYCLED};
 use crate::theme::{self, T1, T2};
@@ -41,7 +43,10 @@ pub enum Answer {
     CopiedAll(usize, Result<u64, String>),
     /// Whether it was the open clip. None: it was deleted for good, because Windows has no bin for it and asked
     Recycled(Instant, Vec<(PathBuf, bool, Result<Option<Trashed>, String>)>),
-    Restored(Instant, Vec<(Binned, Result<(), String>)>),
+    /// and whether the bin still has it
+    Restored(Instant, Vec<(Binned, Result<(), String>, bool)>),
+    /// where each lay in the Recycle Bin, and whether it is gone for good
+    Purged(Vec<(PathBuf, Result<(), String>)>),
     /// where each was, and where it is now
     Shifted(Instant, Shift, Vec<(PathBuf, Result<PathBuf, String>)>),
     Made(PathBuf, Result<(), String>),
@@ -81,6 +86,8 @@ pub enum Shift {
     Move,
     /// one of those is taken back
     Undo,
+    /// out of the Recycle Bin
+    Restore,
 }
 
 /// What Ctrl+Z takes back.
@@ -128,6 +135,24 @@ impl Deeds {
         self.find(which).map(|place| self.0.remove(place))
     }
 
+    /// What lay there in the Recycle Bin doesn't any more, and can't be brought back. Returns what was known about it.
+    fn forget(&mut self, data: &Path) -> Option<Binned> {
+        let mut known = None;
+        self.0.retain_mut(|(_, deed)| match deed {
+            Deed::Recycled(all) => {
+                known = all.iter().position(|binned| same_file(binned.trashed.data(), data)).map(|place| all.remove(place)).or(known.take());
+                !all.is_empty()
+            }
+            // the original of something that has its place
+            Deed::Replaced(all) => {
+                all.retain(|replaced| !replaced.back.needs(data));
+                !all.is_empty()
+            }
+            Deed::Shifted(_) => true,
+        });
+        known
+    }
+
     /// A file or a folder is somewhere else now, and may be taken back before that is.
     fn follow(&mut self, old: &Path, new: &Path) {
         let replaced = self.0.iter_mut().filter_map(|(_, deed)| if let Deed::Replaced(all) = deed { Some(all) } else { None });
@@ -135,11 +160,16 @@ impl Deeds {
     }
 }
 
+const NOT_RESTORED: &str = "Restoring Failed";
 const RECYCLING: &str = "Recycling";
 const RESTORING: &str = "Restoring";
 const MOVING: &str = "Moving";
 const RENAMING: &str = "Renaming";
 const UNDOING: &str = "Undoing";
+const DELETING: &str = "Deleting Clips";
+
+/// Said of a clip in the Recycle Bin, where nothing is made of it, nor written beside it.
+pub const RESTORE_FIRST: &str = "Restore First";
 
 /// The clip that takes the place of the one at `at` when all of `gone` go: the next one that stays, or else the last before.
 pub fn instead<'a>(list: &'a [Entry], at: &Path, gone: &[PathBuf]) -> Option<&'a Path> {
@@ -221,7 +251,7 @@ impl Player {
     /// Something that Ctrl+Z takes back is still being done, or taken back. And a file can only leave its place once a cut that is
     /// being made is done, which takes a moment.
     fn is_undoable_soon(&self, which: Option<Instant>) -> bool {
-        let busy = self.asked.iter().any(|asked| [RECYCLING, RESTORING, MOVING, RENAMING, UNDOING].contains(&asked.what));
+        let busy = self.asked.iter().any(|asked| [RECYCLING, RESTORING, MOVING, RENAMING, UNDOING, DELETING].contains(&asked.what));
         busy || self.jobs.is_replacing() || self.jobs.is_cutting() && self.deeds.is_replaced(which)
     }
 
@@ -304,16 +334,27 @@ impl Player {
             Answer::Restored(when, all) => {
                 let (count, mut left, mut failed, mut open) = (all.len(), Vec::new(), None, None);
                 let mut starred = false;
-                for (binned, result) in all {
+                // it may have been opened in the bin since, and was closed for this
+                let now = self.clip.as_ref().map(|c| c.path.clone());
+                let (mut closed, mut there) = (false, None);
+                for (binned, result, is_there) in all {
+                    let (data, file) = (binned.trashed.data().to_path_buf(), binned.trashed.file.clone());
+                    let is_open = now.as_ref() == Some(&data);
+                    closed |= is_open;
+                    // a Mac may not say where that was
+                    if result.is_ok() && data.is_absolute() {
+                        there = there.or(is_open.then(|| file.clone()));
+                        self.relocated(&data, &file);
+                    }
                     if result.is_ok() && binned.starred {
-                        self.library.star(&binned.trashed.file, true);
+                        self.library.star(&file, true);
                         starred = true;
                     }
                     match result {
-                        Ok(()) if binned.was_open => open = Some(binned.trashed.file),
+                        Ok(()) if binned.was_open => open = Some(file),
                         Ok(()) => {}
                         Err(why) => {
-                            left.push(binned);
+                            left.extend(is_there.then_some(binned));
                             failed = Some(why);
                         }
                     }
@@ -322,6 +363,7 @@ impl Player {
                     self.keep_library();
                 }
                 match open {
+                    _ if closed => self.goes_on(ctx, &now.unwrap_or_default(), there.as_deref()),
                     Some(file) => {
                         self.open(ctx, &file);
                         // it is where it was, and "Restored" says enough
@@ -332,11 +374,29 @@ impl Player {
                 match failed {
                     None if count == 1 => self.tell("Restored"),
                     None => self.tell(format!("{} Restored", clips(count))),
-                    Some(why) => self.regret("Restoring Failed", &why),
+                    Some(why) => {
+                        self.call_off_undo();
+                        self.regret(NOT_RESTORED, &why);
+                    }
                 }
+                // what is gone from the bin isn't in the way of what was done before
                 if !left.is_empty() {
-                    self.call_off_undo();
                     self.deeds.keep(when, Deed::Recycled(left));
+                }
+            }
+            Answer::Purged(all) => {
+                all.iter().for_each(|(data, _)| self.folder.has_left(data));
+                let gone: Vec<&PathBuf> = all.iter().filter(|(_, result)| result.is_ok()).map(|(data, _)| data).collect();
+                for data in &gone {
+                    self.start.gone(data);
+                    self.deeds.forget(data);
+                }
+                self.look_again(ctx);
+                match (all.len(), all.iter().find_map(|(_, result)| result.as_ref().err())) {
+                    (1, None) => self.tell("Deleted"),
+                    (count, None) => self.tell(format!("{} Deleted", clips(count))),
+                    (_, Some(why)) if gone.is_empty() => self.regret("Delete Failed", why),
+                    (count, Some(why)) => self.regret(&format!("{} Of {count} Deleted", gone.len()), why),
                 }
             }
             Answer::Shifted(when, shift, all) => self.shifted(ctx, when, shift, all),
@@ -382,7 +442,7 @@ impl Player {
         if cfg!(feature = "robot") {
             return self.tell("Subtitles Dialog");
         }
-        let folder = self.clip.as_ref().and_then(|c| c.path.parent()).filter(|f| !f.as_os_str().is_empty());
+        let folder = self.clip.as_ref().and_then(|c| c.known().parent()).filter(|f| !f.as_os_str().is_empty());
         self.picker.subtitles(ctx, Purpose::Subtitles, folder);
     }
 
@@ -399,7 +459,7 @@ impl Player {
         if cfg!(feature = "robot") {
             return self.tell("Folder Dialog");
         }
-        let own = self.clip.as_ref().and_then(|c| c.path.parent());
+        let own = self.clip.as_ref().and_then(|c| c.known().parent());
         self.picker.folder(ctx, Purpose::ClipFolder, self.settings.export_folder.as_deref().or(own));
     }
 
@@ -515,6 +575,10 @@ impl Player {
 
     /// The file itself, as Copy in Explorer does: pasted into a chat it is sent.
     pub(super) fn copy_file(&mut self, ctx: &Context, path: PathBuf, heard: Heard) {
+        if in_bin(&path) {
+            // it would be pasted under the name it has there
+            return self.tell(RESTORE_FIRST);
+        }
         self.ask(ctx, "Copying", move || {
             let copied = clipboard(|| shell::copy_files(std::slice::from_ref(&path)));
             let size = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -526,6 +590,9 @@ impl Player {
     pub(super) fn copy_files(&mut self, ctx: &Context, files: Vec<PathBuf>) {
         if let [file] = files.as_slice() {
             return self.copy_file(ctx, file.clone(), Heard::default());
+        }
+        if files.iter().any(|file| in_bin(file)) {
+            return self.tell(RESTORE_FIRST);
         }
         self.ask(ctx, "Copying", move || {
             let copied = clipboard(|| shell::copy_files(&files));
@@ -562,6 +629,9 @@ impl Player {
         if files.is_empty() {
             return;
         }
+        if files.iter().any(|file| in_bin(file)) {
+            return self.ask_purge(&files);
+        }
         self.step_aside(&files);
         self.picked.clear();
         let open = self.clip.as_ref().map(|c| c.path.clone()).filter(|open| files.contains(open));
@@ -574,7 +644,9 @@ impl Player {
 
     /// These are about to leave the list. The keyboard goes on from the one that takes their place.
     pub(super) fn step_aside(&mut self, files: &[PathBuf]) {
-        let (list, cursor) = if self.clip.is_none() { (self.start.listed(self.settings.browsing), &mut self.start.cursor) } else { (self.clips.listed(&self.folder), &mut self.clips.cursor) };
+        // one that is open in the bin leaves the page of that, which is where it leads back to
+        let on_page = self.clip.is_none() || files.iter().any(|file| in_bin(file));
+        let (list, cursor) = if on_page { (self.start.listed(self.settings.browsing), &mut self.start.cursor) } else { (self.clips.listed(&self.folder), &mut self.clips.cursor) };
         if let Some(at) = cursor.as_ref().filter(|at| files.contains(at)) {
             *cursor = instead(&list, at, files).map(Path::to_path_buf);
             self.start.go = self.clip.is_none() && self.start.near && cursor.is_some();
@@ -582,9 +654,27 @@ impl Player {
     }
 
     fn bin(&mut self, ctx: &Context, files: Vec<PathBuf>, next: Option<PathBuf>) {
+        if files.iter().any(|file| in_bin(file)) {
+            return self.ask_purge(&files);
+        }
         if self.is_busy(&files) {
             return;
         }
+        let open = self.part_with(ctx, &files, next);
+        let when = Instant::now();
+        self.ask(ctx, RECYCLING, move || {
+            let recycle = |path: PathBuf| {
+                wait_until_free(&path);
+                let (was_open, recycled) = (open.as_ref() == Some(&path), shell::trash(&path));
+                (path, was_open, recycled)
+            };
+            Answer::Recycled(when, files.into_iter().map(recycle).collect())
+        });
+    }
+
+    /// These files are about to go: nobody here has them open from now on, nor lists them. If the open clip is one of them, `next` opens
+    /// in its place, or nothing does. Returns that clip.
+    fn part_with(&mut self, ctx: &Context, files: &[PathBuf], next: Option<PathBuf>) -> Option<PathBuf> {
         files.iter().for_each(|path| self.folder.leaves(path));
         self.last_cut.take_if(|last| files.contains(&last.file));
         // its picture may be being made just now
@@ -598,15 +688,7 @@ impl Player {
                 None => self.close(),
             }
         }
-        let when = Instant::now();
-        self.ask(ctx, RECYCLING, move || {
-            let recycle = |path: PathBuf| {
-                wait_until_free(&path);
-                let (was_open, recycled) = (open.as_ref() == Some(&path), shell::trash(&path));
-                (path, was_open, recycled)
-            };
-            Answer::Recycled(when, files.into_iter().map(recycle).collect())
-        });
+        open
     }
 
     /// A preset that was deleted. Nothing more is said about it unless it stays.
@@ -625,19 +707,89 @@ impl Player {
         self.hush();
         self.withdraw(|what| matches!(what, Do::Undo(at) if *at == when));
         match deed {
-            Deed::Recycled(all) => self.ask(ctx, RESTORING, move || {
-                let restore = |binned: Binned| {
-                    let restored = shell::restore(&binned.trashed);
-                    (binned, restored)
-                };
-                Answer::Restored(when, all.into_iter().map(restore).collect())
-            }),
+            Deed::Recycled(all) => {
+                let files: Vec<PathBuf> = all.iter().map(|binned| binned.trashed.data().to_path_buf()).filter(|data| data.is_absolute()).collect();
+                let wait = self.closed(&files);
+                self.ask(ctx, RESTORING, move || {
+                    let _ = wait.recv();
+                    let restore = |binned: Binned| {
+                        wait_until_free(binned.trashed.data());
+                        let restored = shell::restore(&binned.trashed);
+                        // somebody else may have emptied the bin
+                        let left = restored.is_err() && binned.trashed.is_there();
+                        (binned, restored.map_err(|why| if left { why } else { format!("Not In {BIN}") }), left)
+                    };
+                    Answer::Restored(when, all.into_iter().map(restore).collect())
+                });
+            }
             Deed::Shifted(all) => {
                 let back = all.into_iter().map(|(from, to)| (to, from)).collect();
                 self.shift(ctx, when, Shift::Undo, back);
             }
             Deed::Replaced(all) => self.put_back(ctx, when, all),
         }
+    }
+
+    // The Recycle Bin
+
+    /// What is known about a clip that lies there.
+    pub(super) fn trashed(&self, file: &Path) -> Option<&Trashed> {
+        let open = || self.clip.as_ref().filter(|clip| clip.path == file)?.trashed.as_ref();
+        self.start.browse.binned().iter().find(|trashed| trashed.data() == file).or_else(open)
+    }
+
+    /// Clips go back to where they were, or beside what has their name there by now.
+    pub(super) fn restore(&mut self, ctx: &Context, files: &[PathBuf]) {
+        let known = |trashed: &&Trashed| trashed.file.is_absolute();
+        let all: Vec<(PathBuf, Trashed)> = files.iter().filter_map(|file| Some((file.clone(), self.trashed(file).filter(known)?.clone()))).collect();
+        if all.is_empty() {
+            return;
+        }
+        let files: Vec<PathBuf> = all.iter().map(|(data, _)| data.clone()).collect();
+        // what was said last may offer to undo something else
+        self.hush();
+        self.step_aside(&files);
+        self.picked.clear();
+        files.iter().for_each(|file| self.folder.leaves(file));
+        self.carry(ctx, Instant::now(), Shift::Restore, all, |_, mut trashed| {
+            trashed.file = recoder::unique_path(trashed.file);
+            shell::restore(&trashed).map(|()| trashed.file)
+        });
+    }
+
+    /// Whether to delete these for good is always asked. The answer is about them and nothing else, whatever comes into the bin meanwhile.
+    pub(super) fn ask_purge(&mut self, files: &[PathBuf]) {
+        let all: Vec<Trashed> = files.iter().filter_map(|file| self.trashed(file)).cloned().collect();
+        self.ask_to_delete(all, false);
+    }
+
+    /// The same for all that is listed of the bin.
+    pub(super) fn ask_empty(&mut self) {
+        let all = self.start.browse.binned().iter().filter(|trashed| !self.folder.is_leaving(trashed.data())).cloned().collect();
+        self.ask_to_delete(all, true);
+    }
+
+    fn ask_to_delete(&mut self, all: Vec<Trashed>, whole: bool) {
+        if !all.is_empty() {
+            // what was said last may offer to bring the same ones back
+            self.hush();
+            self.panel = Some(Panel::Purge(all, whole));
+        }
+    }
+
+    /// The answer was yes.
+    pub(super) fn purge(&mut self, ctx: &Context, all: Vec<Trashed>) {
+        let files: Vec<PathBuf> = all.iter().map(|trashed| trashed.data().to_path_buf()).collect();
+        self.step_aside(&files);
+        self.picked.clear();
+        self.part_with(ctx, &files, None);
+        self.ask(ctx, DELETING, move || {
+            let purge = |trashed: Trashed| {
+                wait_until_free(trashed.data());
+                (trashed.data().to_path_buf(), shell::purge(&trashed))
+            };
+            Answer::Purged(all.into_iter().map(purge).collect())
+        });
     }
 
     // Renaming and moving
@@ -663,59 +815,87 @@ impl Player {
 
     /// Each from where it is to where it is to be, which is a folder for one that is moved.
     fn shift(&mut self, ctx: &Context, when: Instant, shift: Shift, all: Vec<(PathBuf, PathBuf)>) {
+        if all.iter().any(|(old, to)| in_bin(old) || in_bin(to)) {
+            // it would lose the note that says where it was, or have none
+            all.iter().for_each(|(old, _)| self.folder.has_left(old));
+            return self.tell(RESTORE_FIRST);
+        }
+        self.carry(ctx, when, shift, all, move |old, to| match shift {
+            Shift::Move => shell::move_into(old, &to),
+            // a folder has to wait for whoever is reading something in it
+            _ if old.is_dir() => patiently(|| shell::rename(old, &to)).map(|()| to),
+            Shift::Undo => shell::move_to(old, &to).map(|()| to),
+            _ => shell::rename(old, &to).map(|()| to),
+        });
+    }
+
+    /// Whoever has one of these files open here, or one in these folders, closes it. There is an answer once nobody has.
+    fn closed(&mut self, files: &[PathBuf]) -> Receiver<()> {
+        let open = self.clip.as_ref().map(|c| c.path.clone()).filter(|open| files.iter().any(|file| open.starts_with(file)));
+        let (closed, wait) = channel();
+        self.let_go(open.or(files.first().cloned()).unwrap_or_default(), closed);
+        wait
+    }
+
+    /// Each of these goes somewhere else, which `go` sees to on another thread: it is told what goes with the file, and tells where that
+    /// is then. The open clip comes back from its new place.
+    fn carry<T: Send + 'static>(&mut self, ctx: &Context, when: Instant, shift: Shift, all: Vec<(PathBuf, T)>, go: impl Fn(&Path, T) -> Result<PathBuf, String> + Send + 'static) {
         let files: Vec<PathBuf> = all.iter().map(|(old, _)| old.clone()).collect();
         if self.is_busy(&files) {
             files.iter().for_each(|file| self.folder.has_left(file));
             return;
         }
-        // whoever has it open here closes it first, and the open clip comes back from its new place
-        let open = self.clip.as_ref().map(|c| c.path.clone()).filter(|open| all.iter().any(|(old, _)| open.starts_with(old)));
-        let (closed, wait) = channel();
-        self.let_go(open.unwrap_or_else(|| all[0].0.clone()), closed);
+        let wait = self.closed(&files);
         let what = match shift {
             Shift::Rename => RENAMING,
             Shift::Move => MOVING,
             Shift::Undo => UNDOING,
+            Shift::Restore => RESTORING,
         };
         self.ask(ctx, what, move || {
             let _ = wait.recv();
-            let go = |(old, to): (PathBuf, PathBuf)| {
+            let go = |(old, with): (PathBuf, T)| {
                 wait_until_free(&old);
-                let there = match shift {
-                    Shift::Move => shell::move_into(&old, &to),
-                    // a folder has to wait for whoever is reading something in it
-                    _ if old.is_dir() => patiently(|| shell::rename(&old, &to)).map(|()| to),
-                    Shift::Rename => shell::rename(&old, &to).map(|()| to),
-                    Shift::Undo => shell::move_to(&old, &to).map(|()| to),
-                };
+                let there = go(&old, with);
                 (old, there)
             };
             Answer::Shifted(when, shift, all.into_iter().map(go).collect())
         });
     }
 
+    /// The open clip was closed for its file to be moved. It goes on from where that is now, or from where it was if it had to stay.
+    fn goes_on(&mut self, ctx: &Context, open: &Path, there: Option<&Path>) {
+        self.come_back(ctx, open, there, there.is_some(), false);
+        // one that couldn't be played was not closed, and has nothing to come back to
+        if let Some(there) = there.filter(|_| self.clip.as_ref().is_some_and(|c| c.path == open)) {
+            self.open(ctx, there);
+        }
+    }
+
     fn shifted(&mut self, ctx: &Context, when: Instant, shift: Shift, all: Vec<(PathBuf, Result<PathBuf, String>)>) {
         all.iter().for_each(|(old, _)| self.folder.has_left(old));
         let there: Vec<(PathBuf, PathBuf)> = all.iter().filter_map(|(old, new)| Some((old.clone(), new.as_ref().ok()?.clone()))).collect();
         let failed = all.iter().find_map(|(_, new)| new.as_ref().err());
+        let mut starred = false;
         for (old, new) in &there {
-            if shift != Shift::Move && self.start.near && self.start.cursor.as_ref() == Some(old) {
+            if matches!(shift, Shift::Rename | Shift::Undo) && self.start.near && self.start.cursor.as_ref() == Some(old) {
                 self.start.seek = Some(new.clone());
             }
             self.relocated(old, new);
             self.deeds.follow(old, new);
+            if shift == Shift::Restore && self.deeds.forget(old).is_some_and(|known| known.starred) {
+                self.library.star(new, true);
+                starred = true;
+            }
+        }
+        if starred {
+            self.keep_library();
         }
         // the marks stay with it, and so does the moment it was at
         let open = self.clip.as_ref().map(|c| c.path.clone()).unwrap_or_default();
         match there.iter().find_map(|(old, new)| rebased(&open, old, new)) {
-            Some(new) => {
-                self.come_back(ctx, &open, Some(&new), true, false);
-                // one that couldn't be played was not closed, and has nothing to come back to
-                if self.clip.as_ref().is_some_and(|c| c.path == open) {
-                    self.open(ctx, &new);
-                }
-            }
-            None if all.iter().any(|(old, _)| rebased(&open, old, old).is_some()) => self.come_back(ctx, &open, None, false, false),
+            Some(new) => self.goes_on(ctx, &open, Some(&new)),
+            None if all.iter().any(|(old, _)| rebased(&open, old, old).is_some()) => self.goes_on(ctx, &open, None),
             // it may be closed for something else just now
             None => self.look_again(ctx),
         }
@@ -723,20 +903,24 @@ impl Player {
         if there.is_empty() {
             self.call_off_undo();
         }
+        let dir = || there[0].1.parent().map(dir_name).unwrap_or_default();
         match (shift, failed) {
             (Shift::Rename, None) => self.tell("Renamed"),
             (Shift::Rename, Some(why)) => self.regret("Rename Failed", why),
             (Shift::Undo, None) => self.tell("Undone"),
             (Shift::Undo, Some(why)) => self.regret("Undo Failed", why),
             (Shift::Move, None) => {
-                let dir = there[0].1.parent().map(dir_name).unwrap_or_default();
                 let what = if count == 1 { "Moved".into() } else { format!("{} Moved", clips(count)) };
-                self.offer(format!("{what} To {dir}"), vec![("Undo", Do::Undo(when))]);
+                self.offer(format!("{what} To {}", dir()), vec![("Undo", Do::Undo(when))]);
             }
             (Shift::Move, Some(why)) if there.is_empty() => self.regret("Move Failed", why),
             (Shift::Move, Some(why)) => self.offer(format!("{} Of {count} Moved: {why}", there.len()), vec![("Undo", Do::Undo(when))]),
+            (Shift::Restore, None) if count == 1 => self.tell(format!("Restored To {}", dir())),
+            (Shift::Restore, None) => self.tell(format!("{} Restored", clips(count))),
+            (Shift::Restore, Some(why)) if there.is_empty() => self.regret(NOT_RESTORED, why),
+            (Shift::Restore, Some(why)) => self.regret(&format!("{} Of {count} Restored", there.len()), why),
         }
-        if shift != Shift::Undo && !there.is_empty() {
+        if matches!(shift, Shift::Rename | Shift::Move) && !there.is_empty() {
             self.deeds.keep(when, Deed::Shifted(there));
         }
     }
@@ -884,6 +1068,27 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!([last(), last(), last()], [vec!["x".to_owned()], vec!["a".into(), "c".into()], Vec::new()]);
+    }
+
+    #[test]
+    fn what_left_the_bin_some_other_way_is_not_in_the_way_of_undo() {
+        let mut deeds = Deeds::new();
+        let place = |name: &str| std::env::temp_dir().join(folder::bin()).join(name);
+        let binned = |name: &str, starred| Binned { trashed: Trashed::at(Path::new("clip.mp4"), &place(name)), was_open: false, starred };
+        let when = [0, 1, 2, 3].map(|n| Instant::now() + Duration::from_millis(n));
+        deeds.keep(when[0], Deed::Shifted(vec![("a".into(), "b".into())]));
+        deeds.keep(when[1], Deed::Recycled(vec![binned("1.mp4", false), binned("2.mp4", true), binned("3.mp4", false)]));
+        deeds.keep(when[2], Deed::Recycled(vec![binned("4.mp4", false)]));
+        assert!(deeds.forget(&place("5.mp4")).is_none());
+        assert!(deeds.forget(&place("2.mp4")).is_some_and(|known| known.starred));
+        assert!(deeds.forget(&place("4.mp4")).is_some_and(|known| !known.starred));
+        // the others of the same deed come back together, and what was done before comes next
+        assert!(matches!(deeds.take(None), Some((at, Deed::Recycled(left))) if at == when[1] && left.len() == 2));
+        assert!(matches!(deeds.take(None), Some((_, Deed::Shifted(_)))));
+        // the original of something that has replaced it
+        deeds.keep(when[3], Deed::Replaced(vec![Replaced::of("x")]));
+        assert!(deeds.forget(&place("1.mp4")).is_none() && deeds.has(when[3]));
+        assert!(deeds.forget(Path::new("bin")).is_none() && !deeds.has(when[3]));
     }
 
     #[cfg(windows)]

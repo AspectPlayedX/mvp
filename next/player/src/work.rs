@@ -158,6 +158,11 @@ impl Back {
         self.own && self.was == file
     }
 
+    /// Whether this is one of the originals in the bin.
+    pub fn needs(&self, binned: &Path) -> bool {
+        self.binned.iter().any(|trashed| same_file(trashed.data(), binned))
+    }
+
     /// Every place it has to do with.
     pub fn places(&self) -> impl Iterator<Item = &Path> {
         [self.there.as_path(), &self.was].into_iter().chain(self.originals())

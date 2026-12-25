@@ -22,7 +22,7 @@ use super::{Facts, Player};
 use crate::clock::{clock, Day, Detail};
 use crate::folder::{self, Entry};
 use crate::later::Later;
-use crate::folder_art::Art;
+use crate::folder_art::{Art, Bin};
 use crate::library::{rebased, Hidden, Library};
 use crate::peek::{For, Peek, Picture};
 use crate::theme::{self, T1, T2};
@@ -102,6 +102,7 @@ pub struct Start {
     pub in_view: Vec<PathBuf>,
     /// what folders look like
     pub art: Option<Art>,
+    pub bin_art: Option<Bin>,
     /// small pictures of the newest clips in folders and how wide each was asked for, and which were last, and how wide
     pub covers: HashMap<PathBuf, (TextureHandle, u32)>,
     asked_covers: (Vec<PathBuf>, u32),
@@ -163,7 +164,7 @@ impl Start {
         self.lamp.iter_mut().filter(|(lit, _)| lit == old).for_each(|(lit, _)| *lit = new.to_path_buf());
     }
 
-    /// It is in the Recycle Bin. What was found before that was known has to go without it.
+    /// It is in the Recycle Bin, or not even there any more. What was found before that was known has to go without it.
     pub fn gone(&mut self, path: &Path) {
         self.recent.retain(|(entry, _)| entry.path != path);
         self.pictures.remove(path);
@@ -400,6 +401,8 @@ fn last_first(clips: &mut [(Entry, SystemTime)]) {
 /// A clip on the page.
 pub struct Tile<'a> {
     pub path: &'a Path,
+    /// what it is called, which in the bin isn't what the file is
+    pub known: &'a Path,
     pub zoom: Zoom,
     pub caption: &'a Caption,
     /// the day it is under, and today
@@ -456,7 +459,7 @@ impl Tile<'_> {
         let response = ui.interact(whole, Id::unique(("tile", self.path)), Sense::click_and_drag());
         // its day as well
         let reached = reach(ui, &response, whole, look.first, if self.day.is_some() { self.zoom.day() + 8.0 } else { 16.0 });
-        let name = folder::name(self.path);
+        let name = folder::name(self.known);
         response.widget_info(|| {
             let day = self.day.map_or(String::new(), |(day, today)| format!("{}, ", day.told(today)));
             WidgetInfo::selected(Role::Button, true, look.picked, format!("{name}, {day}{}", self.caption.whole()))
@@ -505,7 +508,8 @@ impl Tile<'_> {
         let wide = theme::figures_width(p, &right, &font);
         theme::figures(p, pos2(words.right() - wide, words.center().y), &right, &font, T2);
         let mut end = words.right() - if wide > 0.0 { wide + 12.0 } else { 0.0 };
-        let near = response.contains_pointer() || response.has_focus();
+        // nothing in the bin is a favourite
+        let near = (response.contains_pointer() || response.has_focus()) && !folder::in_bin(self.path);
         // the star itself ends where the picture does, if there is nothing to the right of it
         let target = Rect::from_center_size(pos2(end - if wide > 0.0 { 5.0 } else { 8.0 }, words.center().y), Vec2::splat(STAR));
         let starred = star(ui, target, self.path, look.starred, near);

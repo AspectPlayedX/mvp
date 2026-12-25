@@ -11,11 +11,11 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2, ViewportCommand,
 };
 
-use super::{dialogs::Panel, head::SELECT, jobs::Do, picked, sound, Facts, Player};
+use super::{dialogs::Panel, head::{EMPTY, SELECT}, jobs::Do, picked, sound, Facts, Player};
 use crate::chrome::{speed_text, SPEEDS, TITLE};
 use crate::clock::length;
 use crate::features::{Feature, Features};
-use crate::folder::{Entry, Sort};
+use crate::folder::{in_bin, Entry, Sort};
 use crate::icons::{self, menu::{self as icon, Icon}};
 use crate::input::{fresh, fresh_with};
 use crate::motion;
@@ -47,6 +47,12 @@ enum Choice {
     /// something about a file, as the buttons in a toast do it
     Do(Do),
     Recycle,
+    /// out of the bin
+    Restore,
+    /// out of the bin as well, and gone for good
+    Purge,
+    /// the same for all that is in it
+    EmptyBin,
     Hear(sound::Choice),
     Subtitles(Option<i64>),
     AddSubtitles,
@@ -102,7 +108,8 @@ impl Choice {
             Choice::Do(Do::Play(_)) => icon::play,
             Choice::Do(Do::Show(_)) => icon::show_in_folder,
             Choice::Do(_) => icon::finish,
-            Choice::Recycle => icon::recycle,
+            Choice::Recycle | Choice::Purge | Choice::EmptyBin => icon::recycle,
+            Choice::Restore => icon::restore,
             Choice::Loop => icon::repeat,
             Choice::LoopSelection => icon::repeat_part,
             Choice::OnTop => icon::on_top,
@@ -227,6 +234,13 @@ impl Player {
             }
         };
         theme::menu_head(ui, &picked::clips(clips.len()), &recoder::human_size(clips.iter().map(|e| e.size).sum()));
+        if clips.iter().any(|e| in_bin(&e.path)) {
+            if clips.iter().any(|e| self.trashed(&e.path).is_some_and(|trashed| trashed.file.is_absolute())) {
+                item(ui, "Restore", "R", false, Choice::Restore);
+            }
+            item(ui, "Delete", "Delete", false, Choice::Purge);
+            return choice;
+        }
         if self.settings.features.has(Feature::Fit) {
             item(ui, "Fit For Discord", "", false, Choice::FitAll);
         }
@@ -242,6 +256,14 @@ impl Player {
 
     fn folder_items(&self, ui: &mut Ui, dir: &Path) -> Option<Choice> {
         let mut choice = None;
+        if in_bin(dir) {
+            for (name, key, what, on) in [("Open", "Enter", Choice::Enter, true), (EMPTY, "", Choice::EmptyBin, !self.start.browse.binned().is_empty())] {
+                if menu_row(ui, what.icon(false), name, key, false, on).clicked() {
+                    choice = Some(what);
+                }
+            }
+            return choice;
+        }
         let mut item = |ui: &mut Ui, name: &str, key: &str, what: Choice| {
             if menu_row(ui, what.icon(false), name, key, false, true).clicked() {
                 choice = Some(what);
@@ -264,6 +286,8 @@ impl Player {
             Choice::Favourite => self.star(&files, f.now),
             Choice::Copy => self.copy_files(ctx, files),
             Choice::Recycle => self.put_all_away(ctx, files),
+            Choice::Restore => self.restore(ctx, &files),
+            Choice::Purge => self.ask_purge(&files),
             _ => {}
         }
         ctx.request_repaint_after(Duration::from_millis(1));
@@ -274,6 +298,7 @@ impl Player {
             Choice::Enter => self.go_to_folder(dir),
             Choice::Rename => self.show_rename_folder(dir),
             Choice::Hide(hidden) => self.hide(ctx, &dir, hidden),
+            Choice::EmptyBin => self.ask_empty(),
             what => self.choose(ctx, what, f),
         }
         ctx.request_repaint_after(Duration::from_millis(1));
@@ -290,6 +315,10 @@ impl Player {
             item(ui, "Play", "", false, Choice::Do(Do::Play(file.to_path_buf())));
             menu_rule(ui);
         }
+        if in_bin(file) {
+            self.bin_items(ui, file, ["R", ""], &mut item);
+            return choice;
+        }
         if on_the_clip(ui, self.settings.features, &mut item) {
             menu_rule(ui);
         }
@@ -299,6 +328,18 @@ impl Player {
         item(ui, SHOW, "", false, Choice::Do(Do::Show(file.to_path_buf())));
         item(ui, RECYCLE, "", false, Choice::Recycle);
         choice
+    }
+
+    /// What can be done with a clip in the bin, but for playing it. `keys`: those of the two.
+    fn bin_items(&self, ui: &mut Ui, file: &Path, [restore, delete]: [&str; 2], item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) {
+        let Some(trashed) = self.trashed(file) else { return };
+        if trashed.file.is_absolute() {
+            item(ui, "Restore", restore, false, Choice::Restore);
+        } else {
+            // only Finder knows where it was
+            item(ui, SHOW, "", false, Choice::Do(Do::Show(file.to_path_buf())));
+        }
+        item(ui, "Delete", delete, false, Choice::Purge);
     }
 
     /// All of it, also of the open clip while a stretch of that is marked.
@@ -322,6 +363,8 @@ impl Player {
             Choice::Favourite => self.star(&[file], f.now),
             Choice::Recycle if self.clip.as_ref().is_some_and(|c| c.path == file) => self.recycle(ctx),
             Choice::Recycle => self.put_all_away(ctx, vec![file]),
+            Choice::Restore => self.restore(ctx, &[file]),
+            Choice::Purge => self.ask_purge(&[file]),
             what => self.choose(ctx, what, f),
         }
         ctx.request_repaint_after(Duration::from_millis(1));
@@ -467,6 +510,12 @@ impl Player {
                 item(ui, "Merge", &added, false, Choice::Merge);
             }
             menu_rule(ui);
+        } else if let Some(file) = file.as_ref().filter(|file| in_bin(file)) {
+            self.bin_items(ui, file, ["R", "Delete"], &mut item);
+            if now.loaded && with.has(Feature::Trim) {
+                item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
+            }
+            menu_rule(ui);
         } else if now.loaded {
             if with.has(Feature::Trim) {
                 item(ui, "Trim", "T", false, Choice::Trim);
@@ -484,7 +533,7 @@ impl Player {
                 item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
             }
         }
-        if let Some(file) = file.filter(|_| !trimming && (now.loaded || self.error.is_some())) {
+        if let Some(file) = file.filter(|file| !trimming && (now.loaded || self.error.is_some()) && !in_bin(file)) {
             item(ui, "Rename", "F2", false, Choice::Rename);
             item(ui, SHOW, "", false, Choice::Do(Do::Show(file)));
             item(ui, RECYCLE, "Delete", false, Choice::Recycle);
@@ -528,7 +577,7 @@ impl Player {
         if recent || favourites || sort {
             menu_rule(ui);
         }
-        if self.clip.is_none() && self.settings.browsing && self.error.is_none() && !self.start.starred {
+        if self.clip.is_none() && self.settings.browsing && self.error.is_none() && !self.start.starred && !self.start.browse.is_bin() {
             item(ui, "New Folder", "", false, Choice::NewFolder);
             item(ui, "Show Hidden Folders", "", self.settings.show_hidden, Choice::ShowHidden);
             menu_rule(ui);
@@ -614,7 +663,7 @@ impl Player {
     #[cfg(target_os = "macos")]
     pub(super) fn menu_bar(&mut self, ctx: &Context, f: &Facts) {
         let (now, no_dialog) = (self.transport.now(), self.panel.is_none() && self.naming.is_none());
-        let file = self.clip.as_ref().map(|c| c.path.clone()).filter(|_| self.trim.is_none() && (now.loaded || self.error.is_some()));
+        let file = self.clip.as_ref().map(|c| c.path.clone()).filter(|file| self.trim.is_none() && (now.loaded || self.error.is_some()) && !in_bin(file));
         self.native.show_menu(MenuState {
             no_dialog,
             newest: self.clip.is_some() || self.start.has_clips(),
@@ -672,6 +721,10 @@ impl Player {
             Choice::CopyFrame => self.copy_frame(ctx),
             Choice::Do(what) => self.act(ctx, what),
             Choice::Recycle => self.recycle(ctx),
+            Choice::Restore | Choice::Purge => {
+                let file = self.clip.as_ref().map(|c| c.path.clone());
+                file.into_iter().for_each(|file| if matches!(choice, Choice::Restore) { self.restore(ctx, &[file]) } else { self.ask_purge(&[file]) });
+            }
             Choice::Hear(choice) => self.hear_and_say(choice, f.now),
             Choice::Subtitles(id) => self.see(id),
             Choice::AddSubtitles => self.pick_subtitles(ctx),
@@ -702,7 +755,7 @@ impl Player {
             Choice::SortBy(sort) => self.settings.sort = sort,
             Choice::SortBack => self.settings.sort_back = !self.settings.sort_back,
             // only what is in a list has these
-            Choice::FitAll | Choice::MergeAll | Choice::Enter | Choice::Hide(_) => {}
+            Choice::FitAll | Choice::MergeAll | Choice::Enter | Choice::Hide(_) | Choice::EmptyBin => {}
             Choice::Newest => self.open_newest(ctx),
             Choice::Uploads => self.panel = Some(Panel::Uploads),
             Choice::Shortcuts => self.panel = Some(Panel::Shortcuts),

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{Context, Ui};
 
 use super::Player;
-use crate::folder::Entry;
+use crate::folder::{in_bin, Entry};
 
 #[derive(Default)]
 pub struct Picked {
@@ -141,6 +141,9 @@ pub fn clips(n: usize) -> String {
 impl Player {
     /// In or out of the favourites: all of them in, unless they are already.
     pub(super) fn star(&mut self, files: &[PathBuf], now: f64) {
+        if files.iter().any(|file| in_bin(file)) {
+            return;
+        }
         let on = !files.iter().all(|file| self.library.is_starred(file));
         let leaves = if self.clip.is_none() { self.start.starred } else { self.clips.lists_favourites() };
         if !on && leaves {

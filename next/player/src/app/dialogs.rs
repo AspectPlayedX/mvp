@@ -16,7 +16,7 @@ use super::{Clip, Facts, Player};
 use crate::chosen::same_file;
 use crate::cinema::Show;
 use crate::features::Feature;
-use crate::folder::Entry;
+use crate::folder::{in_bin, Entry};
 use crate::input::fresh;
 use crate::later::Later;
 use crate::library::rebased;
@@ -26,10 +26,11 @@ use crate::panels::{
     EMBED_BYTES,
 };
 use crate::presets::Presets;
+use crate::shell::{self, Trashed};
 use crate::transport::Now;
 use crate::trim::Trim;
 use crate::work::{self, Step};
-use crate::{motion, shader, shell, theme, upload};
+use crate::{motion, shader, theme, upload};
 
 /// The part of a dialog it can be moved by, if that is wanted: down to below its title.
 const HANDLE: f32 = 56.0;
@@ -58,6 +59,8 @@ pub enum Panel {
     Shortcuts,
     /// None: it is a new folder
     Rename(RenameForm, Option<PathBuf>),
+    /// whether to delete these for good, and whether they are all that is in the bin
+    Purge(Vec<Trashed>, bool),
     /// the window was to close while something was running
     Leaving,
 }
@@ -87,6 +90,7 @@ impl Panel {
             Panel::Features => "features",
             Panel::Shortcuts => "shortcuts",
             Panel::Rename(..) => "rename",
+            Panel::Purge(..) => "purge",
             Panel::Leaving => "leaving",
         }
     }
@@ -272,7 +276,7 @@ impl Player {
     /// What a dialog opened now is about: the clip, and which part of it if one is marked. None: there is no clip, or
     /// the marks are too close together to be a part.
     fn subject(&mut self, at: f64) -> Option<(PathBuf, Option<CutOptions>)> {
-        let path = self.current()?.to_path_buf();
+        let path = self.current().filter(|path| !in_bin(path))?.to_path_buf();
         if self.trim.is_none() {
             return Some((path, None));
         }
@@ -401,7 +405,8 @@ impl Player {
 
     pub(super) fn show_volume_of_tracks(&mut self) {
         let Some(path) = self.current().map(Path::to_path_buf) else { return };
-        let form = VolumeForm::new(path.clone(), self.track_names(), &self.hearing.levels(&path), &self.heard_places());
+        let known = self.clip.as_ref().map_or(&*path, Clip::known).to_path_buf();
+        let form = VolumeForm::new(known, self.track_names(), &self.hearing.levels(&path), &self.heard_places());
         self.panel = Some(Panel::Volume(form, path));
     }
 
@@ -517,11 +522,16 @@ impl Player {
     }
 
     pub(super) fn show_rename(&mut self, path: PathBuf) {
-        self.panel = Some(Panel::Rename(RenameForm::new(&path), Some(path)));
+        // in the bin its name is what its note goes by
+        if !in_bin(&path) {
+            self.panel = Some(Panel::Rename(RenameForm::new(&path), Some(path)));
+        }
     }
 
     pub(super) fn show_rename_folder(&mut self, dir: PathBuf) {
-        self.panel = Some(Panel::Rename(RenameForm::folder(&dir), Some(dir)));
+        if !in_bin(&dir) {
+            self.panel = Some(Panel::Rename(RenameForm::folder(&dir), Some(dir)));
+        }
     }
 
     /// In the directory that is shown.
@@ -895,6 +905,11 @@ impl Player {
                     Some(old) => self.rename(ctx, old, new),
                     None => self.make_folder(ctx, new),
                 },
+            },
+            Panel::Purge(all, whole) => match panels::purge(ui, all, *whole) {
+                None => return false,
+                Some(false) => {}
+                Some(true) => self.purge(ctx, std::mem::take(all)),
             },
             Panel::Leaving => {
                 let close = match self.jobs.long() {

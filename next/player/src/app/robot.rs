@@ -11,6 +11,8 @@
 //! `with Ctrl` or `with Shift`: held during the clicks that follow, until `with`;
 //! `open fit`, or another dialog from the menu; `look name`: a picture, and what the frame in it is made of (see `write_look`); `over C:\\a.mp4`: a file is held over the window, or
 //! `over nothing`; `drop C:\\a.mp4`: it is dropped there; `away` and `here`: whether this is the window in use.
+//!
+//! Of the system's bin it shows only what was deleted from the folder that MVP_BIN names, and nothing without that.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -336,7 +338,8 @@ impl super::Player {
         let inner = format!("[{:.3}, {:.3}, {}, {}]", small.position, small.duration, small.paused, small.ended);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).map_or("null".to_owned(), |r| format!("[{:.0}, {:.0}]", r.rect.center().x, r.rect.center().y));
-        let name = |path: &std::path::Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // in the bin a clip goes by what it was called before
+        let name = |path: &std::path::Path| self.trashed(path).map_or(path, |trashed| &trashed.file).file_name().unwrap_or_default().to_string_lossy().into_owned();
         let cursor = if self.clip.is_none() { &self.start.cursor } else { &self.clips.cursor };
         let picked: Vec<String> = self.picked.files().iter().map(|file| name(file)).collect();
         let listed = if self.clip.is_none() { self.start.listed(self.settings.browsing) } else if self.clips.is_open() { self.clips.listed(&self.folder) } else { Vec::new() };

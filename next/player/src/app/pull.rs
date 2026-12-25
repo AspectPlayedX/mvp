@@ -10,6 +10,7 @@ use eframe::egui::{self, vec2, Align2, Context, CursorIcon, Id, Key, Order, Poin
 
 use super::start::Thumbnail;
 use super::{Facts, Player};
+use crate::folder::in_bin;
 use crate::input::fresh;
 use crate::native::DRAGS_OUT;
 use crate::theme::{self, T1};
@@ -68,7 +69,8 @@ pub fn welcome(ui: &Ui, place: Rect) {
 impl Player {
     /// This clip was caught and pulled; and with it all that are selected, if it is one of those.
     pub(super) fn pull(&mut self, file: &Path, picture: Option<&Thumbnail>) {
-        if self.pull.is_some() {
+        // out of the bin there is one way, which is Restore
+        if self.pull.is_some() || in_bin(file) {
             return;
         }
         if !self.picked.has(file) {
@@ -151,8 +153,10 @@ impl Player {
     /// They are let go of, over a folder or over nothing.
     fn let_fall(&mut self, ctx: &Context, counts: bool) {
         let Some(pull) = self.pull.take() else { return };
-        if let Some(dir) = self.drop_on.take().filter(|_| counts) {
-            self.move_clips(ctx, pull.files.to_vec(), dir);
+        match self.drop_on.take().filter(|_| counts) {
+            Some(dir) if in_bin(&dir) => self.put_all_away(ctx, pull.files.to_vec()),
+            Some(dir) => self.move_clips(ctx, pull.files.to_vec(), dir),
+            None => {}
         }
         self.over = None;
         ctx.request_repaint();

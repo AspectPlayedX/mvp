@@ -14,10 +14,12 @@ use recoder::{BlurConfig, Canceller, CutOptions, Part};
 
 use super::picked::clips;
 use super::sound::Heard;
+use super::files::{Answer, RESTORE_FIRST};
 use super::{files, Facts, Player};
 use crate::chosen::same_file;
 use crate::clock::{clock, length, Detail};
 use crate::features::Feature;
+use crate::folder::in_bin;
 use crate::input::GROUND;
 use crate::library::rebased;
 use crate::native::{self, Progress};
@@ -816,7 +818,11 @@ impl Player {
         self.take_on(ctx, errand);
     }
 
-    fn take_on(&mut self, ctx: &Context, errand: Errand) {
+    fn take_on(&mut self, ctx: &Context, mut errand: Errand) {
+        if errand.files().iter().any(|file| in_bin(file)) {
+            // whatever is made there has no note about it, and nobody would find it
+            return self.tell(RESTORE_FIRST);
+        }
         self.jobs.failed = false;
         let all = self.jobs.long.iter().map(|job| &job.errand).chain(&self.jobs.waiting);
         let needed = errand.is_exchange() && all.into_iter().any(|other| errand.disturbs(other));

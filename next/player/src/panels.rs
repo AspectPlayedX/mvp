@@ -22,11 +22,12 @@ use recoder::{
 use crate::features::{Feature, Features, TOOLS};
 use crate::library::rebased;
 use crate::settings::{Settings, FIT_MB, FOLDER_SIZES, MENU_SIZES, START_SIZES, TRANSPARENCIES};
+use crate::shell::{self, Trashed};
 use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3, WARN};
 use crate::update::Stage;
 use crate::upload::{Expiry, Host, Shared};
 use crate::work::{file_name, EncoderInfo};
-use crate::{folder, folder_art, icons, input, motion, shell};
+use crate::{folder, folder_art, icons, input, motion};
 
 mod blur;
 mod controls;
@@ -2168,6 +2169,24 @@ pub fn features(ui: &mut Ui, with: &mut Features) -> bool {
     .is_some()
 }
 
+// Deleting
+
+/// These clips in the bin are to be deleted for good. `whole`: they are all that is in it. True: they are.
+pub fn purge(ui: &mut Ui, all: &[Trashed], whole: bool) -> Option<bool> {
+    let count = if let [_] = all { "Clip".to_owned() } else { format!("{} Clips", all.len()) };
+    let title = if whole { format!("Empty {}", shell::BIN) } else { format!("Delete {count}") };
+    let size = recoder::human_size(all.iter().map(|trashed| trashed.size).sum());
+    let what = match all {
+        [one] => file_name(&one.file),
+        _ => count,
+    };
+    let pressed = page(ui, &title, Some((&what, &format!(" · {size}"), T2)), |_| {
+        let foot = Foot::new("Delete", Outcome::new("This Can't Be Undone", if whole { "Other Files Stay" } else { "" }));
+        Foot { destructive: true, hold: true, ..foot }
+    });
+    pressed.map(|pressed| pressed == Pressed::Bright)
+}
+
 // Leaving
 
 /// The window was to close while `job` was running. True: close it all the same.
@@ -2227,6 +2246,7 @@ const SHORTCUTS: [&[Group]; 2] = [
                 ("Rename", &["F2"]),
                 ("Favourite", &["B"]),
                 (shell::RECYCLE, &["Delete"]),
+                ("Restore", &["R"]),
                 ("Undo", &["Ctrl+Z"]),
             ],
         ),
@@ -2618,6 +2638,28 @@ mod tests {
         look("Still Working", Room::new(window, Width::Usual, |ui| {
             leaving(ui, "Uploading to Catbox");
         }));
+        let trashed = Trashed::at(&source(), Path::new("$R0.mp4"));
+        for (title, count, whole) in [("Delete Clip".to_owned(), 1, false), ("Delete 1234 Clips".into(), 1234, false), (format!("Empty {}", shell::BIN), 1234, true)] {
+            let all = vec![trashed.clone(); count];
+            look(&title, Room::new(window, Width::Usual, |ui| {
+                purge(ui, &all, whole);
+            }));
+        }
+    }
+
+    #[test]
+    fn deleting_for_good_takes_a_click() {
+        let (all, answer) = (vec![Trashed::at(&native_path("C:\\v\\a.mp4"), Path::new("$R0.mp4")); 2], Cell::new(None));
+        let mut room = Room::new(HIGH, Width::Usual, |ui| answer.set(purge(ui, &all, false).or(answer.get())));
+        room.wait(0.3);
+        for key in [Key::Enter, Key::Tab, Key::Enter] {
+            room.press(key);
+        }
+        assert_eq!(answer.take(), Some(false), "the keyboard begins at Cancel");
+        room.press(Key::Delete);
+        assert_eq!(answer.take(), None);
+        room.click("Delete");
+        assert_eq!(answer.take(), Some(true));
     }
 
     #[test]

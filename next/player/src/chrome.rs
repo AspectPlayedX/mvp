@@ -422,6 +422,8 @@ pub struct Title<'a> {
     pub open: bool,
     /// the way back and the name can be pressed
     pub live: bool,
+    /// it can be called something else
+    pub renames: bool,
     /// the list of clips is out
     pub listing: bool,
     pub active: bool,
@@ -563,7 +565,7 @@ pub fn title(ui: &mut Ui, strip: Rect, title: &Title, naming: Option<&mut Naming
         theme::focus_ring(ui, &button, whole.shrink(2.0), 4.0);
         // the list itself says what it is
         let says = if full <= name.width() { "Clips" } else { title.name };
-        let button = if title.listing { button } else { theme::tip(button, says, "Double-Click To Rename") };
+        let button = if title.listing { button } else { theme::tip(button, says, if title.renames { "Double-Click To Rename" } else { "" }) };
         if button.clicked() {
             press = Some(Press::Clips);
         }

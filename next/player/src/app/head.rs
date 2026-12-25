@@ -8,7 +8,7 @@ use eframe::egui::{pos2, vec2, Align2, FocusDirection, FontId, Id, Key, Popup, R
 use super::pull::welcome;
 use super::shelf::margin;
 use super::{Facts, Player};
-use crate::folder::{dir_name, Sort};
+use crate::folder::{self, dir_name, Sort};
 use crate::theme::{self, T1, T2};
 use crate::{chrome, icons};
 
@@ -17,6 +17,8 @@ pub const TALL: f32 = 32.0;
 pub const OPEN: f32 = 92.0;
 pub const SELECT: &str = if cfg!(target_os = "macos") { "Choose Folder" } else { "Select Directory" };
 const CLOSE: &str = if cfg!(target_os = "macos") { "Close Folder" } else { "Close Directory" };
+/// All that is in the bin goes for good.
+pub const EMPTY: &str = "Empty";
 /// Open without its key.
 const OPEN_SMALL: f32 = 60.0;
 const MARK: f32 = 20.0;
@@ -63,10 +65,14 @@ impl Player {
 
         let wide = |string: &str, font: FontId| theme::wide(ui.painter(), string, &font);
         let browsing = self.settings.browsing;
+        // the page of the bin has nothing to search through or to put in order, but can be emptied
+        let bin = browsing && self.start.browse.is_bin();
+        let empty_wide = theme::button_width(ui, EMPTY, 0.0);
         let sort = self.settings.sort.name();
         let (sort_wide, select_wide) = (theme::drop_down_width(ui, sort), theme::button_width(ui, SELECT, 0.0));
         let counted = wide(&count.says, theme::text(14.0)) + 12.0;
-        let name = if self.start.starred { "Favourites".into() } else { dir_name(&self.folder_beside()) };
+        let beside = self.folder_beside();
+        let name = if self.start.starred { "Favourites".into() } else { dir_name(if bin { folder::bin() } else { &beside }) };
         let first = if self.settings.recent { wide("Recent", theme::strong(20.0)) + 8.0 + PAGES_APART } else { 0.0 };
         let up = if browsing || self.start.starred { TALL + 4.0 } else { 0.0 };
         let name = (wide(&name, theme::strong(20.0)) + 8.0).min(NAME);
@@ -77,20 +83,22 @@ impl Player {
         let fits = |recent: f32, gone: &usize| {
             let when = |what: usize, width: f32| if has(*gone, what) { width } else { 0.0 };
             let buttons = if has(*gone, 1) { OPEN + 8.0 + select_wide + 4.0 } else { when(5, OPEN_SMALL) + when(4, 4.0 + TALL) };
-            let order = if !browsing { 0.0 } else if has(*gone, 3) { sort_wide } else { when(7, TALL) };
-            let search = if searching { SEARCH } else if browsing { TALL } else { 0.0 };
+            let order = if !browsing || bin { 0.0 } else if has(*gone, 3) { sort_wide } else { when(7, TALL) };
+            let search = if bin { empty_wide } else if searching { SEARCH } else if browsing { TALL } else { 0.0 };
             // where there is no other page, the directory can be closed
             let close = if first > 0.0 { 0.0 } else { TALL };
             let at_left = when(2, MARK + 12.0) + up + recent + name + close + when(0, counted);
-            at_left + 24.0 + when(6, TALL) + order + search + 12.0 + buttons + TALL <= right - left
+            at_left + 24.0 + if bin { 0.0 } else { when(6, TALL) } + order + search + 12.0 + buttons + TALL <= right - left
         };
         // and with all of that gone the other page goes before the name of a directory or of the favourites
         let other = browsing || self.start.starred;
         let least = if other { 0.0 } else { first };
         let (recent, gone) = [first, least].into_iter().find_map(|recent| Some((recent, (0..8).find(|gone| fits(recent, gone))?))).unwrap_or((least, 8));
         let [count_too, words, mark, order_word, select, open, star, sorts] = std::array::from_fn(|what| has(gone, what));
+        let no_room = [!star && !bin, browsing && !sorts && !bin];
+        let [order_word, star, sorts] = [order_word, star, sorts].map(|there| there && !bin);
         // a search in a small window takes the place of the folder's name
-        let search_wide = if searching { SEARCH.min(right - left - TALL - 12.0) } else { TALL };
+        let search_wide = if bin { if gone == 8 { TALL } else { empty_wide } } else if searching { SEARCH.min(right - left - TALL - 12.0) } else { TALL };
         let alone = searching && gone == 8;
 
         // the right half is laid out first, for the left one to know where it ends
@@ -101,7 +109,7 @@ impl Player {
         let mut row = Row { x: (right - TALL - buttons - 12.0 - tools).round(), y: strip.center().y };
         let mut to = None;
         let both = first > 0.0 && !alone && (!other || recent > 0.0);
-        self.start.no_room = [first > 0.0 && !both, !star, browsing && !sorts];
+        self.start.no_room = [first > 0.0 && !both, no_room[0], no_room[1]];
         if !alone {
             let mut line = Row { x: left, y: strip.center().y };
             if mark {
@@ -114,7 +122,7 @@ impl Player {
             }
             // without the newest clips there is no other page that leads back. While clips are selected it would look like
             // a way to end that
-            let close = browsing && !self.settings.recent && !self.start.starred && !searching && !count.picked;
+            let close = browsing && !self.settings.recent && !self.start.starred && !searching && !count.picked && !bin;
             let end = row.x - 16.0 - if close { 32.0 } else { 0.0 };
             to = self.where_we_are(ui, &mut line, end - if count_too { counted } else { 0.0 }, both);
             if count_too && line.x + counted <= end {
@@ -142,7 +150,20 @@ impl Player {
                 self.sort_menu(&button);
             }
             let place = row.next(search_wide);
-            if searching {
+            if bin {
+                let any = !self.start.browse.binned().is_empty();
+                let id = Id::unique("bin-empty");
+                let button = if gone < 8 {
+                    theme::button_at(ui, place, id, EMPTY, theme::Fill::Quiet, any)
+                } else {
+                    // the name of the page needs the room more than the word does
+                    ui.add_enabled_ui(any, |ui| theme::tip(theme::icon_button(ui, place, id, EMPTY, icons::menu::recycle), EMPTY, "")).inner
+                };
+                self.start.handles.push((place, any.then_some(button.id)));
+                if button.clicked() {
+                    self.ask_empty();
+                }
+            } else if searching {
                 // whoever goes about with W and S would start to type in it
                 self.start.handles.push((place, None));
                 self.search_field(ui, place);
@@ -341,6 +362,7 @@ impl Player {
 
     pub(super) fn go_to_page(&mut self, browsing: bool) {
         self.settings.browsing = browsing;
+        self.start.browse.leave_bin();
         self.start.starred = false;
         self.start.scrolled = 0.0;
         self.picked.clear();
@@ -350,6 +372,7 @@ impl Player {
     /// Favourites only, or everything again.
     pub(super) fn turn_favourites(&mut self) {
         self.start.starred = !self.start.starred;
+        self.start.browse.leave_bin();
         self.start.scrolled = 0.0;
         self.picked.clear();
         self.start.changed();

@@ -33,7 +33,7 @@ use crate::chosen::{same_file, Before, Shown};
 use crate::chrome::{self, Layout, Marks, Press};
 use crate::cinema::Cinema;
 use crate::clock::{clock, Day, Detail};
-use crate::folder::{Folder, Sort};
+use crate::folder::{in_bin, Folder, Sort};
 use crate::input::{self, Clicks, Does};
 use crate::later::Later;
 use crate::library::Library;
@@ -45,6 +45,7 @@ use crate::reel::{self, Preview};
 use crate::scan::Scan;
 use crate::scene::{Scene, Wants};
 use crate::settings::{self, Settings};
+use crate::shell::{self, Trashed};
 use crate::timeline::{self, Timeline};
 use crate::told::{by_file, Caption};
 use crate::transport::{Now, Transport};
@@ -52,7 +53,7 @@ use crate::trim::Trim;
 use crate::update::Updates;
 use crate::wake::{Reasons, Up, Wake};
 use crate::watched::{self, Watched};
-use crate::work::Encoders;
+use crate::work::{file_name, Encoders};
 use crate::{folder, instance, motion, panels, theme, upload};
 
 pub use sound::Hearing;
@@ -105,6 +106,8 @@ impl Begun {
 /// answer can end up with the wrong clip.
 struct Clip {
     path: PathBuf,
+    /// it lies in the bin, where its file is called something else
+    trashed: Option<Trashed>,
     name: String,
     /// what is said of it in the title strip, for a clip whose folder hasn't been read yet
     said: Later<Caption>,
@@ -134,10 +137,11 @@ struct Clip {
 }
 
 impl Clip {
-    fn new(path: &Path) -> Clip {
+    fn new(path: &Path, trashed: Option<Trashed>) -> Clip {
         Clip {
             path: path.to_path_buf(),
-            name: folder::name(path),
+            name: folder::name(trashed.as_ref().map_or(path, |trashed| &trashed.file)),
+            trashed,
             said: Later::default(),
             reading: Canceller::default(),
             subtitles: None,
@@ -153,6 +157,11 @@ impl Clip {
             recorded: false,
             picked: false,
         }
+    }
+
+    /// The file as people know it, which is where it was before somebody deleted it.
+    fn known(&self) -> &Path {
+        self.trashed.as_ref().map_or(&self.path, |trashed| &trashed.file)
     }
 
     /// Its file is about to be moved or replaced, which it can't be while an ffmpeg or ffprobe has it open.
@@ -501,6 +510,9 @@ impl Player {
 
     fn load(&mut self, ctx: &Context, path: &Path, start: f64, play: bool) {
         self.take_up(ctx, path);
+        // Windows' volume mixer says it as mpv does, which for a clip in the bin would be the name it has there
+        let trashed = self.clip.as_ref().and_then(|clip| clip.trashed.as_ref());
+        self.transport.mpv.set("force-media-title", &trashed.map_or(String::new(), |trashed| file_name(&trashed.file)));
         // subtitles from a file of their own would show in the first lap only
         self.transport.open(path, start, play, self.settings.loop_playback && self.hearing.added_to(path).is_none());
     }
@@ -527,9 +539,11 @@ impl Player {
             self.peek.row(For::Clips, [], [0, 0]);
         }
         self.start.rest();
-        self.clip = Some(Clip::new(path));
+        // the page has read all the notes; one from anywhere else has to be asked for
+        let trashed = in_bin(path).then(|| self.trashed(path).cloned().or_else(|| shell::find(path))).flatten();
+        self.clip = Some(Clip::new(path, trashed));
         self.folder.read(ctx, path);
-        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty() && !in_bin(p)) {
             self.settings.last_folder = folder.to_string_lossy().into_owned();
         }
     }
@@ -574,8 +588,10 @@ impl Player {
         self.peek.stop_hover();
         self.peek.row(For::Film, [], [0, 0]);
         self.transport.close();
-        // the keyboard is at the clip that was open
-        self.start.cursor = self.clip.take().map(|clip| clip.path.clone()).or(self.start.cursor.take());
+        // the keyboard is at the clip that was open, unless that isn't on the page any more
+        let left = |path: &PathBuf| self.folder.is_leaving(path) || (self.start.browse.is_bin() && !in_bin(path));
+        let open = self.clip.take().map(|clip| clip.path.clone()).filter(|path| !left(path));
+        self.start.cursor = open.or(self.start.cursor.take());
         self.naming = None;
         self.picked.clear();
         self.clips.close();
@@ -1073,8 +1089,8 @@ impl Player {
         if let Some(entry) = self.folder.entries().iter().find(|e| e.path == clip.path) {
             return say(&clip.path, entry.made);
         }
-        let path = clip.path.clone();
-        clip.said.ask(ctx, move || say(&path, path.metadata().and_then(|meta| meta.modified()).unwrap_or_else(|_| SystemTime::now())));
+        let (path, known) = (clip.path.clone(), clip.known().to_path_buf());
+        clip.said.ask(ctx, move || say(&known, path.metadata().and_then(|meta| meta.modified()).unwrap_or_else(|_| SystemTime::now())));
         clip.said.poll();
         clip.said.get().cloned().unwrap_or_default()
     }
@@ -1092,6 +1108,7 @@ impl Player {
             said: &said,
             place,
             open: self.clip.is_some(),
+            renames: !self.clip.as_ref().is_some_and(|c| in_bin(&c.path)),
             // under a dialog they are only there to be read
             live: self.panel.is_none(),
             listing: self.clips.is_open(),
@@ -1118,7 +1135,8 @@ impl Player {
 
     /// The name in the title can be typed over.
     fn start_naming(&mut self) {
-        if let Some(clip) = self.clip.as_ref().filter(|_| self.panel.is_none()) {
+        // in the bin its name is what its note goes by
+        if let Some(clip) = self.clip.as_ref().filter(|c| self.panel.is_none() && !in_bin(&c.path)) {
             self.naming = Some(chrome::Naming::of(&clip.path));
         }
     }
@@ -1355,9 +1373,9 @@ impl eframe::App for Player {
             self.save_uploads();
         }
         #[cfg(target_os = "linux")]
-        crate::shell::hand_over_clipboard();
+        shell::hand_over_clipboard();
         if let Some(player) = self.next.take() {
-            crate::shell::start_again(&player, open.as_deref());
+            shell::start_again(&player, open.as_deref());
         }
         self.cinema.free();
         self.transport.mpv.free_renderer();

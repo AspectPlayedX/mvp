@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Context, EventFilter, FocusDirection, Id, Key, Modifiers, PointerButton};
 
-use super::files::Answer;
+use super::files::{Answer, RESTORE_FIRST};
 use super::shelf::Far;
 use super::{dialogs::Panel, sound, Facts, Player};
 use crate::chrome::speed_text;
@@ -77,6 +77,9 @@ impl Player {
         }
         if let Some(file) = self.clip.as_ref().map(|c| c.path.clone()).filter(|_| pressed(Key::B)) {
             self.star(&[file], f.now);
+        }
+        if let Some(file) = self.clip.as_ref().map(|c| c.path.clone()).filter(|file| folder::in_bin(file) && pressed(Key::R)) {
+            return self.restore(ctx, &[file]);
         }
         if fresh_with(ctx, Modifiers::CTRL, Key::O) || (self.trim.is_none() && pressed(Key::O)) {
             self.pick_file(ctx);
@@ -219,6 +222,10 @@ impl Player {
             if !files.is_empty() {
                 self.star(&files, f.now);
             }
+        }
+        if self.settings.browsing && self.start.browse.is_bin() && fresh(ctx, Key::R) {
+            let files = files(self);
+            self.restore(ctx, &files);
         }
         // what the pointer merely rests on isn't thrown away
         if throws_away(ctx) {
@@ -465,7 +472,7 @@ impl Player {
 
     /// The newest clip of the folder, or of all folders on the start page. Looked for now: it may be a second old.
     pub(super) fn open_newest(&mut self, ctx: &Context) {
-        let here = self.clip.as_ref().and_then(|c| c.path.parent()).map(ToOwned::to_owned);
+        let here = self.clip.as_ref().and_then(|c| c.path.parent()).filter(|dir| !folder::in_bin(dir)).map(ToOwned::to_owned);
         let (dirs, leaving, hidden) = (self.clip_folders(), self.folder.leaving(), self.library.hidden().clone());
         self.ask(ctx, "Looking", move || {
             Answer::Newest(match here {
@@ -500,6 +507,11 @@ impl Player {
     }
 
     fn can_be_marked(&mut self, now: &Now, at: f64) -> bool {
+        if self.clip.as_ref().is_some_and(|c| folder::in_bin(&c.path)) {
+            // there would be nowhere to put what is cut out
+            self.say(RESTORE_FIRST.into(), at);
+            return false;
+        }
         if now.loaded && now.duration <= 0.0 {
             self.say("Length Unknown".into(), at);
         }
