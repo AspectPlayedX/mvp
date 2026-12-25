@@ -401,6 +401,8 @@ impl Camera {
             ("ytdl", "no"),
             // a picture is due the moment it is decoded
             ("video-timing-offset", "0"),
+            // the software renderer can't turn one that was filmed upright, and crashes: `picture` does it
+            ("vf", "format:rotate=0"),
         ] {
             // one that this build doesn't know only makes it slower
             unsafe { ffi::mpv_set_option_string(handle, ffi::cstr(name).as_ptr(), ffi::cstr(value).as_ptr()) };
@@ -507,7 +509,11 @@ impl Camera {
         let number = |name| unsafe { ffi::get_f64(self.handle, name) };
         let shape = number("dwidth")? / number("dheight")?;
         let (at, duration) = (number("time-pos").unwrap_or(question.at), number("duration").unwrap_or(0.0));
-        let size = fit_shape(shape, question.fit);
+        // how far it has to be turned clockwise
+        let quarters = number("video-params/rotate").map_or(0, |degrees| degrees as u32 / 90 % 4);
+        let on_its_side = quarters % 2 == 1;
+        let [w, h] = fit_shape(if on_its_side { 1.0 / shape } else { shape }, question.fit);
+        let size = if on_its_side { [h, w] } else { [w, h] };
         if !self.draw(size) {
             return None;
         }
@@ -515,7 +521,7 @@ impl Camera {
             let [r, g, b, _] = p.to_le_bytes();
             Color32::from_rgb(r, g, b)
         });
-        Some(Shot { at, duration, image: ColorImage::new(size, pixels.collect()) })
+        Some(Shot { at, duration, image: turned(ColorImage::new(size, pixels.collect()), quarters) })
     }
 
     /// Draw mpv's current frame.
@@ -545,6 +551,15 @@ impl Drop for Camera {
             ffi::mpv_terminate_destroy(self.handle);
         }
     }
+}
+
+/// A picture turned clockwise by so many quarters.
+fn turned(image: ColorImage, quarters: u32) -> ColorImage {
+    (0..quarters).fold(image, |image, _| {
+        let [w, h] = image.resolution();
+        let pixels = (0..w * h).map(|i| image.pixels()[(h - 1 - i % h) * w + i / h]);
+        ColorImage::new([h, w], pixels.collect())
+    })
 }
 
 /// The largest size of this shape that fits; the row length stays a multiple of 16 pixels, which the scaler likes.
@@ -767,6 +782,26 @@ mod tests {
             assert!(first == is_red || first.is_none() && camera.late, "{first:?}");
             camera.patience = PATIENCE;
             assert_eq!(told(camera.shoot(&ask(&lime), false, false)), is_lime, "after {part}/20 of the time");
+        }
+    }
+
+    #[test]
+    fn a_clip_filmed_upright_is_shown_upright() {
+        let numbered = |size: [usize; 2]| ColorImage::new(size, (0..size[0] * size[1]).map(|i| Color32::from_gray(i as u8)).collect());
+        let told = |image: ColorImage| (image.resolution(), image.pixels().iter().map(|pixel| pixel.r()).collect::<Vec<_>>());
+        for (quarters, size, pixels) in [(0, [3, 2], [0, 1, 2, 3, 4, 5]), (1, [2, 3], [3, 0, 4, 1, 5, 2]), (2, [3, 2], [5, 4, 3, 2, 1, 0]), (3, [2, 3], [2, 5, 1, 4, 0, 3])] {
+            assert_eq!(told(turned(numbered([3, 2]), quarters)), (size, pixels.to_vec()), "{quarters}");
+        }
+        let Some(clips) = Clips::new("upright") else { return };
+        let halves = "color=red:s=640x720:r=30:d=1[left];color=lime:s=640x720:r=30:d=1[right];[left][right]hstack";
+        let clip = clips.write(&["-f", "lavfi", "-i", halves, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"], "lying.mp4");
+        let mut camera = Camera::new().unwrap();
+        // ffmpeg turns them the other way round; whether the first and the last pixel are red
+        for (back, size, red) in [("0", [160, 90], [true, false]), ("90", [160, 284], [false, true]), ("180", [160, 90], [false, true]), ("270", [160, 284], [true, false])] {
+            let file = clips.write(&["-display_rotation", back, "-i", clip.to_str().unwrap(), "-c", "copy"], &format!("{back}.mp4"));
+            let Shot { image, .. } = camera.shoot(&Question { path: file, at: 0.0, fit: [160, 320], exact: false }, false, false).unwrap();
+            let ends = [image.pixels()[0], image.pixels()[image.pixels().len() - 1]];
+            assert_eq!((image.resolution(), ends.map(|pixel| pixel.r() > pixel.g())), (size, red), "{back}");
         }
     }
 
