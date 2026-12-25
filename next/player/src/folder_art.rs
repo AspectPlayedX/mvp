@@ -9,6 +9,10 @@ use eframe::egui::{pos2, vec2, Color32, ColorImage, Context, Painter, Pos2, Rect
 
 use crate::theme;
 
+mod bin;
+
+pub use bin::Bin;
+
 /// The room one takes at a size of 1, in points. Everything here goes by that, and is made smaller or larger as it is drawn.
 pub const SIZE: Vec2 = vec2(136.0, 104.0);
 /// Its left and right edges in there. Only a front that leans open reaches further.
@@ -106,39 +110,6 @@ impl Art {
     }
 }
 
-/// The bin before the folders, which takes the same room as one of them. Its lid stands open a little when there is something in it.
-pub struct Bin {
-    scale: f32,
-    zoom: f32,
-    color: [u8; 3],
-}
-
-impl Bin {
-    pub fn new(ctx: &Context, zoom: f32, color: [u8; 3]) -> Bin {
-        Bin { scale: ctx.pixels_per_point() * zoom, zoom, color }
-    }
-
-    /// Whether it was drawn for this screen, and like this.
-    pub fn fits(&self, ctx: &Context, zoom: f32, color: [u8; 3]) -> bool {
-        (self.scale, self.zoom, self.color) == (ctx.pixels_per_point() * zoom, zoom, color)
-    }
-
-    /// `full`: there is something in it. `lift` and `light` are as for a folder.
-    pub fn paint(&self, p: &Painter, at: Pos2, full: bool, lift: f32, light: f32) {
-        let shades = Shades::of(self.color);
-        let tint = |color: [f32; 3]| solid(color, 1.0).gamma_multiply(light);
-        let place = |x: f32, y: f32| at + vec2(x, y) * self.zoom;
-        let up = 8.0 * lift + if full { 5.0 } else { 0.0 };
-        let body = [place(42.0, 30.0), place(94.0, 30.0), place(89.0, FOOT), place(47.0, FOOT)];
-        p.add(eframe::egui::Shape::convex_polygon(body.to_vec(), tint(shades.front[1]), Stroke::NONE));
-        if full {
-            p.rect_filled(Rect::from_min_max(place(50.0, 30.0 - up), place(86.0, 32.0)), 0.0, theme::RAISED.gamma_multiply(light));
-        }
-        p.rect_filled(Rect::from_min_max(place(36.0, 20.0 - up), place(100.0, 28.0 - up)), 3.0 * self.zoom, tint(shades.front[0]));
-        p.rect_filled(Rect::from_min_max(place(58.0, 14.0 - up), place(78.0, 20.0 - up)), 2.0 * self.zoom, tint(shades.front[0]));
-    }
-}
-
 /// The colour somewhere on a part of it.
 type Part = fn(Pos2, f32, &Shades) -> Color32;
 
@@ -207,10 +178,8 @@ fn to_back(at: Pos2) -> f32 {
 
 fn back(at: Pos2, scale: f32, shades: &Shades) -> Color32 {
     let away = to_back(at);
-    // a hair of light along its upper edge
     let upper = at.y < 24.0 && to_back(at - vec2(0.0, 1.0)) > away;
-    let edge = if upper { hair(away, 1.0, scale) * 0.35 } else { 0.0 };
-    solid(between([between(shades.back, at.y / FOOT), shades.light], edge), cover(away, scale))
+    solid(inner(at, scale, shades, upper, away), cover(away, scale))
 }
 
 fn shut(at: Pos2, scale: f32, shades: &Shades) -> Color32 {
@@ -227,11 +196,26 @@ fn open(at: Pos2, scale: f32, shades: &Shades) -> Color32 {
 fn front(at: Pos2, scale: f32, shades: &Shades, top: f32, away: f32) -> Color32 {
     let within = cover(away, scale);
     if within <= 0.0 {
-        let shadow = (1.0 - away / 7.0).clamp(0.0, 1.0).powi(2) * 0.4;
-        return if at.y < top + 4.0 { solid([0.0; 3], shadow * cover(to_back(at), scale)) } else { Color32::TRANSPARENT };
+        return if at.y < top + 4.0 { solid([0.0; 3], shadow(away) * cover(to_back(at), scale)) } else { Color32::TRANSPARENT };
     }
-    let edge = if at.y < top + 6.0 { hair(away, 1.2, scale) * 0.7 } else { 0.0 };
-    solid(between([between(shades.front, (at.y - top) / (FOOT - top)), shades.light], edge), within)
+    solid(outer(at, scale, shades, top, at.y < top + 6.0, away), within)
+}
+
+/// The side towards whoever looks at it, which begins at `top`, with the light on its `upper` edge.
+fn outer(at: Pos2, scale: f32, shades: &Shades, top: f32, upper: bool, away: f32) -> [f32; 3] {
+    let edge = if upper { hair(away, 1.2, scale) * 0.7 } else { 0.0 };
+    between([between(shades.front, (at.y - top) / (FOOT - top)), shades.light], edge)
+}
+
+/// What stands behind that, with no more than a hair of light there.
+fn inner(at: Pos2, scale: f32, shades: &Shades, upper: bool, away: f32) -> [f32; 3] {
+    let edge = if upper { hair(away, 1.0, scale) * 0.35 } else { 0.0 };
+    between([between(shades.back, at.y / FOOT), shades.light], edge)
+}
+
+/// How dark it is so far from the edge of what is in front.
+fn shadow(away: f32) -> f32 {
+    (1.0 - away / 7.0).clamp(0.0, 1.0).powi(2) * 0.4
 }
 
 #[cfg(test)]
