@@ -2176,11 +2176,13 @@ pub fn purge(ui: &mut Ui, all: &[Trashed], whole: bool) -> Option<bool> {
     let count = if let [_] = all { "Clip".to_owned() } else { format!("{} Clips", all.len()) };
     let title = if whole { format!("Empty {}", shell::BIN) } else { format!("Delete {count}") };
     let size = recoder::human_size(all.iter().map(|trashed| trashed.size).sum());
-    let what = match all {
-        [one] => file_name(&one.file),
-        _ => count,
+    let (what, more) = match all {
+        [one] => (file_name(&one.file), format!(" · {size}")),
+        _ if whole => (count, format!(" · {size}")),
+        // the title says how many they are
+        _ => (size, String::new()),
     };
-    let pressed = page(ui, &title, Some((&what, &format!(" · {size}"), T2)), |_| {
+    let pressed = page(ui, &title, Some((&what, &more, T2)), |_| {
         let foot = Foot::new("Delete", Outcome::new("This Can't Be Undone", if whole { "Other Files Stay" } else { "" }));
         Foot { destructive: true, hold: true, ..foot }
     });

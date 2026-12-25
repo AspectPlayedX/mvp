@@ -77,9 +77,10 @@ impl Bin {
     }
 }
 
-/// By how many degrees the lid leans, and how far up it is besides.
+/// By how many degrees the lid leans, and how far up it is besides. Lifted it comes down a little on the cards, or it would touch
+/// the frame around whatever takes the clips that are held over it.
 fn leaning(full: bool, lift: f32) -> (f32, f32) {
-    if full { (AJAR + (LIFTED - AJAR) * lift, 3.0 + lift) } else { (LIFTED * lift, 0.0) }
+    if full { (AJAR + (LIFTED - AJAR) * lift, 3.0 - lift) } else { (LIFTED * lift, 0.0) }
 }
 
 /// Where a part of the lid is then.
@@ -225,8 +226,9 @@ mod tests {
         let up = [(false, 0.0), (true, 0.0), (true, 0.6), (true, 1.0)].map(|(full, lift)| lifted(corner, full, lift).y);
         assert!(up.windows(2).all(|two| two[1] < two[0] - 1.0), "{up:?}");
         assert!(lifted(corner, false, 0.6).y < corner.y - 5.0);
-        // there is no more room than that over it
-        assert!(up[3] > -5.0, "{up:?}");
+        // there is no more room than that over it, and over its handle
+        let handle = lifted(pos2(MIDDLE + 16.0, LID.top() - 7.0), true, 1.0).y;
+        assert!(up[3].min(handle) > -3.0, "{up:?} {handle}");
         // and the cards are seen under it
         let (at, shades) = (pos2(70.0, 26.0), Shades::of(GREY));
         assert!(to_lid(turned(at + vec2(0.0, leaning(true, 0.0).1), AJAR)) > 0.0);

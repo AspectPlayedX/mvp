@@ -14,7 +14,7 @@ use recoder::{BlurConfig, Canceller, CutOptions, Part};
 
 use super::picked::clips;
 use super::sound::Heard;
-use super::files::{Answer, RESTORE_FIRST};
+use super::files::RESTORE_FIRST;
 use super::{files, Facts, Player};
 use crate::chosen::same_file;
 use crate::clock::{clock, length, Detail};

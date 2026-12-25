@@ -407,6 +407,11 @@ impl Browse {
         }
     }
 
+    /// The page of the bin has no field to type in, and a search nobody sees would be in the way of Backspace.
+    fn search(&mut self) {
+        (self.searching, self.fresh) = (!self.bin, !self.bin);
+    }
+
     /// Whether there was a search to end.
     pub fn end_search(&mut self) -> bool {
         self.typed.clear();
@@ -549,7 +554,7 @@ impl Player {
 
     /// Ctrl+F, or the button.
     pub(super) fn search(&mut self) {
-        (self.start.browse.searching, self.start.browse.fresh) = (true, true);
+        self.start.browse.search();
     }
 
     /// Backspace, the mouse's button for going back, and Ctrl+F.
@@ -722,6 +727,8 @@ mod tests {
         assert_eq!((shown.days[0] != shown.days[2], shown.newest.as_ref(), shown.dirs.len()), (true, None, 0));
         assert_eq!(browse.trail().last().map(|(_, name)| name.as_str()), Some(shell::BIN));
         assert_eq!(browse.parent(), Some(native_path("D:\\Clips")));
+        browse.search();
+        assert!(!browse.end_search(), "there is nothing to search in");
         assert_eq!(show(&mut browse, &["1.mp4"]).1, "Ace Bug");
         // one is back in its place, and another one is gone for good
         browse.renamed(&folder::bin().join("1.mp4"), &native_path("D:\\Clips\\Ace.mp4"));
