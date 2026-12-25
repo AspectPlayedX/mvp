@@ -13,9 +13,10 @@ if (-not $here -and (git -C $next tag --list $version)) { Write-Warning "$versio
 # where cargo builds, which may be told to do that elsewhere
 $target = [IO.Path]::Combine($next, $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }))
 $release = Join-Path $target 'release'
-# a program names the sources it was made from where it says what went wrong: not with the folders of whoever builds it
+# a program names the sources it was made from where it says what went wrong: not with the folders of whoever builds it. And Microsoft's
+# C library goes into it: Windows doesn't come with VCRUNTIME140.dll, and without that not even the setup program would start
 $flags = $env:CARGO_ENCODED_RUSTFLAGS
-$env:CARGO_ENCODED_RUSTFLAGS = @("$env:USERPROFILE=~", "$target=target", "$next=next" | ForEach-Object { "--remap-path-prefix=$_" }) -join [char]0x1f
+$env:CARGO_ENCODED_RUSTFLAGS = @(@("$env:USERPROFILE=~", "$target=target", "$next=next") | ForEach-Object { "--remap-path-prefix=$_" }; '-Ctarget-feature=+crt-static') -join [char]0x1f
 Push-Location $next
 try { cargo build --release -p player -p egl -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $flags }
 
@@ -24,6 +25,14 @@ $files += 'ffmpeg.exe', 'ffprobe.exe' | ForEach-Object { Get-Item -LiteralPath (
 # keep in step with $ffmpeg in install.ps1
 $files += Get-ChildItem -LiteralPath $Ffmpeg -File | Where-Object Name -Match '^(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll$'
 $files += 'install.ps1', 'licences.txt' | ForEach-Object { Get-Item -LiteralPath (Join-Path $PSScriptRoot $_) }
+
+# the one that licences.txt speaks of, from Electron 43.10.1: other programs on this PC have some of their own
+$angle = 'BE35BFEF1E527EC3FDA08F5C1FD8D88CDACFC5074C044742E7D70B5134581AF8'
+if ((Get-FileHash -LiteralPath (Join-Path $release 'libGLESv2.dll')).Hash -ne $angle) { throw 'libGLESv2.dll is not the one of Electron 43.10.1' }
+# whoever builds these has Microsoft's libraries, so nothing here would tell that somebody else lacks them
+foreach ($file in @($files.FullName -match '\.(exe|dll)$') + (Join-Path $release 'setup-stub.exe')) {
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file)) -match '(?i)\b(vcruntime|msvcp)\d+(_\d+)?\.dll') { throw "$file needs $($Matches[0])" }
+}
 
 # does ffmpeg start with nothing but these beside it? A newer one may need a DLL that isn't in the list
 # what is started from here inherits this: fail at once, without a message box that waits for somebody
