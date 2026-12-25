@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{Color32, ColorImage, Context};
 
 use crate::ffi::{self, Handle, RenderContext, RenderParam};
+use crate::mpv::get_string;
 
 /// The second mpv closes after this long without a question.
 const LINGER: Duration = Duration::from_secs(12);
@@ -309,7 +310,7 @@ struct Shot {
 enum End {
     /// mpv is where it was sent, and has a picture of that
     There,
-    /// it took too long, or nobody was there when its frame was: it is worth another try
+    /// it took too long: it is worth another try
     Late,
     /// there won't be any
     Nothing,
@@ -337,9 +338,7 @@ impl Answer {
             ffi::EVENT_COMMAND_REPLY if number == self.number && error < 0 => self.end = Some(End::Nothing),
             ffi::EVENT_COMMAND_REPLY if number == self.number => self.taken = true,
             _ if event == begins => self.begun |= self.taken,
-            // A frame may have come and gone. Of a file that was just opened mpv has it then, or `picture` finds that there is
-            // none. After a jump it could as well be the one before.
-            ffi::EVENT_PLAYBACK_RESTART if self.begun => self.end = Some(if self.new || self.opens { End::There } else { End::Late }),
+            ffi::EVENT_PLAYBACK_RESTART if self.begun => self.end = Some(End::There),
             // the end of the file before is announced too, ahead of the new one's start
             ffi::EVENT_END_FILE if self.begun => self.end = Some(End::Nothing),
             ffi::EVENT_SHUTDOWN => self.end = Some(End::Nothing),
@@ -472,8 +471,14 @@ impl Camera {
         } else {
             answer.hear(event.event_id, event.reply_userdata, event.error);
         }
+        let id = event.event_id;
         answer.new |= self.take_frame();
-        event.event_id
+        // Without a new one either nobody was there when it came, and mpv has it, or there is none from here to the end of the
+        // file, as where a recording broke off. Then mpv still has the one before, which may be of another file.
+        if answer.end == Some(End::There) && !answer.new && get_string(self.handle, "eof-reached").as_deref() == Some("yes") {
+            answer.end = Some(End::Nothing);
+        }
+        id
     }
 
     /// Take the next frame out of mpv's way: it waits for that, and says it is done only then. Nothing is drawn yet. Ahead of
@@ -500,7 +505,6 @@ impl Camera {
     /// before, and while a frame waits to be taken mpv doesn't answer.
     fn picture(&mut self, question: &Question) -> Option<Shot> {
         let number = |name| unsafe { ffi::get_f64(self.handle, name) };
-        // a file has these from its first frame on, so without them there was none
         let shape = number("dwidth")? / number("dheight")?;
         let (at, duration) = (number("time-pos").unwrap_or(question.at), number("duration").unwrap_or(0.0));
         let size = fit_shape(shape, question.fit);
@@ -624,8 +628,8 @@ mod tests {
     }
 
     /// What mpv says, each with the number of the question and how it went.
-    fn heard(opens: bool, new: bool, said: &[(c_int, u64, c_int)]) -> Option<End> {
-        let mut answer = Answer { number: 7, asked: Instant::now(), opens, taken: false, begun: false, new, end: None };
+    fn heard(opens: bool, said: &[(c_int, u64, c_int)]) -> Option<End> {
+        let mut answer = Answer { number: 7, asked: Instant::now(), opens, taken: false, begun: false, new: false, end: None };
         for (i, (event, number, error)) in said.iter().enumerate() {
             assert_eq!(answer.end, None, "already before the {i}th");
             answer.hear(*event, *number, *error);
@@ -640,19 +644,16 @@ mod tests {
         // the file before was given up on while it was being opened, and everything about it is still to come
         let before = [(REPLY, 6, 0), say(START), say(LOADED), say(SEEK), say(DONE), say(END), (REPLY, 6, -1)];
         let with = |more: &[(c_int, u64, c_int)]| [&before[..], more].concat();
-        assert_eq!(heard(true, true, &before), None);
-        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(DONE), say(END)])), None, "it is still about the one before");
-        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(END), say(START), say(LOADED), say(SEEK)])), None);
-        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(END), say(START), say(LOADED), say(SEEK), say(DONE)])), Some(End::There));
+        assert_eq!(heard(true, &before), None);
+        assert_eq!(heard(true, &with(&[(REPLY, 7, 0), say(DONE), say(END)])), None, "it is still about the one before");
+        assert_eq!(heard(true, &with(&[(REPLY, 7, 0), say(END), say(START), say(LOADED), say(SEEK)])), None);
+        assert_eq!(heard(true, &with(&[(REPLY, 7, 0), say(END), say(START), say(LOADED), say(SEEK), say(DONE)])), Some(End::There));
         // one that can't be opened, and one that mpv won't even try
-        assert_eq!(heard(true, true, &with(&[(REPLY, 7, 0), say(START), say(END)])), Some(End::Nothing));
-        assert_eq!(heard(true, true, &with(&[(REPLY, 7, -1)])), Some(End::Nothing));
+        assert_eq!(heard(true, &with(&[(REPLY, 7, 0), say(START), say(END)])), Some(End::Nothing));
+        assert_eq!(heard(true, &with(&[(REPLY, 7, -1)])), Some(End::Nothing));
         // a jump, while the one before it is still under way
-        assert_eq!(heard(false, true, &[(REPLY, 6, 0), say(SEEK), say(DONE), (REPLY, 7, 0), say(DONE)]), None);
-        assert_eq!(heard(false, true, &[(REPLY, 6, 0), say(SEEK), (REPLY, 7, 0), say(DONE), say(SEEK), say(DONE)]), Some(End::There));
-        // nobody took the frame in time, if there was one
-        assert_eq!(heard(false, false, &[(REPLY, 7, 0), say(SEEK), say(DONE)]), Some(End::Late));
-        assert_eq!(heard(true, false, &[(REPLY, 7, 0), say(START), say(DONE)]), Some(End::There));
+        assert_eq!(heard(false, &[(REPLY, 6, 0), say(SEEK), say(DONE), (REPLY, 7, 0), say(DONE)]), None);
+        assert_eq!(heard(false, &[(REPLY, 6, 0), say(SEEK), (REPLY, 7, 0), say(DONE), say(SEEK), say(DONE)]), Some(End::There));
     }
 
     /// Clips that can be told apart, gone again at the end.
@@ -683,6 +684,13 @@ mod tests {
             }
             ffmpeg.args(["-filter_complex", &format!("concat=n={}", colours.len()), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "300"]);
             assert!(ffmpeg.arg(&file).status().unwrap().success());
+            file
+        }
+
+        /// Whatever else ffmpeg can make.
+        fn write(&self, options: &[&str], name: &str) -> PathBuf {
+            let file = self.folder.join(name);
+            assert!(std::process::Command::new(&self.ffmpeg).args(["-v", "error"]).args(options).arg(&file).status().unwrap().success());
             file
         }
     }
@@ -744,6 +752,13 @@ mod tests {
             assert_eq!(told(camera.shoot(&ask(&blue), false, false)), is_blue);
         }
         assert_eq!((told(camera.shoot(&ask(&broken), false, false)), camera.late), (None, false));
+        // and one that opens, but has nothing to show from there to its end: mpv finds no keyframe in it that late
+        let over = clips.write(&["-i", lime.to_str().unwrap(), "-c", "copy"], "over.ts");
+        for exact in [false, true] {
+            assert_eq!(told(camera.shoot(&ask(&red), false, false)), is_red);
+            assert_eq!((told(camera.shoot(&ask(&over), exact, false)), camera.late), (None, false), "exact: {exact}");
+        }
+        assert_eq!(told(camera.shoot(&Question { at: 0.0, ..ask(&over) }, false, false)), is_lime);
 
         // given up on at any moment, from the very first to the one where it is there after all
         for part in 0..40 {
@@ -766,7 +781,15 @@ mod tests {
         let began = Instant::now();
         assert_eq!(told(camera.shoot(&ask(2.5), true, true)), is_blue);
         let usual = began.elapsed();
-        // nobody listens to where the first jump gets to, or takes its frame
+        // the PC is so busy that nobody takes its frame in time
+        let mut answer = camera.ask(&ask(1.5), true, true);
+        while answer.end.is_none() {
+            if camera.attend(&mut answer) == ffi::EVENT_SEEK {
+                thread::sleep(AWAY);
+            }
+        }
+        assert_eq!(told(camera.picture(&ask(1.5))), is_lime, "after an absence");
+        // nobody listens to where the first jump gets to, either
         camera.ask(&ask(1.5), true, true);
         thread::sleep(AWAY);
         assert_eq!(told(camera.shoot(&ask(0.5), true, true)), is_red);

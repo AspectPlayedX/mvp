@@ -1241,7 +1241,7 @@ fn tracks(handle: *mut Handle) -> Vec<Track> {
         .collect()
 }
 
-fn get_string(handle: *mut Handle, name: &str) -> Option<String> {
+pub fn get_string(handle: *mut Handle, name: &str) -> Option<String> {
     let mut v: *mut c_char = ptr::null_mut();
     let r = unsafe { ffi::mpv_get_property(handle, cstr(name).as_ptr(), ffi::FORMAT_STRING, (&raw mut v).cast()) };
     if r < 0 || v.is_null() {
