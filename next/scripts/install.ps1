@@ -45,12 +45,36 @@ function Write-RegValue([string]$Key, [string]$Name, $Value, [string]$Type = 'St
     New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
 }
 
-# A running player keeps its files from being overwritten, but not from being renamed. The new file is complete before the old
-# one steps aside.
-function Install-File([string]$From, [string]$To) {
-    Copy-Item -LiteralPath $From -Destination "$To.new" -Force
-    if (Test-Path -LiteralPath $To) { Move-Item -LiteralPath $To -Destination "$To.$([DateTime]::Now.Ticks).old" }
-    Move-Item -LiteralPath "$To.new" -Destination $To
+# A running player keeps its files from being overwritten, but not from being renamed. The new ones are all complete beside the old ones
+# before the first of those steps aside, and if one can't, everything goes back to where it was: there is always a whole player here.
+function Install-Files([string[]]$Files) {
+    $aside = "$([DateTime]::Now.Ticks).old"
+    $moved = New-Object Collections.Stack
+    try {
+        foreach ($file in $Files) { Copy-Item -LiteralPath $file -Destination (Join-Path $dest "$(Split-Path $file -Leaf).new") -Force }
+        $rename = { param($from, $to) Move-Item -LiteralPath $from -Destination $to; $moved.Push(@($from, $to)) }
+        foreach ($file in $Files) {
+            $to = Join-Path $dest (Split-Path $file -Leaf)
+            if (Test-Path -LiteralPath $to) { & $rename $to "$to.$aside" }
+            & $rename "$to.new" $to
+        }
+    } catch {
+        $why = $_
+        while ($moved.Count) { $from, $to = $moved.Pop(); Move-Item -LiteralPath $to -Destination $from -ErrorAction SilentlyContinue }
+        foreach ($file in $Files) { Remove-Item -LiteralPath (Join-Path $dest "$(Split-Path $file -Leaf).new") -Force -ErrorAction SilentlyContinue }
+        # Windows' own words for these are long, and in its language
+        switch ($why.Exception.HResult) {
+            0x80070005 { throw 'No Access' }
+            0x80070020 { throw 'A File Is In Use' }
+            { $_ -in 0x80070027, 0x80070070 } { throw 'Disk Full' }
+        }
+        throw $why
+    }
+}
+
+# What was put aside, and copies that never got their name. Those of a player that is still running go next time.
+function Remove-Leftovers {
+    Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match "^($ours|install\.ps1)(\.\d+\.old|\.new)$" | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 # Explorer keeps its own list of what opens what. Telling it takes a compiler, which can't work where the name of the user has letters
@@ -104,11 +128,12 @@ if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | W
 if (Test-Path -LiteralPath $oldOnDesktop) { $Desktop = $true }
 $files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$" | Where-Object { -not $PlayerOnly -or $_.Name -notmatch "^$ffmpeg$" }
 if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
-foreach ($file in $files) { Install-File $file.FullName (Join-Path $dest $file.Name) }
-Install-File $PSCommandPath $script
+# they take up as much as the player
+Remove-Leftovers
+# the player itself comes last: its version says whether all of it has been done
+Install-Files (@($files | Where-Object Name -NE 'mvp.exe' | ForEach-Object FullName) + $PSCommandPath + (Join-Path $Source 'mvp.exe'))
 if ($PlayerOnly) { Get-ChildItem -LiteralPath $dest -File | Where-Object Name -Match "^$ffmpeg(\.\d+\.old|\.new)?$" | Remove-Item -Force }
-# those of a player that is still running go next time
-Get-ChildItem -LiteralPath $dest -File -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+Remove-Leftovers
 
 $open = '"' + $exe + '" "%1"'
 Write-RegValue "$classes\$progId" '(default)' 'Video File'

@@ -321,7 +321,7 @@ impl super::Player {
             Some("volume") => self.show_volume_of_tracks(),
             Some("look") => self.show_look(),
             Some("uploads") => self.panel = Some(super::dialogs::Panel::Uploads),
-            Some("settings") => self.panel = Some(super::dialogs::Panel::Settings),
+            Some("settings") => self.show_settings(ctx),
             Some("features") => self.panel = Some(super::dialogs::Panel::Features),
             _ => {}
         }

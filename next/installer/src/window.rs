@@ -274,9 +274,15 @@ fn is_same(a: &Path, b: &Path) -> bool {
 
 /// A player that runs would write its settings over the new ones, and keeps its files from being removed.
 fn expect_closed() -> Result<(), String> {
+    if runs_from(&folder()) { Err(format!("{NAME} Is Open. Close It First")) } else { Ok(()) }
+}
+
+/// One that was updated while it was open still runs, from the file that was put aside for the new one.
+fn runs_from(folder: &Path) -> bool {
+    let is_player = |name: &str| name == PLAYER || name.strip_prefix(PLAYER).is_some_and(|rest| rest.ends_with(".old"));
+    let players = fs::read_dir(folder).into_iter().flatten().flatten().filter(|file| file.file_name().to_str().is_some_and(|name| is_player(&name.to_lowercase())));
     // a program that runs can't be written to
-    let open = fs::OpenOptions::new().write(true).open(folder().join(PLAYER)).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION));
-    if open { Err(format!("{NAME} Is Open. Close It First")) } else { Ok(()) }
+    players.map(|file| fs::OpenOptions::new().write(true).open(file.path())).any(|tried| tried.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION)))
 }
 
 fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<(), String> {
@@ -294,16 +300,36 @@ pub fn update() -> Result<(), String> {
     put_in_place(false, chosen_in_settings(), |_| {})
 }
 
+/// Where the files are unpacked: this and a number, in the folder for temporary files.
+const STAGING: &str = "mvp-setup-";
+
+/// What one that was cut off has left there. Whoever calls this is alone, so none of it is in use.
+fn clear_staging(dir: &Path) {
+    let is_ours = |name: &str| name.strip_prefix(STAGING).is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(is_ours) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// In few words, where Windows has many.
+fn why(error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::StorageFull { "Disk Full".into() } else { error.to_string() }
+}
+
 fn put_in_place(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<(), String> {
     let mut pack = std::env::current_exe().and_then(|me| Pack::open(&me)).map_err(|e| e.to_string())?;
-    let staging = std::env::temp_dir().join(format!("mvp-setup-{}", std::process::id()));
+    let dir = std::env::temp_dir();
+    clear_staging(&dir);
+    let staging = dir.join(format!("{STAGING}{}", std::process::id()));
     let unpacked = (|| -> io::Result<()> {
         fs::create_dir_all(&staging)?;
         let whole = pack.size().max(1) as f32;
         pack.unpack(&staging, |done| progress(done as f32 / whole * UNPACKED))?;
         fs::write(staging.join(UNINSTALL), pack.program()?)
     })();
-    let done = unpacked.map_err(|e| e.to_string()).and_then(|()| {
+    let done = unpacked.map_err(|e| why(&e)).and_then(|()| {
         // -Update: the page for the default player is opened by a button here
         let source = staging.to_string_lossy();
         let mut arguments = vec!["-Source", &source, "-Update"];
@@ -1117,6 +1143,80 @@ mod tests {
         assert_eq!((why, fs::read_to_string(dir.join("told")).unwrap().as_str()), (missing.chars().take(150).collect(), &*source));
         fs::remove_dir_all(&dir).unwrap();
         assert!(script(&file, &[]).is_err());
+    }
+
+    /// Every file in a folder with what is in it.
+    fn all_in(dir: &Path) -> Vec<(String, String)> {
+        let mut all: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|file| (file.file_name().to_string_lossy().into_owned(), fs::read_to_string(file.path()).unwrap_or_default())).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn all_files_are_exchanged_or_none() {
+        let dir = std::env::temp_dir().join(format!("mvp-exchange-{}", std::process::id()));
+        let there = dir.join("there");
+        fs::create_dir_all(&there).unwrap();
+        // that part of the real one, for a folder of the test's own
+        let real = include_str!("../../scripts/install.ps1");
+        let part = |from: &str, to: &str| real[real.find(from).unwrap()..].split_once(to).unwrap().0.to_owned();
+        let parts = [part("$ErrorActionPreference", "$name ="), part("$ffmpeg = ", "$classes ="), part("function Install-Files", "# Explorer keeps")].concat();
+        let files = ["avcodec-62.dll", "libmpv-2.dll", "swscale-9.dll", "mvp.exe"];
+        let list = files.map(|name| format!("(Join-Path $Source '{name}')")).join(", ");
+        let file = dir.join(SCRIPT);
+        fs::write(&file, format!("param([string]$Source)\n$dest = Join-Path $Source 'there'\n{parts}\nRemove-Leftovers\nInstall-Files @({list})\nRemove-Leftovers\n")).unwrap();
+        files.iter().for_each(|name| fs::write(dir.join(name), "new").unwrap());
+        let before = [("libmpv-2.dll", "old"), ("mine.old", "mine"), ("mvp.exe", "old"), ("swscale-9.dll", "old")];
+        before.iter().for_each(|(name, text)| fs::write(there.join(name), text).unwrap());
+        let before = all_in(&there);
+        // what was left the last time doesn't matter
+        fs::write(there.join("mvp.exe.639021234567890123.old"), "older").unwrap();
+        fs::write(there.join("libmpv-2.dll.new"), "half").unwrap();
+
+        // the third can't be moved, as some program that looks at it is in the way
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(there.join("swscale-9.dll")).unwrap();
+        assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Err("A File Is In Use".into()));
+        drop(held);
+        assert_eq!(all_in(&there), before);
+        // one of them is missing
+        fs::rename(dir.join("mvp.exe"), dir.join("away")).unwrap();
+        assert!(script(&file, &["-Source", &dir.to_string_lossy()]).is_err());
+        fs::rename(dir.join("away"), dir.join("mvp.exe")).unwrap();
+        assert_eq!(all_in(&there), before);
+        assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Ok(()));
+        let after = [("avcodec-62.dll", "new"), ("libmpv-2.dll", "new"), ("mine.old", "mine"), ("mvp.exe", "new"), ("swscale-9.dll", "new")];
+        assert_eq!(all_in(&there), after.map(|(name, text)| (name.to_owned(), text.to_owned())));
+
+        // over a program that runs, which goes on under another name
+        fs::copy(r"C:\Windows\System32\PING.EXE", there.join(PLAYER)).unwrap();
+        let mut running = Command::new(there.join(PLAYER)).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap();
+        assert!(runs_from(&there));
+        assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Ok(()));
+        let aside = |all: Vec<(String, String)>| all.into_iter().filter(|(name, _)| name.starts_with("mvp.exe.")).count();
+        assert_eq!((fs::read_to_string(there.join(PLAYER)).unwrap().as_str(), aside(all_in(&there)), runs_from(&there)), ("new", 1, true));
+        running.kill().unwrap();
+        running.wait().unwrap();
+        let since = std::time::Instant::now();
+        while runs_from(&there) && since.elapsed() < std::time::Duration::from_secs(10) {
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!runs_from(&there));
+        assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Ok(()));
+        assert_eq!(aside(all_in(&there)), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_our_own_leftovers_go() {
+        let dir = std::env::temp_dir().join(format!("mvp-leftovers-{}", std::process::id()));
+        for name in ["mvp-setup-123", "mvp-setup-mine", "mvp-setup-", "other"] {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("file"), "x").unwrap();
+        }
+        fs::write(dir.join("mvp-setup-7"), "a file").unwrap();
+        clear_staging(&dir);
+        assert_eq!(all_in(&dir).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["mvp-setup-", "mvp-setup-7", "mvp-setup-mine", "other"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

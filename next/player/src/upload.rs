@@ -3,15 +3,17 @@
 //! Also what is remembered of an upload, so its link can be copied again or taken down later.
 
 use std::fs::File;
-use std::io::{self, Cursor, ErrorKind, Read};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use recoder::Canceller;
+use sha2::{Digest, Sha256};
 use ureq::tls::{TlsConfig, TlsProvider};
-use ureq::{Agent, Error, SendBody, Timeout};
+use ureq::typestate::WithoutBody;
+use ureq::{Agent, Error, RequestBuilder, SendBody, Timeout};
 
 const CATBOX_API: &str = "https://catbox.moe/user/api.php";
 const LITTERBOX_API: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
@@ -250,7 +252,8 @@ fn read(response: &mut Response) -> (u16, String) {
 
 /// The text at an address, up to so many bytes of it. Blocks, but no longer than `patience`.
 pub fn get(url: &str, host: &str, patience: Duration, most: u64) -> Result<String, String> {
-    let mut response = agent(Some(patience)).get(url).call().map_err(|e| reason(&e, host))?;
+    let request = agent(Some(patience)).get(url).config().https_only(is_public(url)).build();
+    let mut response = request.call().map_err(|e| reason(&e, host))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("{host} Error {status}"));
@@ -258,19 +261,77 @@ pub fn get(url: &str, host: &str, patience: Duration, most: u64) -> Result<Strin
     response.body_mut().with_config().limit(most).read_to_string().map_err(|e| reason(&e, host))
 }
 
-/// The file at an address. However long it takes, as long as something comes.
-pub fn fetch(url: &str, host: &str, to: &Path) -> Result<(), String> {
-    let patience = Some(Duration::from_secs(30));
-    let request = agent(None).get(url).config().timeout_recv_body(None).timeout_per_read(patience).build();
+/// Where a test has its own host: on this computer.
+#[cfg(any(test, feature = "robot"))]
+pub const STAND_IN: &str = "http://127.0.0.1:";
+
+/// What comes from anywhere else has to come by HTTPS, and so does whatever it leads to.
+fn is_public(url: &str) -> bool {
+    #[cfg(any(test, feature = "robot"))]
+    if url.starts_with(STAND_IN) {
+        return false;
+    }
+    !url.is_empty()
+}
+
+const BROKE_OFF: &str = "Download Broke Off";
+
+/// Some of a download, and how much of it that makes if this is known.
+type Piece = (Vec<u8>, Option<f32>);
+
+/// Passes on what comes, until nobody takes it any more.
+fn receive(request: RequestBuilder<WithoutBody>, host: &str, pass_on: impl Fn(Piece) -> bool) -> Result<(), String> {
     let mut response = request.call().map_err(|e| reason(&e, host))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("{host} Error {status}"));
     }
     let size = response.body().content_length();
-    let mut file = File::create(to).map_err(|_| "Can't Save Download")?;
-    let got = io::copy(&mut response.body_mut().as_reader(), &mut file).map_err(|_| "Download Broke Off")?;
-    if size.is_some_and(|size| size != got) { Err("Download Broke Off".into()) } else { Ok(()) }
+    let (mut body, mut got) = (response.body_mut().as_reader(), 0);
+    loop {
+        let mut some = vec![0; 1 << 16];
+        let read = body.read(&mut some).map_err(|_| BROKE_OFF)?;
+        some.truncate(read);
+        got += read as u64;
+        if read == 0 {
+            return if size.is_some_and(|size| size != got) { Err(BROKE_OFF.into()) } else { Ok(()) };
+        }
+        if !pass_on((some, size.map(|size| (got as f64 / size.max(1) as f64).min(1.0) as f32))) {
+            return Ok(());
+        }
+    }
+}
+
+fn unsaved(error: io::Error) -> &'static str {
+    if error.kind() == ErrorKind::StorageFull { "Disk Full" } else { "Can't Save Download" }
+}
+
+/// Saves the file at an address, however long it takes, as long as something comes. `on_fraction` follows the bytes. Returns its
+/// SHA-256 in hexadecimal. The error is a few words for the screen, "Cancelled" when cancelled, which takes effect at once.
+pub fn fetch(url: &str, host: &'static str, to: &Path, cancel: &Canceller, on_fraction: &mut dyn FnMut(f32)) -> Result<String, String> {
+    let agent = agent(None);
+    let patience = Some(Duration::from_secs(30));
+    let request = agent.get(url).config().https_only(is_public(url)).timeout_recv_body(None).timeout_per_read(patience).build();
+    // Not every system lets go of a read whose connection is cut. As in an upload, that goes on without us then, on its own thread
+    let _cut = cancel.on_cancel(move || agent.clone().shutdown());
+    let (tx, pieces) = sync_channel(16);
+    thread::spawn(move || {
+        let end = receive(request, host, |piece| tx.send(Ok(Some(piece))).is_ok());
+        let _ = tx.send(end.map(|()| None));
+    });
+    let (mut file, mut sum) = (File::create(to).map_err(unsaved)?, Sha256::new());
+    loop {
+        let piece = match pieces.recv_timeout(Duration::from_millis(50)) {
+            _ if cancel.is_cancelled() => return Err("Cancelled".into()),
+            Ok(piece) => piece?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(BROKE_OFF.into()),
+        };
+        let Some((some, share)) = piece else { return Ok(sum.finalize().iter().map(|byte| format!("{byte:02x}")).collect()) };
+        file.write_all(&some).map_err(unsaved)?;
+        sum.update(&some);
+        share.into_iter().for_each(&mut *on_fraction);
+    }
 }
 
 /// "Catbox: No files given", or just the number where the answer is a whole page.
@@ -380,9 +441,8 @@ pub fn parse_history(text: &str) -> Vec<Shared> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
     use std::sync::mpsc::Receiver;
@@ -445,6 +505,97 @@ mod tests {
 
     fn send(api: &str, clip: &Clip, cancel: &Canceller, on_fraction: &mut dyn FnMut(f64)) -> Result<String, String> {
         upload_to(api, &[("reqtype", "fileupload")], &clip.0, Host::Catbox, cancel, on_fraction)
+    }
+
+    /// A host for downloads, which gives everybody who calls the next of `answers`. Returns the address of a file there.
+    pub fn serve(answers: Vec<(&'static str, Vec<u8>)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/file", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (status, bytes) in answers {
+                let mut stream = asked(&listener);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).and_then(|()| stream.write_all(&bytes));
+            }
+        });
+        link
+    }
+
+    /// One that sends `some` and nothing more, and doesn't care whether it is hung up on.
+    pub fn stall(some: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/file", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let mut stream = asked(&listener);
+            let _ = stream.write_all(some);
+            thread::sleep(Duration::from_secs(60));
+        });
+        link
+    }
+
+    fn asked(listener: &TcpListener) -> TcpStream {
+        let mut stream = listener.accept().unwrap().0;
+        let (mut head, mut byte) = (Vec::new(), [0]);
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n > 0) {
+            head.push(byte[0]);
+        }
+        stream
+    }
+
+    /// Sent by a host that breaks off or stalls: 2 bytes of 1000.
+    pub const HALF: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nab";
+
+    #[test]
+    fn a_download_is_saved_and_its_sum_told() {
+        let to = Clip::new("fetch", b"");
+        let get = |link: &str| fetch(link, "GitHub", &to.0, &Canceller::default(), &mut |_| {});
+        // the example of the standard, and one that comes in many pieces
+        assert_eq!(get(&serve(vec![("200 OK", b"abc".into())])).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(std::fs::read(&to.0).unwrap(), b"abc");
+        let mut shares = Vec::new();
+        let sum = fetch(&serve(vec![("200 OK", vec![b'a'; 1_000_000])]), "GitHub", &to.0, &Canceller::default(), &mut |share| shares.push(share));
+        assert_eq!(sum.unwrap(), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        assert!(shares.len() > 10 && shares.is_sorted() && shares.last() == Some(&1.0), "{shares:?}");
+        assert_eq!(std::fs::metadata(&to.0).unwrap().len(), 1_000_000);
+
+        assert_eq!(get(&serve(vec![("404 Not Found", b"Not Found".into())])), Err("GitHub Error 404".into()));
+        let (link, server) = host(|mut stream| {
+            stream.read_exact(&mut [0; 50]).unwrap();
+            stream.write_all(HALF).unwrap();
+        });
+        assert_eq!(get(&link), Err("Download Broke Off".into()));
+        server.join().unwrap();
+        let folder = to.0.with_file_name("gone").join("file");
+        assert_eq!(fetch(&serve(vec![("200 OK", b"abc".into())]), "GitHub", &folder, &Canceller::default(), &mut |_| {}), Err("Can't Save Download".into()));
+        assert_eq!(unsaved(io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 })), "Disk Full");
+    }
+
+    #[test]
+    fn a_download_comes_by_https_or_not_at_all() {
+        let to = Clip::new("open", b"");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://localhost:{}/file", listener.local_addr().unwrap().port());
+        assert!(fetch(&link, "GitHub", &to.0, &Canceller::default(), &mut |_| {}).is_err());
+        assert!(get(&link, "GitHub", Duration::from_secs(5), 10).is_err());
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "it was asked all the same");
+    }
+
+    #[test]
+    fn a_cancelled_download_does_not_wait() {
+        let to = Clip::new("stalled", b"");
+        for link in [stall(b""), stall(HALF)] {
+            let cancel = Canceller::default();
+            let download = {
+                let (cancel, to) = (cancel.clone(), to.0.clone());
+                thread::spawn(move || (fetch(&link, "GitHub", &to, &cancel, &mut |_| {}), Instant::now()))
+            };
+            thread::sleep(Duration::from_millis(400));
+            let since = Instant::now();
+            cancel.cancel();
+            let (result, over) = download.join().unwrap();
+            assert_eq!(result, Err("Cancelled".into()));
+            assert!(over - since < AT_ONCE, "{:?}", over - since);
+        }
     }
 
     #[test]

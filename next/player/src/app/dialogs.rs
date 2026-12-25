@@ -544,6 +544,11 @@ impl Player {
         self.show_about(ctx, Panel::Export(form, path.clone()), &path);
     }
 
+    pub(super) fn show_settings(&mut self, ctx: &Context) {
+        self.updates.look(ctx);
+        self.panel = Some(Panel::Settings);
+    }
+
     /// The dark layer between a dialog and the picture. One for all dialogs, so it stays when one follows another.
     pub(super) fn dim(&mut self, ui: &mut Ui, f: &Facts) {
         // while its size, its light or the colour of its folders is being changed the start screen is there to be looked at
@@ -634,6 +639,10 @@ impl Player {
             if closed && form.is_on_its_way() {
                 self.set_levels(file, form.levels());
             }
+        }
+        if closed && matches!(panel, Panel::Leaving) && !self.leaving {
+            // closed with Escape as well: it stays open, and doesn't start again once it is closed some other time
+            self.next = None;
         }
         // an answer may have opened the next one already
         if !closed && self.panel.is_none() {
@@ -844,7 +853,7 @@ impl Player {
                 let looks = |s: &crate::settings::Settings| (s.start_size, s.large_latest, s.folder_size, s.folder_color, s.transparency);
                 let start = looks(&self.settings);
                 let plain = self.native.preferences().high_contrast;
-                let chosen = panels::settings(ui, &mut self.settings, missing, plain);
+                let chosen = panels::settings(ui, &mut self.settings, missing, plain, self.updates.stage().as_ref());
                 if (self.settings.menu_size, self.settings.menu_follows, self.settings.menu_icons) != menu {
                     (self.sampled, self.sized) = (ui.input(|i| i.time) + SAMPLED, 0.0);
                     ctx.request_repaint();
@@ -861,6 +870,12 @@ impl Player {
                     Some(SettingsAction::Shortcuts) => *panel = Panel::Shortcuts,
                     Some(SettingsAction::Features) => *panel = Panel::Features,
                     Some(SettingsAction::Folder) => self.pick_clip_folder(ctx),
+                    Some(SettingsAction::Update) => {
+                        self.next = self.updates.go_on(ctx);
+                        if self.next.is_some() {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                    }
                     // a player under test keeps to its own window
                     Some(SettingsAction::Default) if cfg!(all(windows, feature = "robot")) => self.tell("Opened"),
                     #[cfg(windows)]
@@ -871,7 +886,7 @@ impl Player {
                 }
                 return false;
             }
-            Panel::Features => return panels::features(ui, &mut self.settings.features, &mut self.settings.updates),
+            Panel::Features => return panels::features(ui, &mut self.settings.features),
             Panel::Shortcuts => return panels::shortcuts(ui, self.settings.features),
             Panel::Rename(form, file) => match panels::rename(ui, form) {
                 None => return false,
@@ -893,8 +908,6 @@ impl Player {
                 if close {
                     self.leaving = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
-                } else {
-                    self.next = None;
                 }
             }
         }

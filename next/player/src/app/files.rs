@@ -19,7 +19,6 @@ use crate::folder::{dir_name, Entry};
 use crate::library::rebased;
 use crate::shell::{self, Trashed, BIN, NOT_RECYCLED};
 use crate::theme::{self, T1, T2};
-use crate::update::Update;
 use crate::{folder, motion, mpv, upload};
 
 /// What Windows' own dialog was opened for.
@@ -52,8 +51,6 @@ pub enum Answer {
     /// the player was to be the one that videos open with
     #[cfg(not(windows))]
     Default(Result<(), String>),
-    /// a newer version is in the place of this one: what to start, or why not
-    Updated(Update, Result<PathBuf, String>),
     /// an upload was deleted from its host
     Unshared(String, Result<(), String>),
 }
@@ -361,8 +358,6 @@ impl Player {
             Answer::Default(Ok(())) => self.tell("Default For Videos"),
             #[cfg(not(windows))]
             Answer::Default(Err(why)) => self.regret("Not Set As Default", &why),
-            Answer::Updated(update, Ok(player)) => self.offer(format!("MVP {} Is Installed", update.version), vec![("Restart", Do::Restart(player))]),
-            Answer::Updated(update, Err(why)) => self.offer(format!("Update Failed: {why}"), vec![("Try Again", Do::Update(update))]),
             Answer::Unshared(url, Ok(())) => {
                 self.forget_upload(&url);
                 self.tell("Deleted From Catbox");
@@ -417,7 +412,7 @@ impl Player {
 
     pub(super) fn dropped(&mut self, ctx: &Context, files: Vec<PathBuf>) {
         let Some(path) = chief(&files).cloned() else { return };
-        self.panel = None;
+        (self.panel, self.next) = (None, None);
         match self.kind_of(&path) {
             Dropped::Clip => {
                 // a film together with its subtitles

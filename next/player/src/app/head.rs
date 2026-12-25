@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{pos2, vec2, Align2, FocusDirection, FontId, Id, Key, Popup, Rect, Response, Role, Sense, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo};
 
-use super::dialogs::Panel;
 use super::pull::welcome;
 use super::shelf::margin;
 use super::{Facts, Player};
@@ -207,7 +206,7 @@ impl Player {
         let button = theme::tip(theme::icon_button(ui, place, Id::unique("open-settings"), "Settings", icons::menu::settings), "Settings", "");
         self.start.handles.push((place, Some(button.id)));
         if button.clicked() {
-            self.panel = Some(Panel::Settings);
+            self.show_settings(ui.ctx());
         }
     }
 

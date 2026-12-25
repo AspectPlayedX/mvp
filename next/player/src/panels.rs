@@ -23,9 +23,10 @@ use crate::features::{Feature, Features, TOOLS};
 use crate::library::rebased;
 use crate::settings::{Settings, FIT_MB, FOLDER_SIZES, MENU_SIZES, START_SIZES, TRANSPARENCIES};
 use crate::theme::{self, Fill, ERROR, MARKER, T1, T2, T3, WARN};
+use crate::update::Stage;
 use crate::upload::{Expiry, Host, Shared};
 use crate::work::{file_name, EncoderInfo};
-use crate::{folder, folder_art, icons, input, shell};
+use crate::{folder, folder_art, icons, input, motion, shell};
 
 mod blur;
 mod controls;
@@ -280,11 +281,19 @@ enum Pressed {
 /// Lays out a dialog. `second` is the line under the title: a name, which gives way where there isn't room for all of it,
 /// what comes after it, and the colour. `rows` draws the controls and then says what the foot is, which may depend on them.
 fn page(ui: &mut Ui, title: &str, second: Option<(&str, &str, Color32)>, rows: impl FnOnce(&mut Ui) -> Foot) -> Option<Pressed> {
-    page_with(ui, title, second, &mut (), |ui, ()| rows(ui), None::<fn(&mut Ui, &mut ())>)
+    page_with(ui, title, second, &mut (), |ui, ()| rows(ui), None::<fn(&mut Ui, &mut ())>, no_corner)
+}
+
+fn no_corner(_: &mut Ui, _: Id, _: Pos2) {}
+
+/// Where the settings, if they are open, have a button beside their title.
+pub fn beside_title(ctx: &Context) -> Option<Rect> {
+    ctx.read_response(Id::unique(("dialog", SETTINGS)).with("corner")).map(|button| button.rect)
 }
 
 /// The same, with a `side` that stays put while the rows scroll, as high as everything over the foot. It is only there in
-/// a dialog of `Width::Broad` that has room for it: `has_side` tells.
+/// a dialog of `Width::Broad` that has room for it: `has_side` tells. `corner` draws what is at the far end of the title's line,
+/// given its id and where that end is.
 fn page_with<S>(
     ui: &mut Ui,
     title: &str,
@@ -292,6 +301,7 @@ fn page_with<S>(
     state: &mut S,
     rows: impl FnOnce(&mut Ui, &mut S) -> Foot,
     side: Option<impl FnOnce(&mut Ui, &mut S)>,
+    corner: impl FnOnce(&mut Ui, Id, Pos2),
 ) -> Option<Pressed> {
     let id = Id::unique(("dialog", title));
     let up_for = up_for(ui.ctx(), id);
@@ -311,6 +321,7 @@ fn page_with<S>(
             (None, true) => 30.0,
         };
         ui.painter().text(at + vec2(0.0, 8.7), Align2::LEFT_CENTER, title, theme::heading(), T1);
+        corner(ui, id.with("corner"), at + vec2(room.x, 9.0));
         // read out in this place, though what it says is only known when the rows are
         let beside_them = side.is_some() && has_side(ui);
         let wide = if beside_them { rows_width(room.x) } else { room.x };
@@ -443,7 +454,7 @@ fn keep_in_view(ui: &mut Ui, id: Id, page: f32, aside_is_outside: bool) {
         ui.scroll_with_delta(vec2(0.0, -turns * page));
     }
     let among = |f: Id, buttons: &[Pressed]| buttons.iter().any(|b| id.with(*b as u8) == f);
-    let outside = |f: Id| among(f, &[Pressed::More, Pressed::Quiet, Pressed::Bright]) || aside_is_outside && among(f, &[Pressed::Aside, Pressed::Second, Pressed::Third]);
+    let outside = |f: Id| f == id.with("corner") || among(f, &[Pressed::More, Pressed::Quiet, Pressed::Bright]) || aside_is_outside && among(f, &[Pressed::Aside, Pressed::Second, Pressed::Third]);
     follow_focus(ui, id, outside);
 }
 
@@ -1995,15 +2006,21 @@ pub enum SettingsAction {
     Default,
     /// ask for a folder and put it in `settings.export_folder`
     Folder,
+    /// whatever comes next for the newer version
+    Update,
 }
 
+const SETTINGS: &str = "Settings";
+
 /// What has no dialog of its own to be set in; the rest is remembered where it is used.
-/// `plain`: whoever sits here needs so much contrast that there is no glass, whatever is chosen.
-pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool) -> Option<SettingsAction> {
+/// `plain`: whoever sits here needs so much contrast that there is no glass, whatever is chosen. `update`: a newer version, if there
+/// is one, beside the title, where it moves nothing when it turns up.
+pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool, update: Option<&Stage>) -> Option<SettingsAction> {
     const COLUMN: f32 = 148.0;
-    let mut action = None;
+    let (mut action, mut wanted) = (None, false);
+    let corner = |ui: &mut Ui, id: Id, end: Pos2| wanted = update_button(ui, id, end, update);
     let warning = ffmpeg_missing.then_some(("FFmpeg Not Found", "", WARN));
-    let pressed = page(ui, "Settings", warning, |ui| {
+    let rows = |ui: &mut Ui, (): &mut ()| {
         // more rows than elsewhere: closer together they all fit into the usual window, and with the warning still closer
         let (gap, between, tick) = match stacked(ui, COLUMN) {
             true => (GAP, 0.0, 24.0),
@@ -2073,7 +2090,11 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool
         ui.add_space(between);
         ticks(ui, "Interface", [Some((&mut s.recent, "Recent Clips")), Some((&mut s.movable_dialogs, "Movable Dialogs"))]);
         Foot::close(Aside::Buttons(&["Shortcuts", "Features", DEFAULT]))
-    });
+    };
+    let pressed = page_with(ui, SETTINGS, warning, &mut (), rows, None::<fn(&mut Ui, &mut ())>, corner);
+    if wanted {
+        return Some(SettingsAction::Update);
+    }
     match pressed {
         Some(Pressed::Aside) => Some(SettingsAction::Shortcuts),
         Some(Pressed::Second) => Some(SettingsAction::Features),
@@ -2083,10 +2104,53 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool
     }
 }
 
+/// Says how far the newer version is, up to `end`. True when it was pressed. As wide whatever it says: it changes under the pointer.
+fn update_button(ui: &mut Ui, id: Id, end: Pos2, stage: Option<&Stage>) -> bool {
+    let opacity = ui.opacity();
+    let come = motion::fade(ui.ctx(), id.with("come"), stage.is_some(), 0.2, 0.0);
+    let Some(stage) = stage else { return false };
+    let (says, share) = match stage {
+        Stage::Out(version) => (format!("Update To {version}"), None),
+        Stage::Loading(share) => (format!("Updating {}%", (share * 100.0) as u32), Some(*share)),
+        Stage::Placing => ("Installing".into(), Some(1.0)),
+        Stage::Placed => ("Restart".into(), None),
+        Stage::Failed(_) => ("Update Failed".into(), None),
+    };
+    let width = ["Update To 0.0.0", "Updating 100%", "Update Failed", &says].map(|says| theme::button_width(ui, says, 0.0)).into_iter().fold(0.0, f32::max);
+    let rect = Rect::from_min_size(pos2(end.x - width, end.y - 14.0), vec2(width, 28.0));
+    ui.set_opacity(opacity * come);
+    let pressed = match share {
+        None => {
+            let button = theme::button_at(ui, rect, id, &says, Fill::Quiet, true);
+            let clicked = button.clicked();
+            if let Stage::Failed(why) = stage {
+                theme::tip(button, why, "");
+            }
+            clicked
+        }
+        // it fills up. Pressed with the keyboard, it keeps the focus for what comes after
+        Some(share) => {
+            let kept = ui.memory(|m| m.has_focus(id));
+            let response = ui.interact(rect, id, if kept { Sense::focusable_noninteractive() } else { Sense::hover() });
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, false, &says));
+            let done = rect.with_max_x(rect.left() + (rect.width() * share).round());
+            ui.painter().rect_filled(rect, 6.0, theme::veil(6.0));
+            ui.painter().with_clip_rect(done.intersect(ui.clip_rect())).rect_filled(rect, 6.0, theme::veil(12.0));
+            let font = theme::text(13.0);
+            let left = rect.center().x - theme::figures_width(ui.painter(), &says, &font) / 2.0;
+            theme::figures(ui.painter(), pos2(left, rect.center().y), &says, &font, T1);
+            theme::focus_ring(ui, &response, rect, 6.0);
+            false
+        }
+    };
+    ui.set_opacity(opacity);
+    pressed
+}
+
 // Features
 
-/// Which tools there are, and whether newer versions are looked for. True when it was closed.
-pub fn features(ui: &mut Ui, with: &mut Features, updates: &mut bool) -> bool {
+/// Which tools there are. True when it was closed.
+pub fn features(ui: &mut Ui, with: &mut Features) -> bool {
     // there is no ffmpeg then
     let only = !with.has(Feature::Trim);
     let second = only.then_some(("Player Only · Run The Setup Again To Add The Others", "", T2));
@@ -2099,7 +2163,6 @@ pub fn features(ui: &mut Ui, with: &mut Features, updates: &mut bool) -> bool {
                 }
             });
         }
-        theme::check(ui, updates, "Look For Updates");
         Foot::close(Aside::Nothing)
     })
     .is_some()
@@ -2537,13 +2600,15 @@ mod tests {
         let list = uploads();
         look("Uploads", Room::new(window, Width::Wide, |ui| drop(shared(ui, &list, "abc", NOW))));
         let mut s = settings();
-        look("Settings", Room::new(window, Width::Usual, |ui| drop(super::settings(ui, &mut s, true, false))));
+        for update in [None, Some(Stage::Out("10.10.10".into())), Some(Stage::Loading(0.42)), Some(Stage::Failed("Disk Full".into()))] {
+            look("Settings", Room::new(window, Width::Usual, |ui| drop(super::settings(ui, &mut s, true, false, update.as_ref()))));
+        }
         look("Shortcuts", Room::new(window, Width::Wide, |ui| {
             shortcuts(ui, Features::default());
         }));
         for mut with in [Features::default(), Features::player_only()] {
             look("Features", Room::new(window, Width::Usual, |ui| {
-                super::features(ui, &mut with, &mut true);
+                super::features(ui, &mut with);
             }));
         }
         let mut form = RenameForm::new(&source());
@@ -2597,7 +2662,8 @@ mod tests {
                     let now = room.focused().unwrap_or_else(|| panic!("{dialog} at {window}: lost after {seen:?}"));
                     let in_foot = now.rect.top() == foot && now.rect.bottom() < room.sheet.bottom();
                     let in_view = now.rect.top() > room.sheet.top() + 40.0 && now.rect.bottom() < foot;
-                    assert!(in_foot || in_view, "{dialog} at {window}: {now:?} above {foot} in {:?}", room.sheet);
+                    let in_title = now.name.starts_with("Update ") && room.sheet.contains_rect(now.rect);
+                    assert!(in_foot || in_view || in_title, "{dialog} at {window}: {now:?} above {foot} in {:?}", room.sheet);
                     seen.push(now);
                 }
                 if window == tower {
@@ -3304,9 +3370,46 @@ mod tests {
     fn all_settings_are_in_sight_in_the_usual_window() {
         for (height, ffmpeg_missing) in [540.0, 700.0, 720.0].into_iter().flat_map(|height| [(height, false), (height, true)]) {
             let mut s = Settings::default();
-            let room = Room::new(vec2(960.0, height), Width::Usual, |ui| drop(settings(ui, &mut s, ffmpeg_missing, false)));
+            let room = Room::new(vec2(960.0, height), Width::Usual, |ui| drop(settings(ui, &mut s, ffmpeg_missing, false, None)));
             let below_the_rows = room.find("Close").rect.top() - room.find("Movable Dialogs").rect.bottom();
             assert_eq!(below_the_rows, 24.0, "at {height} with rows out of sight it would be less");
+        }
+    }
+
+    #[test]
+    fn a_newer_version_moves_nothing_in_the_settings() {
+        for window in SIZES {
+            let (update, pressed) = (RefCell::new(None), RefCell::new(0));
+            let mut s = Settings::default();
+            let mut room = Room::new(window, Width::Usual, |ui| {
+                if let Some(SettingsAction::Update) = settings(ui, &mut s, false, false, update.borrow().as_ref()) {
+                    *pressed.borrow_mut() += 1;
+                }
+            });
+            let all = |room: &Room| room.nodes.iter().filter(|n| n.rect.is_positive()).map(|n| (n.name.clone(), n.rect)).collect::<Vec<_>>();
+            let before = all(&room);
+            let mut places = Vec::new();
+            for (stage, says, presses) in [
+                (Stage::Out("1.0.2".into()), "Update To 1.0.2", 1),
+                (Stage::Loading(0.0), "Updating 0%", 0),
+                (Stage::Loading(0.429), "Updating 42%", 0),
+                (Stage::Loading(1.0), "Updating 100%", 0),
+                (Stage::Placing, "Installing", 0),
+                (Stage::Failed("Disk Full".into()), "Update Failed", 1),
+                (Stage::Placed, "Restart", 1),
+            ] {
+                *update.borrow_mut() = Some(stage);
+                *pressed.borrow_mut() = 0;
+                room.wait(0.5);
+                let button = room.find(says);
+                room.click(says);
+                assert_eq!(*pressed.borrow(), presses, "{says} at {window}");
+                let now = all(&room);
+                assert_eq!(beside_title(&room.ctx), Some(button.rect));
+                assert!(room.sheet.contains_rect(button.rect) && before.iter().all(|one| now.contains(one)), "{says} at {window}: {button:?}");
+                places.push(button.rect);
+            }
+            assert!(places.windows(2).all(|two| two[0] == two[1]), "{places:?}");
         }
     }
 
@@ -3314,7 +3417,7 @@ mod tests {
     fn how_clear_the_glass_is_can_only_be_set_while_there_is_some() {
         for (glass, plain) in [(true, false), (false, false), (true, true)] {
             let mut s = Settings { glass, ..Settings::default() };
-            let room = Room::new(HIGH, Width::Usual, |ui| drop(settings(ui, &mut s, false, plain)));
+            let room = Room::new(HIGH, Width::Usual, |ui| drop(settings(ui, &mut s, false, plain, None)));
             let [slider, typed] = ["Transparency", "Transparency, Typed"].map(|name| room.find(name).usable);
             assert_eq!([slider, typed], [glass && !plain; 2]);
         }
@@ -3324,7 +3427,7 @@ mod tests {
     fn the_colour_of_folders_is_beside_their_size_in_any_window() {
         for window in [LEAST, vec2(420.0, 720.0), HIGH] {
             let mut s = Settings::default();
-            let room = Room::new(window, Width::Usual, |ui| drop(settings(ui, &mut s, false, false)));
+            let room = Room::new(window, Width::Usual, |ui| drop(settings(ui, &mut s, false, false, None)));
             let [color, size, typed] = ["Folder Colour", "Folder Size", "Folder Size, Typed"].map(|name| room.find(name).rect);
             assert_eq!([size.center().y, typed.center().y], [color.center().y; 2], "at {window}");
             assert!(color.right() < size.left() && size.right() < typed.left(), "at {window}");

@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,7 +10,7 @@ use eframe::egui::ColorImage;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardWriting, NSWorkspace};
-use objc2_foundation::{NSArray, NSBundle, NSData, NSError, NSString, NSURL};
+use objc2_foundation::{NSArray, NSBundle, NSData, NSError, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
 use objc2_uniform_type_identifiers::{UTType, UTTypeMovie};
 
 mod trash_bin;
@@ -21,7 +22,7 @@ pub use trash_bin::{restore, restore_all, trash, Trashed};
 pub const BIN: &str = "Trash";
 pub const RECYCLE: &str = "Trash";
 pub const NOT_RECYCLED: &str = "Not Moved To Trash";
-pub const SHOW: &str = "Show in Finder";
+pub const SHOW: &str = "Show In Finder";
 pub const DOWNLOAD: &str = "macos-arm64.dmg";
 
 fn is_a_video(ending: &str) -> bool {
@@ -84,11 +85,53 @@ pub fn install(disk_image: &Path, player: &Path) -> Result<(), String> {
     done
 }
 
+/// Detaches the disk image in the folder of an update that was cut off, or that can't be removed.
+pub fn let_go(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|ending| ending == "volume") {
+            let _ = run(Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(entry.path()), "");
+        }
+    }
+}
+
+/// Copies of the app that such an update has left beside it.
+pub fn clear_beside(player: &Path) {
+    let is_ours = |name: &str| {
+        let number = name.strip_prefix(".MVP-").and_then(|rest| rest.strip_suffix(".new").or_else(|| rest.strip_suffix(".old")));
+        number.is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    };
+    for entry in player.parent().filter(|_| player.exists()).and_then(|folder| fs::read_dir(folder).ok()).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(is_ours) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Whether macOS will start it here. It wouldn't say why not, and the player that was there before would be gone by then.
+fn runs_here(app: &Path) -> Result<(), String> {
+    let needed = autoreleasepool(|_| {
+        let app = NSURL::from_file_path(app)?;
+        let needed = NSBundle::bundleWithURL(&app)?.objectForInfoDictionaryKey(&NSString::from_str("LSMinimumSystemVersion"))?;
+        needed.downcast::<NSString>().ok().map(|needed| needed.to_string())
+    });
+    match needed {
+        Some(needed) if !NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(version(&needed)) => Err(format!("Needs macOS {needed}")),
+        _ => Ok(()),
+    }
+}
+
+fn version(text: &str) -> NSOperatingSystemVersion {
+    let mut numbers = text.split('.').map(|number| number.parse().unwrap_or(0)).chain([0, 0]);
+    let mut next = || numbers.next().unwrap_or(0);
+    NSOperatingSystemVersion { majorVersion: next(), minorVersion: next(), patchVersion: next() }
+}
+
 fn replace_bundle(new: &Path, player: &Path) -> Result<(), String> {
     let beside = |ending: &str| player.with_file_name(format!(".MVP-{}.{ending}", std::process::id()));
     let (copy, old) = (beside("new"), beside("old"));
     let done = run(Command::new("/usr/bin/ditto").arg(new).arg(&copy), "Can't Write To The Folder Of MVP")
         .and_then(|()| run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R=identifier \"com.mvp.player\""]).arg(&copy), "Download Is Damaged"))
+        .and_then(|()| runs_here(&copy))
         .and_then(|()| fs::rename(player, &old).map_err(|e| why(&e)))
         .and_then(|()| {
             fs::rename(&copy, player).map_err(|e| {
@@ -108,8 +151,9 @@ fn run(command: &mut Command, otherwise: &str) -> Result<(), String> {
     if ran.is_ok_and(|status| status.success()) { Ok(()) } else { Err(otherwise.into()) }
 }
 
-pub fn start_again(player: &Path) {
-    let _ = run(Command::new("/usr/bin/open").arg("-n").arg(player), "");
+pub fn start_again(player: &Path, clip: Option<&Path>) {
+    let clip = clip.into_iter().flat_map(|clip| [OsStr::new("--args"), clip.as_os_str()]);
+    let _ = run(Command::new("/usr/bin/open").arg("-n").arg(player).args(clip), "");
 }
 
 pub fn become_default() -> Result<(), String> {
@@ -206,6 +250,21 @@ mod tests {
         assert_eq!(replace_bundle(&new, &player), Err("Download Is Damaged".into()));
         assert_eq!(fs::read_to_string(player.join("file")).unwrap(), "old");
         assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_app_for_a_newer_system_is_told_apart() {
+        let scratch = Scratch::new("needs");
+        let needs = |version: &str| {
+            let app = scratch.0.join(format!("{version}.app"));
+            fs::create_dir_all(app.join("Contents")).unwrap();
+            let list = format!("<plist version=\"1.0\"><dict><key>LSMinimumSystemVersion</key><string>{version}</string></dict></plist>");
+            fs::write(app.join("Contents/Info.plist"), list).unwrap();
+            runs_here(&app)
+        };
+        assert_eq!((needs("11.0"), needs("999.1")), (Ok(()), Err("Needs macOS 999.1".into())));
+        assert_eq!(runs_here(&scratch.0), Ok(()), "it doesn't say");
+        assert_eq!([version("15"), version("15.2.1")].map(|v| [v.majorVersion, v.minorVersion, v.patchVersion]), [[15, 0, 0], [15, 2, 1]]);
     }
 
     #[test]

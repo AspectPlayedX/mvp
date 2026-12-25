@@ -40,7 +40,7 @@ how() {
     esac
 }
 
-[ "$(id -u)" != 0 ] || fail 'Run without sudo'
+[ "$(id -u)" != 0 ] || fail 'Run Without Sudo'
 
 case ${1:-} in
     '') ;;
@@ -55,12 +55,12 @@ esac
 # beside this script in the download, two folders away in the repository
 from=$here/mvp
 [ -f "$from" ] || from=$here/../target/release/mvp
-[ -f "$from" ] || fail 'mvp not found, build it first: cargo build --release -p player'
+[ -f "$from" ] || fail 'MVP Not Found, Build It First: cargo build --release -p player'
 
-# nothing has changed yet when one of these ends it
-missing=$(LC_ALL=C ldd "$from" 2>&1) || fail "Not for this system: $missing"
+# nothing has changed yet when one of these ends it. The player shows them too, when it updates itself
+missing=$(LC_ALL=C ldd "$from" 2>&1) || fail 'Not For This System'
 case $missing in
-    *GLIBC_*'not found'*) fail 'This system is too old: one as new as Ubuntu 24.04 needed' ;;
+    *GLIBC_*'not found'*) fail 'Linux Too Old: Ubuntu 24.04 Or Newer Needed' ;;
     *'not found'*) fail "Missing: $(echo "$missing" | sed -n 's/^[[:space:]]*\([^ ]*\) => not found.*/\1/p' | sort -u | tr '\n' ' ')
 $(how)" ;;
 esac

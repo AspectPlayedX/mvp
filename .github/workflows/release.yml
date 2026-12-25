@@ -29,8 +29,26 @@ defaults:
     working-directory: next
 
 jobs:
+  # installed players go by the tag of a release: one that differs from what is built in here would be offered to them for ever
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          version=$(awk -F '"' '/^version/ { print $2; exit }' player/Cargo.toml)
+          echo "The tag for the release: $version" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "${GITHUB_REF_NAME#v}" = "$version" ] || { echo "::error::The tag says $GITHUB_REF_NAME, player/Cargo.toml $version"; exit 1; }
+          else
+            out=$(git ls-remote origin "refs/tags/$version" "refs/tags/$version^{}" | cut -f 1)
+            [ -z "$out" ] || grep -q "$GITHUB_SHA" <<< "$out" || echo "::warning::$version is out already: raise the version in player/Cargo.toml"
+          fi
+
   macos:
     name: macOS
+    needs: version
     if: inputs.what == 'macOS' || inputs.what == 'All'
     runs-on: macos-15
     timeout-minutes: 45
@@ -149,6 +167,7 @@ jobs:
 
   windows:
     name: Windows
+    needs: version
     if: inputs.what == 'Windows' || inputs.what == 'All'
     runs-on: windows-latest
     timeout-minutes: 45
@@ -193,6 +212,7 @@ jobs:
 
   linux:
     name: Linux
+    needs: version
     if: inputs.what == 'Linux' || inputs.what == 'All'
     # the oldest system it is meant for
     runs-on: ubuntu-24.04

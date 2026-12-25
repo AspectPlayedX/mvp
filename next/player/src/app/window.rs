@@ -8,7 +8,7 @@ use super::{Facts, Player, NAME};
 use crate::input::{self, Does};
 use crate::native::{self, Awake, MediaButton, MediaButtons};
 use crate::wake::Wake;
-use crate::chrome;
+use crate::{chrome, panels};
 
 /// A pointer thrown at the top of a fullscreen picture must not tear it off the screen by accident.
 const TEAR_OFF: f32 = 24.0;
@@ -201,7 +201,7 @@ impl Player {
         }
         let area = egui::Area::new(Id::unique("title-over")).order(Order::Tooltip).fixed_pos(f.window.min).constrain(false);
         area.show(ui.ctx(), |ui| {
-            ui.allocate_rect(strip, Sense::hover());
+            ui.allocate_rect(around_button(ui.ctx(), strip).0, Sense::hover());
             self.pull_by_strip(ui, f);
             if alpha > 0.0 {
                 self.draw_title(ui, f, alpha);
@@ -229,7 +229,11 @@ impl Player {
     pub(super) fn pull_by_strip(&mut self, ui: &mut Ui, f: &Facts) {
         let ctx = ui.ctx().clone();
         let rect = f.window.with_max_y(f.window.top() + chrome::TITLE);
-        let strip = ui.interact(rect, Id::unique("title-strip"), input::GROUND);
+        let (part, rest) = around_button(&ctx, rect);
+        let mut strip = ui.interact(part, Id::unique("title-strip"), input::GROUND);
+        if let Some(rest) = rest {
+            strip |= ui.interact(rest, Id::unique("title-strip-rest"), input::GROUND);
+        }
         let (pressed, at, from) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.interact_pos(), i.pointer.press_origin()));
         if let Some(at) = at {
             let ours = !f.menu && !self.place.is_busy();
@@ -268,5 +272,14 @@ impl Player {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         }
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+
+/// The strip without the button that a dialog has beside its title, or all of it: in a low window that one lies under the strip, and is
+/// to be pressed all the same.
+fn around_button(ctx: &Context, strip: Rect) -> (Rect, Option<Rect>) {
+    match panels::beside_title(ctx).filter(|button| button.intersects(strip)) {
+        Some(button) => (strip.with_max_x(button.left()), Some(strip.with_min_x(button.right()))),
+        None => (strip, None),
     }
 }

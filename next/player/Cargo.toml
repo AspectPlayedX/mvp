@@ -20,6 +20,7 @@ png = "0.18"
 raw-window-handle = "0.6"
 rfd = "0.18"
 recoder = { path = "../recoder" }
+sha2 = { version = "0.11", default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

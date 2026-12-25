@@ -81,7 +81,7 @@ What differs from Windows:
 - The menu bar has what is done most: opening, the open clip's file, playback, settings and shortcuts.
 - The media keys, headphones and Control Center play, pause and change clips.
 - The icon in the Dock shows how far an export is, and `!` when it failed.
-- `Choose Folder` is what `Select Directory` is elsewhere, and `Show in Finder` what `Show In Folder` is.
+- `Choose Folder` is what `Select Directory` is elsewhere, and `Show In Finder` what `Show In Folder` is.
 - `Set As Default` works once MVP is in Applications.
 - H.264 and H.265 are encoded by the Mac's own encoder when `GPU` is chosen.
 
@@ -203,19 +203,22 @@ What is left out is in no menu and has no key. The same list is under `Features`
 
 ## Updates
 
-At every start an installed MVP asks GitHub for the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). If that is newer, `Update` puts it in the place of this one, and `Restart` starts it. Nothing is installed without a click. `Look For Updates`, under `Features` in the settings, or `updates=false` in `settings.txt` turns it off.
+When its settings are opened, an installed MVP asks GitHub for the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest), once an hour at most. If that is newer, a button beside the title says so: `Update To 1.1.0`. A click on it downloads that version and puts it in the place of this one, also while the settings are closed, and `Restart` comes back with the clip that was open. `Update Failed` has the reason as its tip, and another click tries again. Nothing shows up anywhere else, and nothing is installed without a click.
 
-- **Windows** runs the new `MVP-Setup.exe --update`, which has no window and keeps the choice of tools.
-- **Linux** runs the `install.sh` in the download, which says what is missing.
-- **macOS** checks the signature of the app in the disk image, then swaps the two. The user has to be allowed to write to the folder MVP is in.
+Closing MVP gives a download up. Once files are being exchanged, it waits for that to end.
 
-A player that was only built, or installed on Windows without the setup program, doesn't look.
+- **Windows** runs the new `MVP-Setup.exe --update`, which has no window and keeps the choice of tools. All new files are there before the first one is exchanged, and if one can't be, the others go back. What the open player was using is deleted after the next start.
+- **Linux** runs the `install.sh` in the download, which says what is missing. Until then the download is in `~/.cache/mvp`.
+- **macOS** checks that the app in the disk image is undamaged and made for this macOS, then swaps the two. The user has to be allowed to write to the folder MVP is in.
+
+A download comes by HTTPS and has to have the SHA-256 that GitHub names for it. A player that was only built, or installed on Windows without the setup program, doesn't ask.
 
 For a release to be found:
 
-- its tag is the version in `player/Cargo.toml`, such as `1.1.0`, higher than the one before, and it is neither a draft nor a pre-release
+- its tag is the version in `player/Cargo.toml`, such as `1.1.0`, higher than the one before, and it is neither a draft nor a pre-release. With another tag it would be offered again and again: `pack.ps1` and the workflow say which one it needs
 - its files end in `MVP-Setup.exe`, `linux-x86_64.tar.gz` and `macOS-arm64.dmg`; capitals don't matter
 - on macOS the app is called `MVP.app` and keeps the identifier `com.mvp.player`
+- the repository keeps its name and its owner: installed players look nowhere else
 
 The files aren't signed by a known developer: whoever can publish a release here can update every player.
 
@@ -229,4 +232,4 @@ On Windows the player's tests need `libmpv-2.dll` in `target\debug` as well, or 
 
 Those that need the real thing are skipped without it: `RECODER_TEST_FFMPEG_DIR` names a folder with `ffmpeg.exe` and `ffprobe.exe`, `MVP_TEST_CLIP` a video with sound for the ones that start libmpv.
 
-`cargo build --features robot` makes a silent player that plays a script of clicks and keys and photographs itself: see `player/src/app/robot.rs`.
+`cargo build --features robot` makes a silent player that plays a script of clicks and keys and photographs itself: see `player/src/app/robot.rs`. It never asks GitHub for updates, but `MVP_RELEASES=http://127.0.0.1:8000` names a stand-in for it: see `player/src/update.rs`.

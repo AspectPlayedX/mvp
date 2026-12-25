@@ -103,6 +103,8 @@ fn main() -> eframe::Result {
         instance::Launch::HandedOver => return Ok(()),
         instance::Launch::Alone => None,
     };
+    #[cfg(windows)]
+    shell::clear_old();
     settings::move_in();
     let settings = Settings::load();
     #[cfg(windows)]

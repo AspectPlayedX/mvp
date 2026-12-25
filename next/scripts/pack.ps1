@@ -5,6 +5,11 @@ param([Parameter(Mandatory)][string]$Ffmpeg)
 $ErrorActionPreference = 'Stop'
 
 $next = Split-Path $PSScriptRoot
+# installed players go by the tag of a release: one that differs from what is built in here would be offered to them for ever
+$version = [regex]::Match((Get-Content -Raw (Join-Path $next 'player\Cargo.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
+$here = git -C $next tag --points-at HEAD | Where-Object { $_ -match '^v?\d+(\.\d+)+$' } | ForEach-Object { $_.TrimStart('v') }
+if ($here -and $version -notin $here) { throw "The tag says $here, player\Cargo.toml $version" }
+if (-not $here -and (git -C $next tag --list $version)) { Write-Warning "$version is out already: raise the version in player\Cargo.toml" }
 # where cargo builds, which may be told to do that elsewhere
 $target = [IO.Path]::Combine($next, $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }))
 $release = Join-Path $target 'release'
@@ -38,4 +43,5 @@ $setup = Join-Path $release 'MVP-Setup.exe'
 $arguments = @('--pack', $setup) + $files.FullName | ForEach-Object { '"' + $_ + '"' }
 $packed = Start-Process (Join-Path $release 'setup-stub.exe') $arguments -Wait -PassThru
 if ($packed.ExitCode) { throw 'Packing failed' }
+Write-Host "The tag for the release: $version"
 Write-Host ('{0}: {1:N0} MB, from {2:N0} MB' -f $setup, ((Get-Item $setup).Length / 1MB), (($files | Measure-Object Length -Sum).Sum / 1MB))

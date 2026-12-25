@@ -49,7 +49,7 @@ use crate::timeline::{self, Timeline};
 use crate::told::{by_file, Caption};
 use crate::transport::{Now, Transport};
 use crate::trim::Trim;
-use crate::update::{self, Update};
+use crate::update::Updates;
 use crate::wake::{Reasons, Up, Wake};
 use crate::watched::{self, Watched};
 use crate::work::Encoders;
@@ -316,8 +316,8 @@ pub struct Player {
     /// files from later launches; None when one was started without a file
     launches: Receiver<Option<PathBuf>>,
     closing: Arc<AtomicBool>,
-    newer: Later<Option<Update>>,
-    /// what to start once this one has closed
+    updates: Updates,
+    /// the player to start once this one has closed
     next: Option<PathBuf>,
     title: String,
     #[cfg(feature = "robot")]
@@ -448,7 +448,7 @@ impl Player {
             bare,
             launches,
             closing,
-            newer: Later::default(),
+            updates: Updates::default(),
             next: None,
             title: NAME.into(),
             #[cfg(feature = "robot")]
@@ -494,6 +494,8 @@ impl Player {
     /// Where the open clip would go on the next time. Unknown until its first picture is up: mpv is still on its way there.
     fn place_now(&self) -> Option<f64> {
         let now = self.transport.now();
+        // the player that takes over goes on from here, whatever is open
+        let now = Now { paused: now.paused || self.next.is_some(), ..now };
         (now.loaded && !self.transport.is_opening()).then(|| watched::place(&now))
     }
 
@@ -721,16 +723,8 @@ impl Player {
         self.tools.poll();
         self.answers(ctx);
         if let Some(file) = self.launches.try_iter().flatten().last() {
-            self.panel = None;
+            (self.panel, self.next) = (None, None);
             self.take_in(ctx, file);
-        }
-        if self.settings.updates {
-            self.newer.ask(ctx, update::look);
-        }
-        if self.newer.poll() {
-            if let Some(update) = self.newer.get().cloned().flatten() {
-                self.offer(format!("MVP {} Is Out", update.version), vec![("Update", jobs::Do::Update(update))]);
-            }
         }
         self.work(ctx);
         self.look_into(ctx);
@@ -1350,6 +1344,7 @@ impl eframe::App for Player {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.closing.store(true, Ordering::Release);
         self.keep_place();
+        let open = self.clip.as_ref().map(|clip| clip.path.clone());
         self.transport.mpv.set_paused(true);
         if let Some(place) = self.native.place() {
             self.settings.window = place.to_string();
@@ -1362,7 +1357,7 @@ impl eframe::App for Player {
         #[cfg(target_os = "linux")]
         crate::shell::hand_over_clipboard();
         if let Some(player) = self.next.take() {
-            crate::shell::start_again(&player);
+            crate::shell::start_again(&player, open.as_deref());
         }
         self.cinema.free();
         self.transport.mpv.free_renderer();

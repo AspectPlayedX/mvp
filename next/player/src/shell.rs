@@ -3,7 +3,8 @@
 //! thread of its own, see `on_thread`. The rest sees to that itself.
 
 use std::cell::RefCell;
-use std::ffi::{c_void, OsString};
+use std::ffi::{c_void, OsStr, OsString};
+use std::io::ErrorKind;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
@@ -100,7 +101,7 @@ pub fn why(error: &std::io::Error) -> String {
         Some(32) => "The File Is In Use".into(),
         Some(5) => "No Access".into(),
         Some(183) => "The Name Is Taken".into(),
-        Some(112) => "Disk Full".into(),
+        _ if error.kind() == ErrorKind::StorageFull => "Disk Full".into(),
         _ => error.to_string(),
     }
 }
@@ -190,8 +191,32 @@ pub fn install(setup: &Path, _: &Path) -> Result<(), String> {
     if ran.status.success() { Ok(()) } else { Err(said.lines().next().unwrap_or("The Setup Stopped").into()) }
 }
 
-pub fn start_again(player: &Path) {
-    let _ = Command::new(player).spawn();
+pub fn start_again(player: &Path, clip: Option<&Path>) {
+    let _ = Command::new(player).args(clip).spawn();
+}
+
+/// An update puts aside what the player is using (see scripts/install.ps1). It goes once this one, the next, has been up for a while:
+/// the other one may still be closing.
+pub fn clear_old() {
+    let _ = thread::Builder::new().spawn(|| {
+        thread::sleep(Duration::from_secs(10));
+        if let Some(folder) = installed().as_deref().and_then(Path::parent) {
+            clear_old_in(folder);
+        }
+    });
+}
+
+/// All of it, or nothing while a player still runs from there: its files can't be written to. "mvp.exe.639021234567890123.old"
+fn clear_old_in(folder: &Path) {
+    let is_old = |file: &PathBuf| {
+        let number = file.file_stem().and_then(|name| Path::new(name).extension()).and_then(OsStr::to_str);
+        file.extension().is_some_and(|ending| ending == "old") && number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let old: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(is_old).collect();
+    // a disk may let go of the name of a program that runs
+    if old.iter().all(|file| std::fs::OpenOptions::new().write(true).open(file).is_ok()) {
+        old.iter().for_each(|file| drop(std::fs::remove_file(file)));
+    }
 }
 
 /// Windows' page for choosing default apps: only the user can pick one there. The name is the one install.ps1 registers.
@@ -570,6 +595,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn what_an_update_put_aside_goes_once_nobody_runs_from_it() {
+        use std::os::windows::process::CommandExt;
+        let scratch = Scratch::new("aside");
+        let there = || std::fs::read_dir(&scratch.0).unwrap().count();
+        for name in ["mvp.exe", "libmpv-2.dll.639021234567890123.old", "mine.old", "mine.v2.old"] {
+            std::fs::write(scratch.0.join(name), "x").unwrap();
+        }
+        let old = scratch.0.join("mvp.exe.639021234567890123.old");
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", scratch.0.join("runs.exe")).unwrap();
+        // CREATE_NO_WINDOW
+        let mut running = Command::new(scratch.0.join("runs.exe")).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap();
+        std::fs::rename(scratch.0.join("runs.exe"), &old).unwrap();
+        clear_old_in(&scratch.0);
+        assert_eq!((there(), old.exists()), (5, true));
+        running.kill().unwrap();
+        running.wait().unwrap();
+        let since = std::time::Instant::now();
+        while old.exists() && since.elapsed() < Duration::from_secs(10) {
+            clear_old_in(&scratch.0);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(there(), 3, "the player itself, and what isn't an update's");
+        assert_eq!(why(&std::io::Error::from_raw_os_error(112)), "Disk Full");
     }
 
     #[test]

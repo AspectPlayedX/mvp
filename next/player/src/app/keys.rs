@@ -60,7 +60,7 @@ impl Player {
             self.panel = Some(Panel::Shortcuts);
         }
         if cfg!(target_os = "macos") && fresh_with(ctx, Modifiers::COMMAND, Key::Comma) {
-            self.panel = Some(Panel::Settings);
+            self.show_settings(ctx);
         }
         if pressed(Key::F) || pressed(Key::F11) || fresh_with(ctx, Modifiers::ALT, Key::Enter) {
             self.toggle_fullscreen(ctx, f);

@@ -70,20 +70,21 @@ pub fn installed() -> Option<PathBuf> {
     (cfg!(target_arch = "x86_64") && is_this).then_some(player)
 }
 
-/// The script in the download does it, and says what the new version needs and isn't there.
+/// The script in the download does it, and says what the new version needs and isn't there: with how to get it, a line later.
 pub fn install(download: &Path, _: &Path) -> Result<(), String> {
     let folder = download.parent().ok_or("Not A File")?;
     let run = |what: &mut Command| {
         let ran = what.stdin(Stdio::null()).output().map_err(|e| why(&e))?;
         let said = String::from_utf8_lossy(&ran.stderr);
-        if ran.status.success() { Ok(()) } else { Err(said.lines().next().unwrap_or("The Installer Stopped").to_owned()) }
+        let said = said.lines().map(str::trim).filter(|line| !line.is_empty()).take(3).collect::<Vec<_>>().join(" · ");
+        if ran.status.success() { Ok(()) } else { Err(if said.is_empty() { "The Installer Stopped".into() } else { said }) }
     };
     run(Command::new("tar").arg("-xzf").arg(download).arg("--strip-components=1").arg("-C").arg(folder))?;
     run(Command::new("sh").arg(folder.join("install.sh")))
 }
 
-pub fn start_again(player: &Path) {
-    let _ = Command::new(player).spawn();
+pub fn start_again(player: &Path, clip: Option<&Path>) {
+    let _ = Command::new(player).args(clip).spawn();
 }
 
 /// Opens a link in the default browser.

@@ -9,12 +9,11 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::epaint::RectShape;
-use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, Ui, ViewportCommand};
+use eframe::egui::{self, pos2, vec2, Align2, Area, Color32, Context, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, TextureHandle, Ui};
 use recoder::{BlurConfig, Canceller, CutOptions, Part};
 
 use super::picked::clips;
 use super::sound::Heard;
-use super::files::Answer;
 use super::{files, Facts, Player};
 use crate::chosen::same_file;
 use crate::clock::{clock, length, Detail};
@@ -27,7 +26,6 @@ use crate::theme::{self, Fill, Pane, T1, T2};
 use crate::transport::Now;
 use crate::trim::Trim;
 use crate::upload::Shared;
-use crate::update::{self, Update};
 use crate::work::{self, Back, Made, Msg, Step, Swap};
 use crate::{icons, motion, panels, shell};
 
@@ -335,10 +333,6 @@ pub enum Do {
     Merge,
     /// take an upload off the list
     Forget(String),
-    /// put a newer version in the place of this one
-    Update(Update),
-    /// close, and start this
-    Restart(PathBuf),
 }
 
 /// The clip that was cut last.
@@ -905,14 +899,6 @@ impl Player {
             Do::CopyAll(files) => self.copy_files(ctx, files),
             Do::Merge => self.show_merge(ctx),
             Do::Forget(url) => self.forget_upload(&url),
-            Do::Update(update) => self.ask(ctx, "Updating", move || {
-                let done = update::install(&update);
-                Answer::Updated(update, done)
-            }),
-            Do::Restart(player) => {
-                self.next = Some(player);
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
         }
     }
 
@@ -1285,10 +1271,12 @@ impl Player {
     }
 
     /// The player is closing. A cut may finish, which takes a second or two, and so may whatever Windows was asked for;
-    /// a longer job was given up by whoever closes the player all the same, and gets a moment to clean up.
+    /// a longer job was given up by whoever closes the player all the same, and gets a moment to clean up. So does the download of
+    /// an update; one that is being put in place is waited for.
     pub(super) fn finish_jobs(&mut self) {
+        self.updates.give_up();
         let (mut cut, mut long) = (self.jobs.cut.take(), self.jobs.long.take());
-        if cut.is_none() && long.is_none() && self.asked.is_empty() {
+        if cut.is_none() && long.is_none() && self.asked.is_empty() && !self.updates.is_at_work() {
             return;
         }
         native::hide();
@@ -1308,7 +1296,7 @@ impl Player {
             })
         };
         // each is polled, whatever the others are at
-        while running(&mut cut, 120) | running(&mut long, 3) | self.is_waiting(began) {
+        while running(&mut cut, 120) | running(&mut long, 3) | self.is_waiting(began) | (self.updates.is_at_work() && began.elapsed() < Duration::from_secs(120)) {
             std::thread::sleep(Duration::from_millis(5));
         }
         // what took the place of a clip under another name is that clip the next time too

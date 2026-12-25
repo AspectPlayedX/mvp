@@ -230,7 +230,7 @@ pub fn blur(ui: &mut Ui, form: &mut BlurForm, known: Known, settings: &mut Setti
         foot(form, problem, facts, render.as_ref())
     };
     let side = |ui: &mut Ui, form: &mut BlurForm| beside_rows(ui, form, fps, shape, render.as_ref());
-    let pressed = page_with(ui, "Blur", Some((&name, &after, color)), form, rows, Some(side));
+    let pressed = page_with(ui, "Blur", Some((&name, &after, color)), form, rows, Some(side), no_corner);
     match pressed {
         // a render takes minutes: one press isn't enough to throw them away
         Some(Pressed::Bright) if running && !form.doubted => {

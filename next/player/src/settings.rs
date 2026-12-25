@@ -108,8 +108,6 @@ pub struct Settings {
     /// light from the picture on the black bars
     pub ambient: bool,
     pub movable_dialogs: bool,
-    /// look for a newer version at every start
-    pub updates: bool,
     /// the newest clips on the start screen
     pub recent: bool,
     /// the start screen shows a directory rather than the newest clips
@@ -173,7 +171,6 @@ impl Default for Settings {
             folder_color: None,
             ambient: true,
             movable_dialogs: false,
-            updates: true,
             recent: true,
             browsing: false,
             directory: None,
@@ -271,7 +268,6 @@ impl Settings {
                 "menu_icons" => s.menu_icons = flag(s.menu_icons),
                 "ambient" => s.ambient = flag(s.ambient),
                 "movable_dialogs" => s.movable_dialogs = flag(s.movable_dialogs),
-                "updates" => s.updates = flag(s.updates),
                 "recent" => s.recent = flag(s.recent),
                 "browsing" => s.browsing = flag(s.browsing),
                 "directory" => s.directory = Some(value.trim_matches('"')).filter(|v| !v.is_empty()).map(PathBuf::from),
@@ -343,7 +339,6 @@ impl Settings {
             format!("folder_color={}", self.folder_color.map(|[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}")).unwrap_or_default()),
             format!("ambient={}", self.ambient),
             format!("movable_dialogs={}", self.movable_dialogs),
-            format!("updates={}", self.updates),
             format!("recent={}", self.recent),
             format!("browsing={}", self.browsing),
             format!("directory={}", path(&self.directory)),
@@ -690,7 +685,6 @@ mod tests {
             folder_color: Some([202, 160, 68]),
             ambient: false,
             movable_dialogs: true,
-            updates: false,
             recent: false,
             browsing: true,
             directory: Some("E:\\".into()),

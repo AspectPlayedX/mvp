@@ -706,7 +706,7 @@ impl Player {
             Choice::Newest => self.open_newest(ctx),
             Choice::Uploads => self.panel = Some(Panel::Uploads),
             Choice::Shortcuts => self.panel = Some(Panel::Shortcuts),
-            Choice::Settings => self.panel = Some(Panel::Settings),
+            Choice::Settings => self.show_settings(ctx),
         }
         ctx.request_repaint_after(Duration::from_millis(1));
     }

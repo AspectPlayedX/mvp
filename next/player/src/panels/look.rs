@@ -53,7 +53,7 @@ pub fn look(ui: &mut Ui, form: &mut LookForm, look: &mut Look, cinema: &mut Cine
         let picture = within(room, shape);
         controls::screen(ui, cinema, picture.translate(vec2(0.0, room.top() - picture.top())));
     };
-    match page_with(ui, "Visual Options", Some(("Subtitles", "", T2)), &mut state, rows, Some(side)) {
+    match page_with(ui, "Visual Options", Some(("Subtitles", "", T2)), &mut state, rows, Some(side), no_corner) {
         Some(Pressed::Aside) => {
             *state.1 = Look::default();
             false

@@ -139,16 +139,16 @@ impl MenuBar {
 
         if let Some(own) = bar.itemAtIndex(0).and_then(|first| first.submenu()) {
             own.insertItem_atIndex(&NSMenuItem::separatorItem(main), 1);
-            own.insertItem_atIndex(&made.item(main, "Settings…", MenuChoice::Settings, ","), 2);
+            own.insertItem_atIndex(&made.item(main, "Settings", MenuChoice::Settings, ","), 2);
         }
 
         let file = submenu(main, &bar, "File");
-        file.addItem(&made.item(main, "Open…", MenuChoice::Open, "o"));
+        file.addItem(&made.item(main, "Open", MenuChoice::Open, "o"));
         file.addItem(&made.item(main, "Newest Clip", MenuChoice::Newest, ""));
         file.addItem(&NSMenuItem::separatorItem(main));
         file.addItem(&made.item(main, "Rename", MenuChoice::Rename, ""));
         file.addItem(&made.item(main, SHOW, MenuChoice::Show, ""));
-        file.addItem(&made.item(main, &format!("Move to {RECYCLE}"), MenuChoice::Trash, ""));
+        file.addItem(&made.item(main, &format!("Move To {RECYCLE}"), MenuChoice::Trash, ""));
         file.addItem(&NSMenuItem::separatorItem(main));
         file.addItem(&system_item(main, "Close", sel!(performClose:), "w", NSEventModifierFlags::Command));
 

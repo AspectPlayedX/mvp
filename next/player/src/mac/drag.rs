@@ -40,7 +40,8 @@ impl Journey {
         if self.button_still_looks_pressed.take() {
             let release = Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
             let too_far_for_a_click = Event::PointerMoved(Pos2::ZERO - Vec2::splat(1000.0));
-            raw.events.splice(0..0, [too_far_for_a_click, release]);
+            // it is over other windows from here on, or it would seem to rest in the corner, on the title
+            raw.events.splice(0..0, [too_far_for_a_click, release, Event::PointerGone]);
         }
         if !self.is_on() {
             return;
@@ -212,7 +213,7 @@ mod tests {
         drags.journey.button_still_looks_pressed.set(true);
         let mut raw = RawInput::default();
         drags.complete(&mut raw);
-        assert!(matches!(raw.events[..], [Event::PointerMoved(_), Event::PointerButton { pressed: false, .. }]));
+        assert!(matches!(raw.events[..], [Event::PointerMoved(_), Event::PointerButton { pressed: false, .. }, Event::PointerGone]));
         let mut next = RawInput::default();
         drags.complete(&mut next);
         assert!(next.events.is_empty());
