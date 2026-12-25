@@ -16,7 +16,8 @@ use crate::{chrome, icons};
 /// Everything that can be pressed in it.
 pub const TALL: f32 = 32.0;
 pub const OPEN: f32 = 92.0;
-pub const SELECT: &str = "Select Directory";
+pub const SELECT: &str = if cfg!(target_os = "macos") { "Choose Folder" } else { "Select Directory" };
+const CLOSE: &str = if cfg!(target_os = "macos") { "Close Folder" } else { "Close Directory" };
 /// Open without its key.
 const OPEN_SMALL: f32 = 60.0;
 const MARK: f32 = 20.0;
@@ -320,7 +321,7 @@ impl Player {
     fn close_button(&mut self, ui: &mut Ui, row: &mut Row) {
         row.x += 4.0;
         let place = Rect::from_center_size(row.next(28.0).center(), Vec2::splat(28.0));
-        let button = theme::tip(theme::icon_button(ui, place, Id::unique("directory-close"), "Close Directory", |p, c, _| icons::close(p, c, T2)), "Close Directory", "");
+        let button = theme::tip(theme::icon_button(ui, place, Id::unique("directory-close"), CLOSE, |p, c, _| icons::close(p, c, T2)), CLOSE, "");
         self.start.handles.push((place, Some(button.id)));
         if button.clicked() {
             self.settings.browsing = false;

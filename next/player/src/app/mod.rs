@@ -49,6 +49,7 @@ use crate::timeline::{self, Timeline};
 use crate::told::{by_file, Caption};
 use crate::transport::{Now, Transport};
 use crate::trim::Trim;
+use crate::update::{self, Update};
 use crate::wake::{Reasons, Up, Wake};
 use crate::watched::{self, Watched};
 use crate::work::Encoders;
@@ -314,6 +315,9 @@ pub struct Player {
     /// files from later launches; None when one was started without a file
     launches: Receiver<Option<PathBuf>>,
     closing: Arc<AtomicBool>,
+    newer: Later<Option<Update>>,
+    /// what to start once this one has closed
+    next: Option<PathBuf>,
     title: String,
     #[cfg(feature = "robot")]
     robot: Option<robot::Robot>,
@@ -444,6 +448,8 @@ impl Player {
             bare,
             launches,
             closing,
+            newer: Later::default(),
+            next: None,
             title: NAME.into(),
             #[cfg(feature = "robot")]
             robot: robot::Robot::from_environment(),
@@ -717,6 +723,14 @@ impl Player {
         if let Some(file) = self.launches.try_iter().flatten().last() {
             self.panel = None;
             self.take_in(ctx, file);
+        }
+        if self.settings.updates {
+            self.newer.ask(ctx, update::look);
+        }
+        if self.newer.poll() {
+            if let Some(update) = self.newer.get().cloned().flatten() {
+                self.offer(format!("MVP {} Is Out", update.version), vec![("Update", jobs::Do::Update(update))]);
+            }
         }
         self.work(ctx);
         self.look_into(ctx);
@@ -1216,6 +1230,8 @@ impl eframe::App for Player {
         if !f.menu && self.panel.is_none() {
             self.keys(&ctx, &f);
         }
+        #[cfg(target_os = "macos")]
+        self.menu_bar(&ctx, &f);
         self.follow_pull(&ctx);
 
         let picture = ui.interact(f.window, Id::unique("picture"), input::GROUND);
@@ -1345,6 +1361,9 @@ impl eframe::App for Player {
         }
         #[cfg(target_os = "linux")]
         crate::shell::hand_over_clipboard();
+        if let Some(player) = self.next.take() {
+            crate::shell::start_again(&player);
+        }
         self.cinema.free();
         self.transport.mpv.free_renderer();
         if let Some(gl) = gl {

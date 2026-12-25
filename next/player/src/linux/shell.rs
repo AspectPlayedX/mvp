@@ -23,6 +23,9 @@ pub use crate::moving::{bring_to, home, is_free, move_into, move_to, on_thread, 
 pub const BIN: &str = "Trash";
 pub const RECYCLE: &str = "Trash";
 pub const NOT_RECYCLED: &str = "Not Moved To Trash";
+pub const SHOW: &str = "Show In Folder";
+/// How the file for this system ends in a release, see `update`.
+pub const DOWNLOAD: &str = "linux-x86_64.tar.gz";
 
 /// The file that tells the desktop about the player, see scripts/install.sh.
 const ENTRY: &str = "mvp.desktop";
@@ -58,6 +61,29 @@ fn named_folder(list: &str, name: &str, home: &Path) -> Option<PathBuf> {
         None => PathBuf::from(&path),
     };
     (folder.is_absolute() && folder != home).then_some(folder)
+}
+
+/// This player, if scripts/install.sh has put it here.
+pub fn installed() -> Option<PathBuf> {
+    let player = home()?.join(".local/bin/mvp");
+    let is_this = std::env::current_exe().ok()? == player.canonicalize().ok()?;
+    (cfg!(target_arch = "x86_64") && is_this).then_some(player)
+}
+
+/// The script in the download does it, and says what the new version needs and isn't there.
+pub fn install(download: &Path, _: &Path) -> Result<(), String> {
+    let folder = download.parent().ok_or("Not A File")?;
+    let run = |what: &mut Command| {
+        let ran = what.stdin(Stdio::null()).output().map_err(|e| why(&e))?;
+        let said = String::from_utf8_lossy(&ran.stderr);
+        if ran.status.success() { Ok(()) } else { Err(said.lines().next().unwrap_or("The Installer Stopped").to_owned()) }
+    };
+    run(Command::new("tar").arg("-xzf").arg(download).arg("--strip-components=1").arg("-C").arg(folder))?;
+    run(Command::new("sh").arg(folder.join("install.sh")))
+}
+
+pub fn start_again(player: &Path) {
+    let _ = Command::new(player).spawn();
 }
 
 /// Opens a link in the default browser.

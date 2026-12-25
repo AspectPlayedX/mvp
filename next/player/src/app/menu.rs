@@ -11,8 +11,8 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2, ViewportCommand,
 };
 
-use super::{dialogs::Panel, jobs::Do, picked, sound, Facts, Player};
-use crate::chrome::{speed_text, TITLE};
+use super::{dialogs::Panel, head::SELECT, jobs::Do, picked, sound, Facts, Player};
+use crate::chrome::{speed_text, SPEEDS, TITLE};
 use crate::clock::length;
 use crate::features::{Feature, Features};
 use crate::folder::{Entry, Sort};
@@ -20,15 +20,16 @@ use crate::icons::{self, menu::{self as icon, Icon}};
 use crate::input::{fresh, fresh_with};
 use crate::motion;
 use crate::mpv::Kind;
+#[cfg(target_os = "macos")]
+use crate::native::{MenuChoice, MenuState};
 use crate::panels::Piece;
-use crate::shell::RECYCLE;
+use crate::shell::{RECYCLE, SHOW};
 use crate::theme::{self, menu_list, menu_more, menu_row, menu_rule};
 
 /// How near it comes to the edges of the window.
 const EDGE: f32 = 4.0;
 /// For so many seconds Settings shows the menu after its size was changed.
 pub(super) const SAMPLED: f64 = 1.2;
-const SPEEDS: [f64; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
 
 enum Choice {
     Trim,
@@ -250,7 +251,7 @@ impl Player {
         item(ui, "Open", "Enter", Choice::Enter);
         menu_rule(ui);
         item(ui, "Rename", "F2", Choice::Rename);
-        item(ui, "Show In Folder", "", Choice::Do(Do::Show(dir.to_path_buf())));
+        item(ui, SHOW, "", Choice::Do(Do::Show(dir.to_path_buf())));
         item(ui, if hidden { "Unhide" } else { "Hide" }, "", Choice::Hide(!hidden));
         choice
     }
@@ -295,7 +296,7 @@ impl Player {
         item(ui, "Favourite", "B", self.library.is_starred(file), Choice::Favourite);
         item(ui, "Copy", "", false, Choice::Copy);
         item(ui, "Rename", "F2", false, Choice::Rename);
-        item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(file.to_path_buf())));
+        item(ui, SHOW, "", false, Choice::Do(Do::Show(file.to_path_buf())));
         item(ui, RECYCLE, "", false, Choice::Recycle);
         choice
     }
@@ -403,7 +404,7 @@ impl Player {
                         item(ui, "Copy Frame", "Ctrl+Shift+C", false, Choice::CopyFrame);
                     }
                     item(ui, "Rename", "F2", false, Choice::Rename);
-                    item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(PathBuf::new())));
+                    item(ui, SHOW, "", false, Choice::Do(Do::Show(PathBuf::new())));
                     item(ui, RECYCLE, "Delete", false, Choice::Recycle);
                     menu_rule(ui);
                     menu_more(ui, icon::audio, "Audio", "All");
@@ -485,7 +486,7 @@ impl Player {
         }
         if let Some(file) = file.filter(|_| !trimming && (now.loaded || self.error.is_some())) {
             item(ui, "Rename", "F2", false, Choice::Rename);
-            item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(file)));
+            item(ui, SHOW, "", false, Choice::Do(Do::Show(file)));
             item(ui, RECYCLE, "Delete", false, Choice::Recycle);
             if let Some(last) = &self.last_cut {
                 let more = menu_more(ui, icon::last_cut, "Last Cut", "");
@@ -496,7 +497,7 @@ impl Player {
                         if with.has(Feature::Fit) {
                             item(ui, "Fit For Discord", "", false, Choice::Do(Do::Fit(last.file.clone(), last.heard.clone())));
                         }
-                        item(ui, "Show In Folder", "", false, Choice::Do(Do::Show(last.file.clone())));
+                        item(ui, SHOW, "", false, Choice::Do(Do::Show(last.file.clone())));
                         item(ui, "Finish", "", false, Choice::Do(Do::Finish { source: last.source.clone(), cut: last.file.clone() }));
                     })
                 });
@@ -595,7 +596,7 @@ impl Player {
         menu_rule(ui);
         item(ui, "Open", if trimming { "Ctrl+O" } else { "O" }, false, Choice::Open);
         if self.clip.is_none() {
-            item(ui, "Select Directory", "", false, Choice::Directory);
+            item(ui, SELECT, "", false, Choice::Directory);
         }
         if self.clip.is_some() || self.start.has_clips() {
             item(ui, "Newest Clip", if trimming { "" } else { "N" }, false, Choice::Newest);
@@ -607,6 +608,48 @@ impl Player {
         item(ui, "Shortcuts", "F1", false, Choice::Shortcuts);
         item(ui, "Settings", "", false, Choice::Settings);
         choice
+    }
+
+    /// What was chosen in the menu bar. A dialog leaves nothing there to choose.
+    #[cfg(target_os = "macos")]
+    pub(super) fn menu_bar(&mut self, ctx: &Context, f: &Facts) {
+        let (now, no_dialog) = (self.transport.now(), self.panel.is_none() && self.naming.is_none());
+        let file = self.clip.as_ref().map(|c| c.path.clone()).filter(|_| self.trim.is_none() && (now.loaded || self.error.is_some()));
+        self.native.show_menu(MenuState {
+            no_dialog,
+            newest: self.clip.is_some() || self.start.has_clips(),
+            file: file.is_some(),
+            loaded: now.loaded,
+            speed: now.speed,
+            loops: self.settings.loop_playback,
+            muted: now.muted,
+        });
+        while let Some(chosen) = self.native.menu_choice() {
+            if !no_dialog {
+                continue;
+            }
+            // one that is still open here is about something else
+            Popup::close_all(ctx);
+            let choice = match (chosen, &file) {
+                (MenuChoice::Open, _) => Choice::Open,
+                (MenuChoice::Newest, _) => Choice::Newest,
+                (MenuChoice::Settings, _) => Choice::Settings,
+                (MenuChoice::Shortcuts, _) => Choice::Shortcuts,
+                (MenuChoice::Rename, Some(_)) => Choice::Rename,
+                (MenuChoice::Show, Some(file)) => Choice::Do(Do::Show(file.clone())),
+                (MenuChoice::Trash, Some(_)) => Choice::Recycle,
+                (MenuChoice::Speed(speed), _) if now.loaded => Choice::Speed(speed),
+                (MenuChoice::Loop, _) if now.loaded => Choice::Loop,
+                (MenuChoice::Mute, _) if now.loaded => {
+                    self.transport.toggle_mute();
+                    self.show_volume(f.now);
+                    continue;
+                }
+                _ => continue,
+            };
+            self.choose(ctx, choice, f);
+            return;
+        }
     }
 
     fn choose(&mut self, ctx: &Context, choice: Choice, f: &Facts) {

@@ -1,4 +1,4 @@
-//! Clips pulled off a list: onto a folder here, which moves them, or, on Windows, out of the window into another program, which
+//! Clips pulled off a list: onto a folder here, which moves them, or, on Windows and on a Mac, out of the window into another program, which
 //! gets copies.
 
 use std::path::{Path, PathBuf};
@@ -18,14 +18,14 @@ use crate::theme::{self, T1};
 const FAR: f32 = 6.0;
 /// The picture under the pointer.
 const GHOST: Vec2 = vec2(112.0, 63.0);
-/// Windows takes a moment to take them over.
+/// The system takes a moment to take them over.
 const TAKING: Duration = Duration::from_millis(500);
 
 pub struct Pull {
     files: Rc<[PathBuf]>,
     /// the clip that was caught: its texture, and how much of that is seen
     picture: Option<(TextureId, Rect)>,
-    /// they have left the window, and are Windows' to look after, since then
+    /// they have left the window, and are the system's to look after, since then
     out: Option<Instant>,
 }
 

@@ -5,7 +5,7 @@ const CLEAN: f64 = 0.08;
 /// Smallest picture, in points. The same goes to winit as the smallest inner size.
 pub const SMALLEST: [f32; 2] = [360.0, 220.0];
 
-/// What a job is doing, for the taskbar button.
+/// What a job is doing, for the taskbar button or the icon in the Dock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Progress {
     None,
@@ -16,8 +16,8 @@ pub enum Progress {
     Failed,
 }
 
-/// One of the buttons under the window's preview on the taskbar.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// One of the buttons under the window's preview on the taskbar, or of a Mac's media keys.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MediaButton {
     Previous,
@@ -26,7 +26,7 @@ pub enum MediaButton {
 }
 
 /// Which of them can be pressed, and whether the one in the middle pauses.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MediaButtons {
     pub previous: bool,

@@ -47,9 +47,18 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "objc2-uniform-type-identifiers",
     "NSAccessibility",
     "NSApplication",
+    "NSBezierPath",
     "NSButton",
+    "NSCell",
+    "NSColor",
     "NSControl",
+    "NSDockTile",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
     "NSEvent",
+    "NSGraphicsContext",
+    "NSImage",
     "NSMenu",
     "NSMenuItem",
     "NSPasteboard",
@@ -81,6 +90,16 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSString",
     "NSURL",
     "NSUserDefaults",
+    "NSValue",
+] }
+objc2-media-player = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "MPMediaItem",
+    "MPNowPlayingInfoCenter",
+    "MPRemoteCommand",
+    "MPRemoteCommandCenter",
+    "MPRemoteCommandEvent",
 ] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTCoreTypes", "UTType"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

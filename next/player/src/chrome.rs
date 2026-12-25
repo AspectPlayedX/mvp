@@ -146,6 +146,9 @@ fn is_normal(speed: f64) -> bool {
     (speed - 1.0).abs() < 0.001
 }
 
+/// What the menus offer.
+pub const SPEEDS: [f64; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
+
 pub fn speed_text(speed: f64) -> String {
     format!("{speed}×")
 }
