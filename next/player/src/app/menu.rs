@@ -75,6 +75,7 @@ enum Choice {
     Merge,
     AddToMerge,
     Vertical,
+    Gif,
     TrackVolume,
     NewFolder,
     ShowHidden,
@@ -125,6 +126,7 @@ impl Choice {
             Choice::Merge | Choice::MergeAll => icon::merge,
             Choice::AddToMerge => icon::add_to_merge,
             Choice::Vertical => icon::vertical,
+            Choice::Gif => icon::gif,
             Choice::AddSubtitles => icon::open,
             Choice::SubtitleLook => icon::look,
             Choice::TrackVolume => icon::track_volume,
@@ -321,7 +323,7 @@ impl Player {
             self.bin_items(ui, file, ["R", ""], &mut item);
             return choice;
         }
-        if on_the_clip(ui, self.settings.features, &mut item) {
+        if on_the_clip(ui, self.settings.features, false, &mut item) {
             menu_rule(ui);
         }
         item(ui, "Favourite", "B", self.library.is_starred(file), Choice::Favourite);
@@ -353,6 +355,7 @@ impl Player {
             Choice::Share => self.show_share_of(ctx, file),
             Choice::Recode => self.show_recode(ctx, file, None),
             Choice::Vertical => self.show_vertical(ctx, file, None),
+            Choice::Gif => self.show_gif(ctx, file, None),
             Choice::AddToMerge => {
                 let heard = self.is_open(&file).then(|| self.heard_places());
                 self.add_piece(Piece { source: file, range: None, heard });
@@ -440,7 +443,7 @@ impl Player {
                     if with.has(Feature::Trim) {
                         item(ui, "Trim", "T", false, Choice::Trim);
                     }
-                    if on_the_clip(ui, with, &mut item) || with.has(Feature::Trim) {
+                    if on_the_clip(ui, with, true, &mut item) || with.has(Feature::Trim) {
                         menu_rule(ui);
                     }
                     item(ui, "Favourite", "B", false, Choice::Favourite);
@@ -500,7 +503,7 @@ impl Player {
             ui.add_space(4.0);
             let (top, wash) = (ui.cursor().min, ui.painter().add(eframe::egui::Shape::Noop));
             theme::menu_note(ui, "Selection Only", &self.trim.map_or(String::new(), |t| length(t.length())));
-            on_the_clip(ui, with, &mut item);
+            on_the_clip(ui, with, true, &mut item);
             item(ui, "Loop Selection", "", self.settings.loop_playback, Choice::LoopSelection);
             // in the colour of the marks: these are about what lies between them
             let group = Rect::from_min_max(top, pos2(top.x + ui.min_rect().width(), ui.min_rect().bottom()));
@@ -522,7 +525,7 @@ impl Player {
             if with.has(Feature::Trim) {
                 item(ui, "Trim", "T", false, Choice::Trim);
             }
-            let any = on_the_clip(ui, with, &mut item);
+            let any = on_the_clip(ui, with, true, &mut item);
             if !added.is_empty() {
                 item(ui, "Merge", &added, false, Choice::Merge);
             }
@@ -716,6 +719,7 @@ impl Player {
             Choice::Share => self.open_share(ctx, f.now),
             Choice::Recode => self.open_recode(ctx, f.now),
             Choice::Vertical => self.open_vertical(ctx, f.now),
+            Choice::Gif => self.open_gif(ctx, f.now),
             Choice::AddToMerge => self.add_open(f.now),
             Choice::Merge => self.show_merge(ctx),
             Choice::TrackVolume => self.show_volume_of_tracks(),
@@ -772,20 +776,23 @@ fn file_levels(player: &Player) -> bool {
     player.clip.as_ref().is_some_and(|clip| !player.hearing.levels(&clip.path).is_empty())
 }
 
-/// What can be made of the clip, or of the part of it that is marked. False when nothing of that is wanted.
-fn on_the_clip(ui: &mut Ui, with: Features, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) -> bool {
+/// What can be made of the clip, or of the part of it that is marked. `open`: it is the one that keys are about. False when
+/// nothing of that is wanted.
+fn on_the_clip(ui: &mut Ui, with: Features, open: bool, item: &mut impl FnMut(&mut Ui, &str, &str, bool, Choice)) -> bool {
     let all = [
         (Feature::Fit, "Fit For Discord", Choice::Fit),
         (Feature::Blur, "Blur", Choice::Blur),
         (Feature::Upscale, "CTT Upscale", Choice::Upscale),
         (Feature::Vertical, "Vertical Crop", Choice::Vertical),
+        (Feature::Gif, "Export As GIF", Choice::Gif),
         (Feature::Share, "Share", Choice::Share),
         (Feature::Recode, "Re-encode", Choice::Recode),
         (Feature::Merge, "Add To Merge", Choice::AddToMerge),
     ];
     let mut any = false;
     for (_, name, what) in all.into_iter().filter(|(feature, ..)| with.has(*feature)) {
-        item(ui, name, "", false, what);
+        let key = if open && matches!(what, Choice::Gif) { "G" } else { "" };
+        item(ui, name, key, false, what);
         any = true;
     }
     any

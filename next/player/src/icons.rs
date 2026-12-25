@@ -347,6 +347,17 @@ pub mod menu {
         }
     }
 
+    /// The three letters, framed like a picture.
+    pub fn gif(p: &Painter, c: Pos2, color: Color32) {
+        // as heavy as the others they would run into each other
+        const THIN: f32 = 1.25;
+        frame(p, c, color, vec2(7.8, 5.6), 1.5);
+        stroked(p, c, color, THIN, &[(-2.2, -2.3), (-5.0, -2.3), (-5.0, 2.3), (-2.2, 2.3), (-2.2, 0.0)]);
+        stroked(p, c, color, THIN, &[(0.2, -2.8), (0.2, 2.8)]);
+        stroked(p, c, color, THIN, &[(5.2, -2.3), (2.4, -2.3), (2.4, 2.8)]);
+        stroked(p, c, color, THIN, &[(2.4, 0.2), (4.6, 0.2)]);
+    }
+
     /// From one to others.
     pub fn share(p: &Painter, c: Pos2, color: Color32) {
         line(p, c, color, &[(4.4, -4.6), (-4.4, 0.0), (4.4, 4.6)]);
@@ -580,9 +591,9 @@ pub mod menu {
 
     /// All of them, to look at and to compare.
     #[cfg(test)]
-    pub const ALL: [(&str, Icon); 42] = [
+    pub const ALL: [(&str, Icon); 43] = [
         ("trim", trim), ("cut", cut), ("cut and copy", cut_and_copy), ("export", export), ("fit", fit), ("blur", blur), ("upscale", upscale),
-        ("vertical", vertical), ("share", share), ("recode", recode), ("add to merge", add_to_merge), ("merge", merge), ("repeat", repeat),
+        ("vertical", vertical), ("gif", gif), ("share", share), ("recode", recode), ("add to merge", add_to_merge), ("merge", merge), ("repeat", repeat),
         ("repeat part", repeat_part), ("picture", picture), ("star", star), ("star full", star_full), ("copy", copy), ("rename", rename),
         ("show in folder", show_in_folder), ("new folder", new_folder), ("hidden folders", hidden_folders), ("enter", enter), ("unhide", unhide),
         ("hide", hide), ("recycle", recycle), ("restore", restore), ("last cut", last_cut), ("finish", finish), ("newest", newest), ("speed", speed), ("audio", audio),

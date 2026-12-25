@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand};
-use recoder::{BlurEngine, Canceller, CutOptions, Keyframes, Part, MOST_PARTS};
+use recoder::{BlurEngine, Canceller, CutOptions, GifOptions, GifPrefs, Keyframes, Part, MOST_PARTS};
 
 use super::jobs::{Do, Then};
 use super::menu::SAMPLED;
@@ -21,8 +21,8 @@ use crate::input::fresh;
 use crate::later::Later;
 use crate::library::rebased;
 use crate::panels::{
-    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, LookForm, MergeAction, MergeForm, Piece, RecodeAction,
-    RecodeForm, RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
+    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, GifAction, GifForm, Known, LookForm, MergeAction, MergeForm, Piece,
+    RecodeAction, RecodeForm, RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
     EMBED_BYTES,
 };
 use crate::presets::Presets;
@@ -47,6 +47,7 @@ pub enum Panel {
     Blur(Box<BlurForm>, PathBuf),
     Upscale(UpscaleForm, PathBuf),
     Vertical(Box<VerticalForm>, PathBuf),
+    Gif(GifForm, PathBuf),
     Merge(MergeForm),
     /// of the open clip
     Volume(VolumeForm, PathBuf),
@@ -82,6 +83,7 @@ impl Panel {
             Panel::Blur(..) => "blur",
             Panel::Upscale(..) => "upscale",
             Panel::Vertical(..) => "vertical",
+            Panel::Gif(..) => "gif",
             Panel::Merge(_) => "merge",
             Panel::Volume(..) => "volume",
             Panel::Look(_) => "look",
@@ -104,6 +106,7 @@ impl Panel {
             Panel::Blur(form, _) => form.part.as_ref(),
             Panel::Upscale(form, _) => form.part.as_ref(),
             Panel::Vertical(form, _) => form.part.as_ref(),
+            Panel::Gif(form, _) => form.part.as_ref(),
             _ => None,
         }
     }
@@ -123,6 +126,7 @@ impl Panel {
             Panel::Blur(form, file) => all(&mut form.source, file, &mut form.part),
             Panel::Upscale(form, file) => all(&mut form.source, file, &mut form.part),
             Panel::Vertical(form, file) => all(&mut form.source, file, &mut form.part),
+            Panel::Gif(form, file) => all(&mut form.source, file, &mut form.part),
             Panel::Merge(form) => form.sources().collect(),
             Panel::Volume(form, file) => vec![&mut form.source, file],
             Panel::Look(form) => vec![&mut form.source],
@@ -406,6 +410,16 @@ impl Player {
         let form = VerticalForm::new(path.clone(), moment).hearing(tracks).knowing(known(&self.clip, &self.other, &path)).of(part);
         self.show_about(ctx, Panel::Vertical(Box::new(form), path.clone()), &path);
         self.other.unheard = !open;
+    }
+
+    pub(super) fn open_gif(&mut self, ctx: &Context, at: f64) {
+        if let Some((path, part)) = self.subject(at) {
+            self.show_gif(ctx, path, part);
+        }
+    }
+
+    pub(super) fn show_gif(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
+        self.show_about(ctx, Panel::Gif(GifForm::new(path.clone()).of(part), path.clone()), &path);
     }
 
     pub(super) fn show_volume_of_tracks(&mut self) {
@@ -796,6 +810,18 @@ impl Player {
                     self.run(ctx, None, steps, then);
                 }
             },
+            Panel::Gif(form, file) => {
+                let Some(tools) = self.tools.get() else { return true };
+                match panels::gif(ui, form, known(&self.clip, &self.other, file), &mut self.settings, tools) {
+                    None => return false,
+                    Some(GifAction::Cancel) => {}
+                    Some(GifAction::Export) => {
+                        let prefs = GifPrefs { height: self.settings.gif_height, fps: self.settings.gif_fps };
+                        let step = Step::Gif(GifOptions { source: file.clone(), range: form.range(), prefs, target: form.target() });
+                        self.run(ctx, None, vec![step], Then::Gif);
+                    }
+                }
+            }
             Panel::Merge(form) => match panels::merge(ui, form, |file| self.others.known(file), &mut self.settings, encoders) {
                 // the last one has been taken out
                 None if form.pieces().is_empty() => {

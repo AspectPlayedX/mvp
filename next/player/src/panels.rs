@@ -31,6 +31,7 @@ use crate::{folder, folder_art, icons, input, motion};
 
 mod blur;
 mod controls;
+mod gif;
 mod look;
 mod merge;
 mod upscale;
@@ -38,6 +39,7 @@ mod vertical;
 mod volume;
 
 pub use blur::{blur, texture, BlurAction, BlurForm, Render};
+pub use gif::{gif, GifAction, GifForm};
 pub use look::{look, LookForm};
 pub use merge::{merge, MergeAction, MergeForm, Piece};
 pub use upscale::{upscale, UpscaleAction, UpscaleForm};
@@ -186,8 +188,8 @@ impl Outcome {
 
     /// All of it in one line if it is something to heed, for when the outcome itself is out of sight.
     fn notice(&self) -> Option<(String, Color32)> {
-        let color = if self.color == T1 { self.detail_color } else { self.color };
-        (color != T2).then(|| (self.line(" · "), color))
+        let color = [self.color, self.detail_color].into_iter().find(|color| [WARN, ERROR].contains(color))?;
+        Some((self.line(" · "), color))
     }
 }
 
@@ -820,6 +822,12 @@ impl Facts {
         self.info.video.as_ref().is_some_and(|v| ["h264", "hevc", "av1"].contains(&v.codec.as_str()))
     }
 
+    /// " · 148.2 MB · 24.0 s"
+    fn size_and_length(&self) -> String {
+        let length = Some(self.info.duration).filter(|d| *d > 0.0).map(|d| format!(" · {}", length_text(d)));
+        size_text(self.info.size) + &length.unwrap_or_default()
+    }
+
     /// " · H.265 · 148.2 MB"
     fn codec_and_size(&self) -> String {
         let codec = self.info.video.as_ref().map(|v| &v.codec).or(self.info.audio.first().map(|a| &a.codec));
@@ -1243,33 +1251,44 @@ pub fn after_export(ui: &mut Ui, form: &mut AfterExport, settings: &mut Settings
 type Wanted = (CodecKey, u8, &'static str);
 
 /// What a file will weigh with the settings chosen, found out by encoding a few seconds of it in the background.
-#[derive(Default)]
-struct SizeEstimate {
-    wanted: Option<Wanted>,
+struct SizeEstimate<W> {
+    wanted: Option<W>,
     since: f64,
     /// one at a time: a slider dragged to and fro mustn't pile them up
-    running: Option<TestEncode>,
-    known: Vec<(Wanted, Result<u64, String>)>,
+    running: Option<TestEncode<W>>,
+    known: Vec<(W, Result<u64, String>)>,
+    /// the last one that was told
+    last: Option<u64>,
+}
+
+impl<W> Default for SizeEstimate<W> {
+    fn default() -> Self {
+        SizeEstimate { wanted: None, since: 0.0, running: None, known: Vec::new(), last: None }
+    }
 }
 
 /// Given up as soon as nobody waits for it. Until it ends, Windows lets nobody rename or delete the file.
-struct TestEncode {
-    wanted: Wanted,
+struct TestEncode<W> {
+    wanted: W,
     size: Receiver<Result<u64, String>>,
     cancel: Canceller,
 }
 
-impl Drop for TestEncode {
+impl<W> Drop for TestEncode<W> {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
 }
 
-/// The settings must sit still this long, in seconds, before a test encode is worth it.
+/// A slider must sit still this long, in seconds, before a test encode is worth it.
 const STILL: f64 = 0.4;
 
-impl SizeEstimate {
-    fn of(&mut self, ctx: &Context, tools: &Tools, source: &Path, wanted: Wanted) -> Option<&Result<u64, String>> {
+impl<W: Copy + PartialEq> SizeEstimate<W> {
+    /// `still`: so long must it have been the same that is wanted. `begin` prepares the encode, which then runs in a thread.
+    fn of<E>(&mut self, ctx: &Context, wanted: W, still: f64, begin: impl FnOnce() -> E) -> Option<&Result<u64, String>>
+    where
+        E: FnOnce(&Canceller) -> Result<u64, String> + Send + 'static,
+    {
         let now = ctx.input(|i| i.time);
         if self.wanted != Some(wanted) {
             (self.wanted, self.since) = (Some(wanted), now);
@@ -1287,20 +1306,27 @@ impl SizeEstimate {
         }
         let found = self.known.iter().position(|(w, _)| *w == wanted);
         if found.is_none() && self.running.as_ref().is_none_or(|r| r.wanted != wanted) {
-            let wait = STILL - (now - self.since);
+            let wait = still - (now - self.since);
             if wait > 0.0 {
                 ctx.request_repaint_after(Duration::from_secs_f64(wait));
             } else {
                 let ((tx, size), cancel) = (mpsc::channel(), Canceller::default());
-                let (ctx, tools, source, stop) = (ctx.clone(), tools.clone(), source.to_path_buf(), cancel.clone());
+                let (ctx, stop, encode) = (ctx.clone(), cancel.clone(), begin());
                 std::thread::spawn(move || {
-                    let _ = tx.send(recoder::estimate_size(&tools, &source, wanted.0, wanted.1, wanted.2, &stop));
+                    let _ = tx.send(encode(&stop));
                     ctx.request_repaint();
                 });
                 self.running = Some(TestEncode { wanted, size, cancel });
             }
         }
-        found.map(|i| &self.known[i].1)
+        let found = found.map(|i| &self.known[i].1);
+        self.last = found.and_then(|size| size.as_ref().ok()).copied().or(self.last);
+        found
+    }
+
+    /// What was told last, maybe about other settings.
+    fn last(&self) -> Option<u64> {
+        self.last
     }
 }
 
@@ -1310,7 +1336,7 @@ pub struct RecodeForm {
     pub part: Option<CutOptions>,
     /// asked for each time, never remembered
     replace: bool,
-    estimate: SizeEstimate,
+    estimate: SizeEstimate<Wanted>,
 }
 
 impl RecodeForm {
@@ -1352,7 +1378,12 @@ pub fn recode(
         // which one of the graphics card's works takes a while to find out, the processor's always does
         let encoder = if settings.hardware { encoders.map(|e| recoder::pick_encoder(codec, true, &e.usable)) } else { Some(codec.software) };
         let size = encoder.filter(|_| facts.is_some() && problem.is_none()).and_then(|encoder| {
-            form.estimate.of(ui.ctx(), tools, &form.source, (settings.codec, settings.quality, encoder)).cloned()
+            let (codec, quality) = (settings.codec, settings.quality);
+            let size = form.estimate.of(ui.ctx(), (codec, quality, encoder), STILL, || {
+                let (tools, source) = (tools.clone(), form.source.clone());
+                move |cancel| recoder::estimate_size(&tools, &source, codec, quality, encoder, cancel)
+            });
+            size.cloned()
         });
         let outcome = match (problem, facts, size) {
             (Some((says, detail)), ..) => Outcome::error(says, detail),
@@ -1578,8 +1609,7 @@ fn up_to(clip: &FitSource, target: u64, prefs: FitPrefs) -> Option<String> {
 pub fn fit(ui: &mut Ui, form: &mut FitForm, known: Known, settings: &mut Settings, encoders: Option<&EncoderInfo>) -> Option<FitChoice> {
     let problem = picture_problem(known);
     let facts = known.and_then(|k| k.as_ref().ok()).filter(|_| problem.is_none());
-    let length = facts.map(|f| f.info.duration).filter(|d| *d > 0.0).map(|d| format!(" · {}", length_text(d)));
-    let after = facts.map(|f| size_text(f.info.size)).unwrap_or_default() + &length.unwrap_or_default();
+    let after = facts.map(Facts::size_and_length).unwrap_or_default();
     let (name, after, color) = match form.several {
         1 => about(&form.source, form.part.as_ref(), after),
         n => (format!("{n} Clips"), facts.map(|f| format!(" · Longest {}", length_text(f.info.duration))).unwrap_or_default(), T2),
@@ -2257,6 +2287,7 @@ const SHORTCUTS: [&[Group]; 2] = [
                 ("Newest", &["N"]),
                 ("Copy File", &["Ctrl+C"]),
                 ("Copy Frame", &["Ctrl+Shift+C"]),
+                ("Export As GIF", &["G"]),
                 ("Rename", &["F2"]),
                 ("Favourite", &["B"]),
                 (shell::RECYCLE, &["Delete"]),
@@ -2286,7 +2317,12 @@ pub fn shortcuts(ui: &mut Ui, with: Features) -> bool {
                 }
                 ui.painter().text(at + vec2(0.0, 10.0), Align2::LEFT_CENTER, name, theme::strong(12.0), T2);
                 at.y += 20.0;
-                for (does, caps) in keys.iter().filter(|(does, _)| trims || *does != "Copy Frame") {
+                let there = |does: &str| match does {
+                    "Copy Frame" => trims,
+                    "Export As GIF" => with.has(Feature::Gif),
+                    _ => true,
+                };
+                for (does, caps) in keys.iter().filter(|(does, _)| there(does)) {
                     shortcut(ui, Rect::from_min_size(at, vec2(width, 22.0)), does, caps);
                     at.y += 22.0;
                 }
@@ -2622,6 +2658,10 @@ mod tests {
         for part in [None, part()] {
             let (mut s, mut form) = (settings(), VerticalForm::new(source(), 1.0).knowing(known).of(part));
             look("Vertical Crop", Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), &mut Cinema::default()))));
+        }
+        for part in [None, part()] {
+            let (mut s, mut form) = (settings(), GifForm::new(source()).of(part));
+            look("Export As GIF", Room::new(window, Width::Usual, |ui| _ = gif(ui, &mut form, known, &mut s, &tools)));
         }
         let (mut form, mut chosen) = (LookForm::new(source(), 1.0, String::new()), crate::subtitles::Look { plate: true, ..Default::default() });
         look("Visual Options", Room::new(window, Width::Broad, |ui| _ = super::look(ui, &mut form, &mut chosen, &mut Cinema::default(), window)));
@@ -3063,6 +3103,8 @@ mod tests {
             compare(Room::new(window, Width::Usual, |ui| drop(share(ui, &mut form, known.get(), &mut s))));
             let (mut s, mut form) = (settings(), UpscaleForm::new(source.clone()));
             compare(Room::new(window, Width::Usual, |ui| drop(upscale(ui, &mut form, known.get(), &mut s, Some(&encoders)))));
+            let (mut s, mut form) = (settings(), GifForm::new(source.clone()));
+            compare(Room::new(window, Width::Usual, |ui| _ = gif(ui, &mut form, known.get(), &mut s, &tools)));
             let mut s = settings();
             let mut form = BlurForm::new(source.clone(), 1.0, None, Presets::default(), &mut s);
             compare(Room::new(window, Width::Broad, |ui| drop(blur(ui, &mut form, known.get(), &mut s, Some(&encoders), None, None))));
@@ -3350,6 +3392,101 @@ mod tests {
         assert_eq!(size(&room), None, "nothing is said about settings not tried yet");
         room.press(Key::ArrowRight);
         assert_eq!(size(&room), first, "and what was found out is remembered");
+    }
+
+    #[test]
+    fn a_gif_offers_what_the_clip_has_and_remembers_what_was_picked() {
+        let of = |width: u32, height: u32, fps: f64| recording(|i| i.video.iter_mut().for_each(|v| (v.width, v.height, v.fps) = (width, height, fps)));
+        let tools = no_tools();
+        let heights = ["1080p", "720p", "480p", "360p", "240p"];
+        let rates = ["30 FPS", "25 FPS", "20 FPS", "15 FPS", "10 FPS"];
+        for (facts, auto, listed, shape) in [
+            (of(2560, 1440, 60.0), ["480p", "20 FPS"], [5, 5], "854 × 480 · 20 FPS"),
+            (of(1080, 1920, 30_000.0 / 1001.0), ["480p", "20 FPS"], [5, 5], "480 × 854 · 20 FPS"),
+            (of(852, 480, 24.0), ["480p", "20 FPS"], [3, 3], "852 × 480 · 20 FPS"),
+            (of(320, 180, 12.0), ["180p", "12 FPS"], [0, 1], "320 × 180 · 12 FPS"),
+        ] {
+            // what was picked for a larger clip counts as Auto here
+            let saved = Settings { gif_height: (listed[0] < 5).then_some(1080), gif_fps: (listed[1] < 5).then_some(30), ..Settings::default() };
+            let (mut s, mut form) = (saved.clone(), GifForm::new(native_path("C:\\v\\a.mp4")));
+            let mut room = Room::new(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, Some(&facts), &mut s, &tools));
+            for ((row, all), (auto, count)) in [("Resolution", heights), ("Frame Rate", rates)].into_iter().zip(auto.into_iter().zip(listed)) {
+                room.click(&format!("{row}: Auto, {auto}"));
+                let there: Vec<&str> = all.into_iter().filter(|name| room.has(name)).collect();
+                assert_eq!(there, all[all.len() - count..], "{shape}");
+                room.press(Key::Escape);
+                room.wait(0.2);
+            }
+            assert!(room.nodes.iter().any(|n| n.name.contains("Size Unknown")) && room.find("Export").usable, "nothing to measure with: {:?}", room.nodes);
+            drop(room);
+            assert!(s == saved);
+        }
+        let (mut s, mut form, known) = (Settings::default(), GifForm::new(native_path("C:\\v\\a.mp4")).of(part(1.0, 3.0)), Cell::new(None));
+        assert_eq!((form.target().extension().unwrap().to_str(), form.range()), (Some("gif"), Some((1.0, 3.0))));
+        let asked = Cell::new(false);
+        let mut room = Room::new(HIGH, Width::Usual, |ui| asked.set(matches!(gif(ui, &mut form, known.get(), &mut s, &tools), Some(GifAction::Export)) || asked.get()));
+        // before anything is known about the clip there is everything
+        room.click("Resolution: Auto");
+        room.click("720p");
+        known.set(facts());
+        room.wait(0.2);
+        room.click("Frame Rate: Auto, 20 FPS");
+        room.click("10 FPS");
+        assert!(room.has("Resolution: 720p") && room.has("Frame Rate: 10 FPS") && room.has("Selection 0:01.000 – 0:03.000 · 2.0 s"), "{:?}", room.nodes);
+        room.ctx.memory_mut(|m| m.focused().into_iter().for_each(|f| m.surrender_focus(f)));
+        room.press(Key::Enter);
+        assert!(asked.get(), "it costs nobody anything");
+        drop(room);
+        assert_eq!((s.gif_height, s.gif_fps), (Some(720), Some(10)));
+        for (facts, says) in [(recording(|i| i.duration = 0.0), "Length Unknown"), (recording(|i| i.video = None), "No Picture")] {
+            let mut form = GifForm::new(native_path("C:\\v\\a.b.mp4"));
+            assert_eq!(form.target(), native_path("C:\\v\\a.b.gif"));
+            assert_eq!(promise(&Room::new(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, Some(&facts), &mut s, &tools)), &["Export"]), (says.into(), "no"));
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_gif_stays_in_sight_while_another_is_measured() {
+        let Some(tools) = tools() else { return };
+        let folder = Folder::new("gif");
+        let file = folder.0.join("film.mp4");
+        film(&tools, &file);
+        let known = Some(Facts::read(&tools, &file, &Canceller::default()));
+        let (mut s, mut form) = (Settings::default(), GifForm::new(file.clone()));
+        let mut room = Room::open(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, known.as_ref(), &mut s, &tools));
+        let said = |room: &Room, shape: &str| {
+            let line = room.nodes.iter().find(|n| n.role == Role::Label && n.name.ends_with(shape)).unwrap_or_else(|| panic!("no {shape} in {:?}", room.nodes));
+            line.name.strip_suffix(shape).unwrap().trim_end_matches(", ").to_owned()
+        };
+        room.frame(vec![], 0.02);
+        assert_eq!(said(&room, "320 × 180 · 20 FPS"), "", "the size takes a moment, its shape doesn't");
+        let until = |room: &mut Room, shape: &str, before: &str| {
+            let since = std::time::Instant::now();
+            while said(room, shape) == before {
+                assert!(since.elapsed() < Duration::from_secs(60), "{:?}", room.nodes);
+                std::thread::sleep(Duration::from_millis(20));
+                room.frame(vec![], 0.02);
+            }
+            said(room, shape)
+        };
+        let first = until(&mut room, "320 × 180 · 20 FPS", "");
+        assert!(first.starts_with('~') && first.ends_with("B"), "{first}");
+        room.click("Frame Rate: Auto, 20 FPS");
+        room.click("10 FPS");
+        let second = until(&mut room, "320 × 180 · 10 FPS", &first);
+        assert!(second.starts_with('~') && second != first);
+        // what is known already is there at once
+        room.click("Frame Rate: 10 FPS");
+        room.click("Auto");
+        assert_eq!(said(&room, "320 × 180 · 20 FPS"), first);
+        room.click("Frame Rate: Auto, 20 FPS");
+        room.click("15 FPS");
+        assert_ne!(said(&room, "320 × 180 · 15 FPS"), "", "the one before stays until the new one is there");
+        // whoever closes it can move the clip
+        drop(room);
+        drop(form);
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::rename(&file, folder.0.join("other.mp4")).unwrap();
     }
 
     #[test]
@@ -3803,6 +3940,15 @@ mod tests {
         assert!(!room.has("Blurred, 19.3 MB"), "it is about something else now");
         room.click("Close Menu");
         assert!(matches!(asked.take()[..], [BlurAction::Close]));
+    }
+
+    #[test]
+    fn a_key_is_only_told_of_where_it_does_something() {
+        for (without, there) in [("", [true, true]), ("gif", [true, false]), ("trim", [false, false])] {
+            let room = Room::new(HIGH, Width::Wide, |ui| _ = shortcuts(ui, Features::parse(without)));
+            let told = ["Copy Frame", "Export As GIF"].map(|does| room.nodes.iter().any(|n| n.name.starts_with(does)));
+            assert_eq!(told, there, "without {without}");
+        }
     }
 
     #[test]

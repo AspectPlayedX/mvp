@@ -11,6 +11,7 @@ mod ffmpeg;
 mod fit;
 mod frame;
 mod frames;
+mod gif;
 mod job;
 mod loud;
 mod merge;
@@ -28,6 +29,7 @@ pub use ffmpeg::{find_tools, list_encoders, probe_hardware, HardwareResult, Tool
 pub use fit::{fit, fit_file_name, plan_fit, probe_fit, Clarity, Encoding, FitAction, FitEvent, FitOptions, FitPlan, FitPrefs, FitSource, Fitted, FIT_FPS, FIT_HEIGHTS};
 pub use frame::{grab_frame, grab_small_frame, Picture};
 pub use frames::{keyframes, keyframes_near, Keyframes};
+pub use gif::{estimate_gif, gif, GifOptions, GifPrefs, GIF_FPS, GIF_HEIGHTS};
 pub use job::{Canceller, OnCancel};
 pub use loud::{loudness, Loudness, MOST_TRACKS};
 pub use merge::{merge, merged, vertical, vertical_frame, MergeOptions, Part, VerticalOptions, MOST_PARTS, VERTICAL};

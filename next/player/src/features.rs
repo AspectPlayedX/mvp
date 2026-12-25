@@ -7,6 +7,7 @@ pub enum Feature {
     Blur,
     Upscale,
     Vertical,
+    Gif,
     Share,
     Recode,
     Merge,
@@ -16,11 +17,12 @@ pub enum Feature {
 }
 
 /// What can be chosen one by one, as it is called.
-pub const TOOLS: [(Feature, &str); 8] = [
+pub const TOOLS: [(Feature, &str); 9] = [
     (Feature::Fit, "Fit For Discord"),
     (Feature::Blur, "Blur"),
     (Feature::Upscale, "CTT Upscale"),
     (Feature::Vertical, "Vertical Crop"),
+    (Feature::Gif, "Export As GIF"),
     (Feature::Share, "Share"),
     (Feature::Recode, "Re-encode"),
     (Feature::Merge, "Merge"),
@@ -28,11 +30,12 @@ pub const TOOLS: [(Feature, &str); 8] = [
 ];
 
 /// How they are written down.
-const KEYS: [(Feature, &str); 9] = [
+const KEYS: [(Feature, &str); 10] = [
     (Feature::Fit, "fit"),
     (Feature::Blur, "blur"),
     (Feature::Upscale, "upscale"),
     (Feature::Vertical, "vertical"),
+    (Feature::Gif, "gif"),
     (Feature::Share, "share"),
     (Feature::Recode, "recode"),
     (Feature::Merge, "merge"),
@@ -51,9 +54,12 @@ impl Features {
     /// Nothing that needs ffmpeg.
     #[allow(dead_code)]
     pub fn player_only() -> Features {
-        let mut only = Features::default();
-        KEYS.iter().filter(|(feature, _)| *feature != Feature::Volume).for_each(|(feature, _)| only.set(*feature, false));
-        only
+        Features::default().without_ffmpeg()
+    }
+
+    fn without_ffmpeg(mut self) -> Features {
+        KEYS.iter().filter(|(feature, _)| *feature != Feature::Volume).for_each(|(feature, _)| self.set(*feature, false));
+        self
     }
 
     pub fn has(self, feature: Feature) -> bool {
@@ -71,7 +77,8 @@ impl Features {
         for name in without.split(',').map(str::trim) {
             KEYS.iter().filter(|(_, key)| *key == name).for_each(|(feature, _)| features.set(*feature, false));
         }
-        features
+        // a list from before there was one of the tools doesn't name that one
+        if features.has(Feature::Trim) { features } else { features.without_ffmpeg() }
     }
 
     /// The same list again.
@@ -104,7 +111,7 @@ mod tests {
         again.set(Feature::Blur, true);
         assert_eq!(again, Features::default());
         // each has a bit and a word of its own
-        for (feature, key) in KEYS {
+        for (feature, key) in KEYS.into_iter().filter(|(feature, _)| *feature != Feature::Trim) {
             assert_eq!(Features::parse(key).without(), key);
             assert!(KEYS.iter().all(|(other, _)| Features::parse(key).has(*other) == (*other != feature)));
         }
@@ -115,5 +122,8 @@ mod tests {
         let only = Features::player_only();
         assert!(only.has(Feature::Volume));
         assert_eq!(KEYS.iter().filter(|(feature, _)| only.has(*feature)).count(), 1);
+        // it stays one when there are new tools, which no older list leaves out
+        assert_eq!(Features::parse("fit,blur,upscale,vertical,share,recode,merge,trim"), only);
+        assert!(!Features::parse("trim,volume").has(Feature::Volume));
     }
 }

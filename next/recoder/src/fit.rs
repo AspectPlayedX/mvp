@@ -183,7 +183,7 @@ fn bpp(kbps: u32, w: u32, h: u32, fps: f64) -> f64 {
 }
 
 /// The picture at this many lines, never larger than the source. An upright picture counts by its width.
-fn sized((w, h): (u32, u32), lines: u32) -> (u32, u32) {
+pub(crate) fn sized((w, h): (u32, u32), lines: u32) -> (u32, u32) {
     let scale = lines.min(w.min(h)) as f64 / w.min(h) as f64;
     (even(w as f64 * scale), even(h as f64 * scale))
 }
@@ -458,10 +458,7 @@ impl Job<'_> {
     fn filters(&self, e: &Encoding) -> String {
         let mut chain = Vec::new();
         if let Some(s) = self.stretch {
-            // the clock starts where reading does, half a gap after the keyframe
-            let at = |t: f64| t - s.key - 2.0 * GAP;
-            let end = if s.end.is_finite() { format!(":end={:.6}", at(s.end)) } else { String::new() };
-            chain.push(format!("trim=start={:.6}{end},setpts=PTS-STARTPTS", at(s.start)));
+            chain.push(s.frames());
         }
         if e.change_fps {
             // before anything that costs time per frame

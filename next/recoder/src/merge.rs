@@ -149,10 +149,7 @@ impl Ready {
     fn frames(&self, rate: &str) -> Vec<String> {
         let mut chain = Vec::new();
         if let Some(s) = self.stretch {
-            // the clock starts where reading does, half a gap after the keyframe
-            let at = |t: f64| t - s.key - 2.0 * GAP;
-            let end = if s.end.is_finite() { format!(":end={:.6}", at(s.end)) } else { String::new() };
-            chain.push(format!("trim=start={:.6}{end},setpts=PTS-STARTPTS", at(s.start)));
+            chain.push(s.frames());
         }
         // one that begins a little late would let the sound run ahead
         chain.push(format!("fps={rate}:start_time=0"));

@@ -226,7 +226,7 @@ fn patiently(mut act: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()
 /// Is this exactly a name that `Work` gives? ".clip.cut-temp.mp4" is, "my.cut-temp.mp4" and ".cut-temp.mp4" are not.
 fn is_ours(name: &str) -> bool {
     let Some(name) = name.strip_prefix('.') else { return false };
-    let whole = |rest: &str| VIDEO_SUFFIXES.contains(&rest) || AUDIO_SUFFIXES.contains(&rest);
+    let whole = |rest: &str| VIDEO_SUFFIXES.contains(&rest) || AUDIO_SUFFIXES.contains(&rest) || rest == ".gif";
     Kind::ALL.iter().any(|(kind, word)| {
         // the last one counts: a clip may be called ".a.cut-temp" itself
         let Some((stem, rest)) = name.rsplit_once(&format!(".{word}")) else { return false };
@@ -387,7 +387,7 @@ pub(crate) mod tests {
     #[test]
     fn sweeps_only_our_own_old_files() {
         let dir = folder("sweep");
-        let ours = [".clip.cut-temp.mp4", ".a.b.cut-temp-head.mp4", ".x.cut-temp-list.txt", ".clip.fit-temp.mp4", ".clip.recode-temp.webm", ".s.cut-temp.m4a", ".old.cut-temp-rest.ts"];
+        let ours = [".clip.cut-temp.mp4", ".a.b.cut-temp-head.mp4", ".x.cut-temp-list.txt", ".clip.fit-temp.mp4", ".clip.recode-temp.webm", ".clip.recode-temp.gif", ".s.cut-temp.m4a", ".old.cut-temp-rest.ts"];
         let theirs = [
             "clip.cut-temp.mp4", ".cut-temp.mp4", ".clip.cut-temp", ".clip.cut-temp.txt", ".clip.cut-temp-notes.txt", ".clip.fit-temp-head.mp4", ".clip.mp4",
             "clip.mp4", "clip.mp4.recode-old", ".clip.cut-temp-head.mp4.bak",

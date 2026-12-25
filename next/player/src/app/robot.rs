@@ -319,6 +319,7 @@ impl super::Player {
             Some("blur") => self.open_blur(ctx, at),
             Some("upscale") => self.open_upscale(ctx, at),
             Some("vertical") => self.open_vertical(ctx, at),
+            Some("gif") => self.open_gif(ctx, at),
             Some("merge") => self.show_merge(ctx),
             Some("volume") => self.show_volume_of_tracks(),
             Some("look") => self.show_look(),

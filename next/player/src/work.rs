@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::Context;
 use recoder::{
-    BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions, CutOptions, Event, FitEvent, FitOptions, FitPrefs, MediaInfo, MergeOptions, Part,
-    Picture, Scaler, Scratch, Tools, UpscaleOptions, VerticalOptions,
+    BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions, CutOptions, Event, FitEvent, FitOptions, FitPrefs, GifOptions, MediaInfo, MergeOptions,
+    Part, Picture, Scaler, Scratch, Tools, UpscaleOptions, VerticalOptions,
 };
 
 use crate::chosen::same_file;
@@ -77,6 +77,8 @@ pub enum Step {
     Merge { parts: Vec<Part>, apart: bool, target: PathBuf, hardware: bool },
     /// An upright video of a piece of the picture. `at`: where that is, 0-1.
     Vertical { part: Part, apart: bool, at: f64, target: PathBuf, hardware: bool },
+    /// A GIF of a clip or a stretch of one, without its sound.
+    Gif(GifOptions),
     Upload { host: Host, userhash: Option<String> },
     /// The original goes to the Recycle Bin, and what the step before has made next to it gets its name. A clip that fits
     /// already stays where it is. `part`: see `Swap`.
@@ -375,6 +377,11 @@ impl Job<'_> {
                     let options = VerticalOptions { part, apart, at, target, hardware, encoders };
                     let made = recoder::vertical(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
                     self.finish(Made::of(made, &self.loud));
+                }
+                Step::Gif(options) => {
+                    self.begin("Exporting GIF", file_name(&options.target))?;
+                    let made = recoder::gif(self.tools, &options, self.cancel, &mut |share| self.progress(share))?;
+                    self.finish(Made::of(made, &[]));
                 }
                 Step::Upload { host, userhash } => {
                     if !self.levels.is_empty() {
@@ -999,6 +1006,23 @@ mod tests {
             assert_eq!(heard.said, ["Cropping: tall.mp4".into(), format!("made {}", file_name(&made.file)), "finished".into()]);
             assert_eq!((made.width, made.height, &made.levels), (1080, 1920, &levels));
         }
+    }
+
+    #[test]
+    fn a_gif_is_made_beside_the_clip_and_nothing_is_left_of_one_that_is_called_off() {
+        let Some(room) = Room::new("gif") else { return };
+        let step = |range| Step::Gif(GifOptions { source: room.clip.clone(), range, prefs: Default::default(), target: room.clip.with_extension("gif") });
+        let heard = room.run(WORLD, vec![step(None)], &Canceller::default(), |_| {});
+        assert_eq!(heard.said, ["Exporting GIF: clip.gif", "made clip.gif", "finished"]);
+        let made = &heard.made[0];
+        assert_eq!((made.width, made.height, made.fps, made.levels.len()), (640, 360, 20.0, 0));
+        assert!((made.length - 3.0).abs() < 0.02, "{made:?}");
+        let heard = room.run(WORLD, vec![step(Some((1.0, 2.0)))], &Canceller::default(), |_| {});
+        assert!((heard.made[0].length - 1.0).abs() < 0.02, "{:?}", heard.said);
+        let cancel = Canceller::default();
+        let heard = room.run(WORLD, vec![step(None)], &cancel, |msg| if matches!(msg, Msg::Progress(_)) { cancel.cancel() });
+        assert_eq!(heard.said, ["Exporting GIF: clip.gif", "failed: Cancelled", "finished"]);
+        assert_eq!(room.files(), ["clip (2).gif", "clip.gif", "clip.mp4"]);
     }
 
     #[test]

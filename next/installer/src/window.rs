@@ -42,13 +42,13 @@ const PAD: f32 = 8.0;
 const KINDS_ABOVE: f32 = 164.0;
 const KINDS_HIGH: f32 = 28.0;
 const WORDS_ABOVE: f32 = 124.0;
-const WORD_HIGH: f32 = 36.0;
+const WORD_HIGH: f32 = 32.0;
 /// And so far below the pane the bar.
 const BAR_BELOW: f32 = 20.0;
 const BAR_HIGH: f32 = 32.0;
 /// What the letters stand on: in the kinds and the words from their upper edge, in the bar from the end of the pane.
 const KIND_STANDS: f32 = 19.0;
-const WORD_STANDS: f32 = 28.0;
+const WORD_STANDS: f32 = 26.0;
 const BAR_STANDS: f32 = 43.0;
 /// Between the name and what is said beside it, and between two things that are said.
 const AFTER_NAME: f32 = 16.0;
@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(told_of(some), None);
         press(&mut some, Feature::Upscale);
         press(&mut some, Feature::Merge);
-        assert_eq!((told(some).as_str(), some.without().as_str()), ("6 Tools", "upscale,merge"));
+        assert_eq!((told(some).as_str(), some.without().as_str()), ("7 Tools", "upscale,merge"));
         // all of them again is everything
         press(&mut some, Feature::Merge);
         press(&mut some, Feature::Upscale);
@@ -1611,16 +1611,16 @@ mod tests {
     fn tab_goes_from_the_top_to_the_bottom() {
         let mut tried = Tried::new(Stage::Ready, false);
         let mut names = Vec::new();
-        for _ in 0..14 {
+        for _ in 0..15 {
             tried.key(Key::Tab);
             let focused = tried.ctx.memory(|m| m.focused()).and_then(|id| tried.ctx.read_response(id)).map(|r| r.rect.center());
             names.push(focused.unwrap_or_default());
         }
-        // the two kinds, the eight words, then the foot and the corner
+        // the two kinds, the nine words, then the foot and the corner
         assert!(names[0].y == names[1].y && names[0].x < names[1].x);
-        assert!(names[1..10].windows(2).all(|w| w[1].y > w[0].y), "{names:?}");
-        assert!(names[10].y == names[11].y && names[10].x < names[11].x && names[11].distance(MAIN) < 60.0, "{names:?}");
-        assert!(names[12].y < TITLE && names[12].x < names[13].x);
+        assert!(names[1..11].windows(2).all(|w| w[1].y > w[0].y), "{names:?}");
+        assert!(names[11].y == names[12].y && names[11].x < names[12].x && names[12].distance(MAIN) < 60.0, "{names:?}");
+        assert!(names[13].y < TITLE && names[13].x < names[14].x);
         // a word with the focus takes Enter for itself, and Space
         let mut tried = Tried::new(Stage::Ready, false);
         (0..3).for_each(|_| drop(tried.key(Key::Tab)));

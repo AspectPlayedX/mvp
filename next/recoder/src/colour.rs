@@ -61,10 +61,10 @@ fn ordinary() -> Colour {
 }
 
 /// Filters from the picture as it is decoded to one of `width` x `height` that every screen shows right.
-/// `format` is ffmpeg's name for the pixels wanted, "yuv420p" for video and "rgba" for a still.
+/// `format` is ffmpeg's name for the pixels wanted: "yuv420p" for video, "rgba" for a still, "bgra" for the pictures of a GIF.
 pub(crate) fn for_every_screen(video: &Video, filters: Filters, width: u32, height: u32, format: &str) -> Vec<String> {
     let from = assumed(video);
-    let still = format == "rgba";
+    let still = format != "yuv420p";
     let resized = (width, height) != (video.width, video.height) || video.stretched;
     let resize = resized.then(|| format!("scale={width}:{height}:flags=lanczos"));
     let mut chain = Vec::new();

@@ -4,7 +4,7 @@ What [MVP](../README.md) does, and how to work on it. Installing it replaces the
 
 - `player/` – the window: libmpv for the picture, egui for everything on it
 - `egl/` – a small DLL between the player and ANGLE, see below; `glutin-winit/` is somebody else's crate with one switch of ours
-- `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of MVP's port of shujaly's Recoder
+- `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, making GIFs, fitting to a size and measuring loudness with ffmpeg; grew out of MVP's port of shujaly's Recoder
 
 ## Running
 
@@ -134,8 +134,9 @@ Worth knowing before changing them:
 | Newest | N | Audio track | A |
 | Copy file | Ctrl+C | Subtitles | S |
 | Copy frame | Ctrl+Shift+C | Fullscreen | F, F11, Enter, double-click |
-| Rename | F2, double-click on its name | Shortcuts | F1 |
-| Favourite | B | Back | Esc |
+| Export as GIF | G | Shortcuts | F1 |
+| Rename | F2, double-click on its name | Back | Esc |
+| Favourite | B | | |
 | Recycle | Delete | | |
 | Restore, from the Recycle Bin | R | | |
 | Undo | Ctrl+Z | | |
@@ -176,10 +177,11 @@ Before the folders of the chosen directory is the Recycle Bin, or the Trash on L
 - macOS only lets MVP look into the Trash once it has Full Disk Access, in System Settings, Privacy & Security. Until then a click opens the Trash in Finder.
 - On Linux the trash of network drives isn't shown.
 
-## Merge, vertical crop and track volume
+## Merge, vertical crop, GIF and track volume
 
 - **Merge** makes one video of several clips: of those selected on the start screen, or of whatever `Add To Merge` has collected, which while trimming is the selection. The largest clip sets the size, the fastest the frame rate.
 - **Vertical Crop** makes a 1080 × 1920 video of the part of the picture inside the frame. The clip plays in the dialog, with its own timeline and volume.
+- **Export As GIF** makes a GIF of the clip, or while trimming of the selection. It says beforehand about how large the file will be, measured on a few frames of the clip, and says so anew for every resolution and frame rate. `Auto` is 480p at 20 FPS, or what the clip has if that is less. The GIF lies beside the clip, plays over and over and has no sound.
 - **Track Volume**, under Audio, sets how loud each audio track is, from 0 to 200%. It is heard at once, applies to everything made of the clip, and lasts until the player is closed.
 
 ## Watching

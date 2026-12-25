@@ -68,6 +68,7 @@ pub enum Then {
     Upscale,
     Merge,
     Vertical,
+    Gif,
     /// What came out has taken the place of the clip it was made of, and is opened if that one was.
     Replace,
     /// The same with what was made before.
@@ -117,6 +118,7 @@ impl Errand {
         match self.steps.first() {
             Some(Step::Cut(cut)) => (vec![cut.source.clone()], true),
             Some(Step::Vertical { part, .. }) => (vec![part.source.clone()], from(part)),
+            Some(Step::Gif(gif)) => (vec![gif.source.clone()], gif.range.is_some()),
             Some(Step::Merge { parts, .. }) => {
                 let mut clips: Vec<PathBuf> = Vec::new();
                 for part in parts {
@@ -159,6 +161,7 @@ impl Errand {
                 Step::Cut(cut) => is(&cut.source),
                 Step::Merge { parts, .. } => parts.iter().any(|part| is(&part.source)),
                 Step::Vertical { part, .. } => is(&part.source),
+                Step::Gif(gif) => is(&gif.source),
                 _ => false,
             })
     }
@@ -200,6 +203,7 @@ impl Errand {
                 Step::Cut(cut) => files.push(&mut cut.source),
                 Step::Merge { parts, .. } => files.extend(parts.iter_mut().map(|part| &mut part.source)),
                 Step::Vertical { part, .. } => files.push(&mut part.source),
+                Step::Gif(gif) => files.push(&mut gif.source),
                 Step::Replace { original, .. } => files.push(original),
                 Step::Exchange(swaps) => files.extend(swaps.iter_mut().flat_map(files_of)),
                 _ => {}
@@ -697,6 +701,7 @@ fn failure(errand: &Errand, step: &str) -> &'static str {
         (_, "Upscaling") => "Upscale Failed",
         (_, "Merging") => "Merge Failed",
         (_, "Cropping") => "Crop Failed",
+        (_, "Exporting GIF") => "GIF Failed",
         _ => "Replace Failed",
     }
 }
@@ -1193,6 +1198,11 @@ impl Player {
                     self.jobs.exchange = Some((errand.ticket, says.clone(), replace.1.clone()));
                 }
                 self.done(title, says, vec![first, replace], Some(made.file));
+            }
+            // nothing that could take the clip's place
+            Then::Gif => {
+                let buttons = vec![("Play", Do::Play(made.file.clone())), ("Copy", Do::Copy(made.file.clone(), Heard::default()))];
+                self.done("GIF Exported", facts(&made), buttons, Some(made.file));
             }
             // told of together with the others
             Then::Exchange if late => self.jobs.batch.replaced += swapped.len(),
@@ -1725,7 +1735,7 @@ mod tests {
     use super::super::dialogs::in_place;
     use super::*;
     use crate::desktop::native_path;
-    use recoder::CodecKey;
+    use recoder::{CodecKey, GifOptions};
     use std::sync::mpsc::channel;
 
     fn errand(clip: Option<&str>, step: Step, then: Then) -> Errand {
@@ -1849,6 +1859,8 @@ mod tests {
         let twice = vec![part("a", None), part("b", Some((1.0, 2.0))), part("a", Some((0.0, 1.0)))];
         assert_eq!(merge(twice).sources(), (named(&["a", "b"]), false));
         assert_eq!(merge(vec![part("b", Some((1.0, 2.0))), part("b", None)]).sources(), (named(&["b"]), true));
+        let mut gif = errand(None, Step::Gif(GifOptions { source: "a".into(), range: Some((1.0, 2.0)), ..Default::default() }), Then::Gif);
+        assert_eq!((gif.sources(), gif.reads(Path::new("a")), gif.is_long(), gif.files().len()), ((named(&["a"]), true), true, true, 1));
         let swap = |originals: &[&str]| exchange(originals, "made").swaps().to_vec();
         assert_eq!(replace_button(swap(&["a"])).0, panels::REPLACE);
         assert_eq!(replace_button(swap(&["a", "b"])).0, panels::REPLACE_ALL);

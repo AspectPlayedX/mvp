@@ -137,6 +137,12 @@ impl Player {
         if pressed(Key::S) {
             self.next_subtitles(f.now);
         }
+        if self.settings.features.has(Feature::Gif) && pressed(Key::G) {
+            match &self.clip {
+                Some(clip) if folder::in_bin(&clip.path) => self.say(RESTORE_FIRST.into(), f.now),
+                _ => self.open_gif(ctx, f.now),
+            }
+        }
         self.copy_keys(ctx, &now, f.now);
         if self.trim.is_some() {
             self.trim_keys(ctx, f);

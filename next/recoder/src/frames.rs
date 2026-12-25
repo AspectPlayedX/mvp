@@ -167,6 +167,15 @@ pub(crate) struct Stretch {
     pub end: f64,
 }
 
+impl Stretch {
+    /// Filters that let only its own frames through, from 0 on, where reading begins half a gap after the keyframe.
+    pub fn frames(&self) -> String {
+        let at = |t: f64| t - self.key - 2.0 * GAP;
+        let end = if self.end.is_finite() { format!(":end={:.6}", at(self.end)) } else { String::new() };
+        format!("trim=start={:.6}{end},setpts=PTS-STARTPTS", at(self.start))
+    }
+}
+
 pub(crate) fn stretch(tools: &Tools, info: &MediaInfo, start: f64, end: f64) -> Result<Stretch, String> {
     if end - start < SHORTEST {
         return Err("Selection Too Short".into());
@@ -178,7 +187,7 @@ pub(crate) fn stretch(tools: &Tools, info: &MediaInfo, start: f64, end: f64) -> 
 }
 
 /// "2.000000,1.966667,K__". One that is only there in part, where a file breaks off, doesn't count.
-fn parse_frame(line: &str, start: f64) -> Option<Frame> {
+pub(crate) fn parse_frame(line: &str, start: f64) -> Option<Frame> {
     let mut parts = line.trim().split(',');
     let (shown, decoded) = (parts.next()?.parse(), parts.next()?.parse());
     let flags = parts.next().filter(|flags| !flags.contains('C'))?;

@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use recoder::{
-    blur, blurred_frame, convert, count_tracks, cut, cut_file_name, find_tools, fit, grab_frame, keyframes, keyframes_near, list_encoders, merge, plan_fit, probe, probe_hardware, upscale, vertical, BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions,
-    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, Keyframes, MediaInfo, MergeOptions, Part, Reel, Scaler, ToolSource, Tools, UpscaleOptions, VerticalOptions, Way,
+    blur, blurred_frame, convert, count_tracks, cut, cut_file_name, estimate_gif, find_tools, fit, gif, grab_frame, keyframes, keyframes_near, list_encoders, merge, plan_fit, probe, probe_hardware, upscale, vertical, BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions,
+    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, GifOptions, GifPrefs, Keyframes, MediaInfo, MergeOptions, Part, Reel, Scaler, ToolSource, Tools, UpscaleOptions, VerticalOptions, Way,
 };
 
 const DAMAGED: &str = "File Is Damaged Or Incomplete";
@@ -128,6 +128,17 @@ impl Room {
         fit(&self.tools, options, &Canceller::default(), |_| {}).unwrap().info
     }
 
+    /// Beside the clip, under its name.
+    fn gif(&self, source: &Path, range: Option<(f64, f64)>, height: Option<u32>, fps: Option<u32>) -> MediaInfo {
+        gif(&self.tools, &animated(source, range, height, fps), &Canceller::default(), &mut |_| {}).unwrap()
+    }
+
+    /// How long each frame of it is shown, in hundredths of a second.
+    fn delays(&self, path: &Path) -> Vec<u32> {
+        let out = Command::new(self.tools.ffprobe.as_ref().unwrap()).args(["-v", "error", "-show_entries", "packet=duration_time", "-of", "csv=p=0"]).arg(path).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(|line| (line.trim().parse::<f64>().unwrap() * 100.0).round() as u32).collect()
+    }
+
     fn converted(&self, source: &Path, codec: CodecKey, heard: Option<Vec<usize>>) -> Result<MediaInfo, String> {
         let mut result = Err("nothing came".into());
         convert(&self.tools, &recode(source, codec, heard), &Canceller::default(), |event| {
@@ -141,6 +152,10 @@ impl Room {
 
 fn recode(source: &Path, codec: CodecKey, heard: Option<Vec<usize>>) -> ConvertOptions {
     ConvertOptions { sources: vec![source.to_path_buf()], codec, slider: 50, hardware: false, encoders: vec![], heard, levels: Vec::new(), destination: None }
+}
+
+fn animated(source: &Path, range: Option<(f64, f64)>, height: Option<u32>, fps: Option<u32>) -> GifOptions {
+    GifOptions { source: source.to_path_buf(), range, prefs: GifPrefs { height, fps }, target: source.with_extension("gif") }
 }
 
 /// How far apart two pictures are on average.
@@ -414,7 +429,11 @@ fn clips_from_phones_come_out_upright_everywhere() {
     alike(&fitted.path, 0, 90, "fit");
     let recoded = room.converted(&source, CodecKey::H265, None).unwrap();
     alike(&recoded.path, 0, 90, "re-encode");
-    for (made, size) in [(fitted, (180, 320)), (recoded, (360, 640))] {
+    // twenty of thirty frames a second, and a part of them
+    let turned = room.gif(&source, Some((1.0, 2.0)), Some(240), None);
+    let frames = room.frames(&turned.path, small);
+    assert!(frames.len() == 20 && apart(&frames[0], &whole[30]) < 8.0 && apart(&frames[10], &whole[45]) < 8.0, "the GIF is turned");
+    for (made, size) in [(fitted, (180, 320)), (recoded, (360, 640)), (turned, (240, 426))] {
         let video = made.video.unwrap();
         assert_eq!(((video.width, video.height), video.rotation), (size, 0));
     }
@@ -503,6 +522,8 @@ fn hdr_is_as_bright_as_it_was_meant() {
     assert_eq!((kept.colour, kept.pix_fmt.as_str()), (info.video.as_ref().unwrap().colour.clone(), "yuv420p10le"));
     let still = grab_frame(&room.tools, &info, 1.0).unwrap();
     assert!(still.rgba[..3].iter().all(|c| *c > 200), "{:?}", &still.rgba[..4]);
+    let brightness = room.frames(&room.gif(&source, None, None, None).path, (32, 18))[20][300];
+    assert!(brightness > 200, "GIF: white has become {brightness}");
 }
 
 #[test]
@@ -662,6 +683,113 @@ fn every_scaler_makes_the_same_picture_larger() {
     assert!(room.files().iter().all(|name| !name.contains("-temp")));
 }
 
+#[test]
+fn a_gif_has_the_frames_of_the_clip_and_goes_on_for_ever() {
+    let Some(room) = Room::new("gif") else { return };
+    let source = room.make("a clip.mp4", &[&numbered("60", 3), "sine=d=3"], &h264("50"));
+    let mut fractions = Vec::new();
+    let made = gif(&room.tools, &animated(&source, None, None, None), &Canceller::default(), &mut |f| fractions.push(f)).unwrap();
+    let video = made.video.clone().unwrap();
+    assert_eq!((made.path.as_path(), video.codec.as_str(), video.width, video.height, video.fps, made.audio.len()), (room.folder.join("a clip.gif").as_path(), "gif", 320, 180, 20.0, 0));
+    assert_eq!(room.numbers(&made.path), (0..180).step_by(3).collect::<Vec<_>>(), "every third one");
+    assert!((made.duration - 3.0).abs() < 0.011 && room.delays(&made.path) == [5; 60], "{}", made.duration);
+    assert!(fractions.is_sorted() && fractions.iter().all(|f| (0.0..1.0).contains(f)) && fractions.len() > 1, "{fractions:?}");
+    let bytes = fs::read(&made.path).unwrap();
+    assert!(bytes.starts_with(b"GIF89a") && bytes.windows(16).any(|w| w == b"NETSCAPE2.0\x03\x01\0\0\0"), "without end");
+    // the colours are those of the clip
+    let (before, after) = (&room.pictures(&source, (320, 180), "rgb24", 3)[90], &room.pictures(&made.path, (320, 180), "rgb24", 3)[30]);
+    assert!(apart(before, after) < 6.0, "{} off", apart(before, after));
+
+    // a part of it, slower, and nothing is written over
+    let part = room.gif(&source, Some((1.0, 2.0)), None, Some(10));
+    assert_eq!((part.path.file_name().unwrap().to_str(), room.delays(&part.path)), (Some("a clip (2).gif"), vec![10; 10]));
+    assert_eq!(room.numbers(&part.path), (60..120).step_by(6).collect::<Vec<_>>());
+    // rates that don't go into a hundredth of a second are right on the whole, and no frame is too short to be shown
+    for (fps, frames) in [(15, 45), (25, 75), (30, 90)] {
+        let made = room.gif(&source, None, None, Some(fps));
+        let delays = room.delays(&made.path);
+        assert!(delays.len() == frames && delays.iter().all(|d| *d >= 3) && delays.iter().sum::<u32>().abs_diff(300) <= 1, "{fps}: {delays:?}");
+        assert_eq!(made.video.unwrap().fps, f64::from(fps));
+    }
+    assert!(room.files().iter().all(|name| !name.contains("-temp")), "{:?}", room.files());
+}
+
+#[test]
+fn a_gif_can_be_made_of_a_single_frame_and_of_any_size() {
+    let Some(room) = Room::new("gif-odd") else { return };
+    let one = room.make("one.mp4", &["testsrc2=s=1280x720:r=60"], &["-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+    let made = room.gif(&one, None, None, None);
+    assert_eq!((made.video.unwrap().width, room.delays(&made.path).len()), (854, 1));
+    assert_eq!(estimate_gif(&room.tools, &room.probe(&one), None, GifPrefs::default(), &Canceller::default()).unwrap(), made.size);
+    // an odd number of pixels each way stays, and pixels that aren't square become so
+    let odd = room.make("odd.mkv", &["testsrc=s=321x181:r=30:d=1"], &["-c:v", "libx264", "-pix_fmt", "yuv444p"]);
+    let tall = room.make("tall.mkv", &["testsrc2=s=360x240:r=30:d=1,setsar=2"], &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+    for (source, size) in [(odd, (321, 181)), (tall, (720, 240))] {
+        let video = room.gif(&source, None, None, None).video.unwrap();
+        assert_eq!((video.width, video.height), size, "{}", source.display());
+    }
+    // a GIF of a GIF
+    let again = room.gif(&room.folder.join("odd.gif"), None, None, Some(10));
+    assert_eq!((again.path.file_name().unwrap().to_str(), room.delays(&again.path).len()), (Some("odd (2).gif"), 10));
+}
+
+/// Those of a long clip are chosen by its keyframes, unless it has hardly any.
+#[test]
+fn a_long_gif_has_the_colours_of_all_of_it() {
+    let Some(room) = Room::new("gif-long") else { return };
+    let turns = "color=red:s=160x90:r=10:d=17[a];color=blue:s=160x90:r=10:d=17[b];[a][b]concat";
+    for gop in ["10", "9999"] {
+        let source = room.make(&format!("every {gop}.mp4"), &[turns], &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", gop, "-sc_threshold", "0"]);
+        let pictures = room.pictures(&room.gif(&source, None, None, None).path, (16, 9), "rgb24", 3);
+        let near = |picture: &[u8], colour: [u8; 3]| picture[..3].iter().zip(colour).all(|(a, b)| a.abs_diff(b) < 12);
+        assert!(pictures.len() == 340 && near(&pictures[0], [255, 0, 0]) && near(&pictures[339], [0, 0, 255]), "{gop}: {:?} {:?}", &pictures[0][..3], &pictures[339][..3]);
+    }
+}
+
+#[test]
+fn the_size_of_a_gif_is_known_before_it_is_made() {
+    let Some(room) = Room::new("gif-size") else { return };
+    // something that moves over something that stands still, with keyframes that are far apart
+    let source = room.make("clip.mp4", &["testsrc2=s=640x360:r=30:d=10,noise=alls=6:allf=t"], &h264("90"));
+    let info = room.probe(&source);
+    for (range, height, fps, within) in [(None, None, None, 0.15), (Some((1.0, 9.0)), Some(240), Some(15), 0.15), (Some((2.0, 7.0)), None, Some(10), 0.15), (Some((3.0, 4.0)), Some(240), None, 0.03)] {
+        let guess = estimate_gif(&room.tools, &info, range, GifPrefs { height, fps }, &Canceller::default()).unwrap() as f64;
+        let made = room.gif(&source, range, height, fps);
+        let off = guess / made.size as f64 - 1.0;
+        eprintln!("{range:?} {height:?} {fps:?}: {:.1} kB, {:+.1}%", guess / 1000.0, off * 100.0);
+        assert!(off.abs() < within, "{range:?} {height:?} {fps:?}: {guess} is far from {}", made.size);
+    }
+    // more pixels than are read in one go, and half of it stands still: with many keyframes to begin at, and with hardly any
+    for gop in ["60", "500"] {
+        let still = "testsrc2=s=1280x720:r=60:d=12,loop=loop=360:size=1:start=0";
+        let large = room.make("large.mp4", &[still], &["-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", gop, "-sc_threshold", "0"]);
+        let guess = estimate_gif(&room.tools, &room.probe(&large), None, GifPrefs::default(), &Canceller::default()).unwrap() as f64;
+        let made = room.gif(&large, None, None, None).size as f64;
+        eprintln!("a keyframe every {gop}: {:.1} kB, {:+.1}%", guess / 1000.0, (guess / made - 1.0) * 100.0);
+        assert!((guess / made - 1.0).abs() < 0.15, "a keyframe every {gop}: {guess} is far from {made}");
+    }
+}
+
+/// Weighs and makes a GIF of real clips, to compare the two by hand: RECODER_GIF_SAMPLES="path|from|to;path". Skipped without it.
+#[test]
+fn weighs_real_samples() {
+    let (Some(room), Ok(samples)) = (Room::new("gif-samples"), std::env::var("RECODER_GIF_SAMPLES")) else {
+        eprintln!("skipped: set RECODER_GIF_SAMPLES to clips");
+        return;
+    };
+    for sample in samples.split(';') {
+        let mut parts = sample.split('|');
+        let source = PathBuf::from(parts.next().unwrap());
+        let range = parts.next().zip(parts.next()).map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap()));
+        let (info, began) = (room.probe(&source), Instant::now());
+        let guess = estimate_gif(&room.tools, &info, range, GifPrefs::default(), &Canceller::default()).unwrap();
+        let (guessed, began) = (began.elapsed(), Instant::now());
+        let options = GifOptions { target: room.folder.join("sample.gif"), ..animated(&source, range, None, None) };
+        let made = gif(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+        eprintln!("{} {range:?}: {:.1} MB guessed in {guessed:.1?}, {:.1} MB made in {:.1?}, {:+.1}%", source.file_name().unwrap().to_string_lossy(), guess as f64 / 1e6, made.size as f64 / 1e6, began.elapsed(), (guess as f64 / made.size as f64 - 1.0) * 100.0);
+    }
+}
+
 /// Blur isn't part of the player: where it isn't installed there is nothing to try.
 fn engine() -> Option<BlurEngine> {
     let engine = BlurEngine::find();
@@ -761,7 +889,8 @@ fn stopping_takes_a_moment_and_leaves_nothing_behind() {
     let target = room.folder.join("part.mp4");
     let part = CutOptions { source: source.clone(), target, start: 0.5, end: 5.5, overwrite: true, exact: true, audio_only: false, keyframes: None, levels: Vec::new() };
     type Job<'a> = (&'a str, Box<dyn Fn(&Canceller, &mut dyn FnMut()) -> String + 'a>);
-    let jobs: [Job; 3] = [
+    let jobs: [Job; 4] = [
+        ("GIF", Box::new(|cancel, stop| gif(&room.tools, &animated(&source, None, None, None), cancel, &mut |f| if f > 0.3 { stop() }).unwrap_err())),
         ("cut", Box::new(|cancel, stop| cut(&room.tools, &part, cancel, |f| if f > 0.12 { stop() }).unwrap_err())),
         ("fit", Box::new(|cancel, stop| fit(&room.tools, &room.fit(&source, 3_000_000), cancel, |e| if matches!(e, FitEvent::Progress(f) if f > 0.3) { stop() }).unwrap_err())),
         ("re-encode", Box::new(|cancel, stop| {
@@ -806,6 +935,7 @@ fn an_estimate_lets_go_of_the_clip_when_nobody_wants_it_any_more() {
         }
     });
     assert_eq!(recoder::estimate_size(&room.tools, &source, CodecKey::H265, 100, "libx265", &cancel).unwrap_err(), "Cancelled");
+    assert_eq!(estimate_gif(&room.tools, &room.probe(&source), None, GifPrefs::default(), &cancel).unwrap_err(), "Cancelled", "it doesn't even begin");
     assert!(stopping.join().unwrap().elapsed() < Duration::from_secs(8), "went on until {:?}", began.elapsed());
     fs::rename(&source, room.folder.join("other name.mp4")).unwrap();
 }
@@ -891,6 +1021,7 @@ fn any_name_and_any_folder_will_do() {
     let small = FitOptions { prefs: FitPrefs { height: Some(90), ..FitPrefs::default() }, ..room.fit(&source, 5_000_000) };
     assert_eq!(room.numbers(&room.fitted(&small).path).len(), 90);
     assert_eq!(room.numbers(&room.converted(&source, CodecKey::H264, None).unwrap().path).len(), 90);
+    assert_eq!(room.numbers(&room.gif(&source, None, None, None).path).len(), 60);
     assert!(grab_frame(&room.tools, &room.probe(&source), 1.0).is_ok());
     let left = fs::read_dir(&folder).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with('.')).count();
     assert_eq!(left, 0, "work files left behind");
