@@ -84,7 +84,7 @@ pub fn install(download: &Path, _: &Path) -> Result<(), String> {
             return Err("Disk Full".into());
         }
         let said = said.lines().map(str::trim).filter(|line| !line.is_empty()).take(3).collect::<Vec<_>>().join(" · ");
-        if ran.status.success() { Ok(()) } else { Err(if said.is_empty() { "The Installer Stopped".into() } else { said }) }
+        if ran.status.success() { Ok(()) } else { Err(if said.is_empty() { "Setup Failed".into() } else { said }) }
     };
     run(Command::new("tar").arg("-xzf").arg(download).arg("--strip-components=1").arg("-C").arg(folder))?;
     run(Command::new("sh").arg(folder.join("install.sh")))
@@ -648,7 +648,7 @@ mod tests {
         fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
         // root may do anything
         if unsafe { libc::getuid() } != 0 {
-            assert_eq!(answer, Err("Access Denied".into()));
+            assert_eq!(answer, Err("No Access".into()));
             assert!(file.exists());
         }
     }

@@ -73,7 +73,7 @@ function Install-Files([string[]]$Files) {
         # Windows' own words for these are long, and in its language
         switch ($why.Exception.HResult) {
             0x80070005 { throw 'No Access' }
-            0x80070020 { throw 'A File Is In Use' }
+            0x80070020 { throw 'File In Use' }
             { $_ -in 0x80070027, 0x80070070 } { throw 'Disk Full' }
         }
         throw $why
@@ -132,7 +132,7 @@ if (-not $Source) { $Source = Join-Path $PSScriptRoot '..\target\release' }
 # a missing file ends the script here, before anything has changed
 'mvp.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Source $_) } | Out-Null
 # an old one that runs can't be removed, and would write its settings where nobody looks any more
-if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -in $firstExe, $oldExe) { throw "$name Is Open. Close It First" }
+if (Get-Process -Name 'mpv-player', 'mvp-next' -ErrorAction SilentlyContinue | Where-Object Path -in $firstExe, $oldExe) { throw "Close $name First" }
 if (Test-Path -LiteralPath $oldOnDesktop) { $Desktop = $true }
 $files = Get-ChildItem -LiteralPath $Source -File | Where-Object Name -Match "^$ours$" | Where-Object { -not $PlayerOnly -or $_.Name -notmatch "^$ffmpeg$" }
 if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }

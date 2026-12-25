@@ -1853,7 +1853,7 @@ mod tests {
         assert_eq!(replace_button(swap(&["a"])).0, panels::REPLACE);
         assert_eq!(replace_button(swap(&["a", "b"])).0, panels::REPLACE_ALL);
         assert_eq!(replace_button([swap(&["a"]), swap(&["b"])].concat()).0, panels::REPLACE_ALL);
-        assert_eq!([whose(Path::new("a.mp4"), "A.mp4 Not Found"), whose(Path::new("a.mp4"), "Access Denied")], ["A.mp4 Not Found", "a: Access Denied"]);
+        assert_eq!([whose(Path::new("a.mp4"), "A.mp4 Not Found"), whose(Path::new("a.mp4"), "No Access")], ["A.mp4 Not Found", "a: No Access"]);
         assert_eq!([how_many(1, 1), how_many(3, 3), how_many(2, 3)], ["Original Replaced", "3 Originals Replaced", "2 Of 3 Originals Replaced"]);
     }
 

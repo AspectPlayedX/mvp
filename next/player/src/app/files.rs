@@ -161,7 +161,7 @@ impl Deeds {
     }
 }
 
-const NOT_RESTORED: &str = "Restoring Failed";
+const NOT_RESTORED: &str = "Restore Failed";
 const RECYCLING: &str = "Recycling";
 const RESTORING: &str = "Restoring";
 const MOVING: &str = "Moving";

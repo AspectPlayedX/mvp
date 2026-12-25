@@ -751,8 +751,8 @@ pub const REPLACE_ALL: &str = "Replace Originals";
 const RECYCLES: &str = if cfg!(windows) { "Original Goes To The Recycle Bin" } else { "Original Goes To The Trash" };
 const RECYCLES_ALL: &str = if cfg!(windows) { "Originals Go To The Recycle Bin" } else { "Originals Go To The Trash" };
 /// The same where all but one of its audio tracks go for good with it. Any longer, and there is no room for it beside the buttons.
-const RECYCLES_TRACKS: &str = if cfg!(windows) { "Original Recycled · One Audio Track Left" } else { "Original Trashed · One Audio Track Left" };
-const RECYCLES_TRACKS_ALL: &str = if cfg!(windows) { "Originals Recycled · One Audio Track Each" } else { "Originals Trashed · One Audio Track Each" };
+const RECYCLES_TRACKS: &str = if cfg!(windows) { "Recycles Original · Keeps One Track" } else { "Trashes Original · Keeps One Track" };
+const RECYCLES_TRACKS_ALL: &str = if cfg!(windows) { "Recycles Originals · One Track Each" } else { "Trashes Originals · One Track Each" };
 
 /// `name`: `REPLACE`, or `REPLACE_ALL` for several clips.
 fn output_row(ui: &mut Ui, replace: &mut bool, name: &str) {

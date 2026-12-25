@@ -274,7 +274,7 @@ fn is_same(a: &Path, b: &Path) -> bool {
 
 /// A player that runs would write its settings over the new ones, and keeps its files from being removed.
 fn expect_closed() -> Result<(), String> {
-    if runs_from(&folder()) { Err(format!("{NAME} Is Open. Close It First")) } else { Ok(()) }
+    if runs_from(&folder()) { Err(format!("Close {NAME} First")) } else { Ok(()) }
 }
 
 /// One that was updated while it was open still runs, from the file that was put aside for the new one.
@@ -291,7 +291,7 @@ fn install(desktop: bool, features: Features, progress: impl Fn(f32)) -> Result<
     put_in_place(desktop, features, progress)?;
     // the player knows best how to write that down
     let kept = Command::new(folder().join(PLAYER)).args(["--without", &features.without()]).status();
-    if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, But The Choice Of Tools Wasn't Saved".into()) }
+    if kept.is_ok_and(|status| status.success()) { Ok(()) } else { Err("Installed, Tools Not Saved".into()) }
 }
 
 /// The same tools again. The player may be open: the script moves its files aside, and nothing is written to its settings.
@@ -1187,7 +1187,7 @@ mod tests {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
             });
-            assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Err("A File Is In Use".into()));
+            assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Err("File In Use".into()));
         });
         drop(held);
         assert_eq!(all_in(&there), before);

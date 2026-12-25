@@ -81,11 +81,11 @@ fn is_same(a: &Path, b: &Path) -> bool {
 /// In few words.
 pub fn why(error: &io::Error) -> String {
     match error.raw_os_error() {
-        Some(libc::EBUSY | libc::ETXTBSY) => "The File Is In Use".into(),
+        Some(libc::EBUSY | libc::ETXTBSY) => "File In Use".into(),
         Some(libc::EACCES | libc::EPERM) => "No Access".into(),
         Some(libc::EROFS) => "Read-Only Drive".into(),
         Some(libc::ENOSPC | libc::EDQUOT) => "Disk Full".into(),
-        Some(libc::EEXIST | libc::ENOTEMPTY) => "The Name Is Taken".into(),
+        Some(libc::EEXIST | libc::ENOTEMPTY) => "Name Taken".into(),
         Some(libc::ENAMETOOLONG) => "Name Too Long".into(),
         _ => error.to_string(),
     }
@@ -94,7 +94,7 @@ pub fn why(error: &io::Error) -> String {
 /// The same for a file that was to go somewhere else.
 pub fn reason(error: &io::Error) -> String {
     match error.raw_os_error() {
-        Some(libc::EACCES | libc::EPERM) => "Access Denied".into(),
+        Some(libc::EACCES | libc::EPERM) => "No Access".into(),
         Some(libc::EEXIST | libc::ENOTEMPTY) => "File Name Taken".into(),
         Some(libc::ENOENT | libc::ENOTDIR) => "File Not Found".into(),
         Some(libc::EBUSY | libc::ETXTBSY) => "File In Use".into(),
@@ -227,7 +227,7 @@ pub(crate) mod tests {
         let file = scratch.file("first");
         let (small, other) = (scratch.0.join("clip #1 日本.mp4"), scratch.0.join("other.mp4"));
         fs::write(&other, "other").unwrap();
-        assert_eq!(rename(&file, &other), Err("The Name Is Taken".into()));
+        assert_eq!(rename(&file, &other), Err("Name Taken".into()));
         assert_eq!(rename(&file, &small), Ok(()));
         assert_eq!(fs::read_to_string(&small).unwrap(), "first");
         assert_eq!(fs::read_to_string(&other).unwrap(), "other");

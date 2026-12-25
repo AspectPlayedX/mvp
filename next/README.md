@@ -3,7 +3,7 @@
 What [MVP](../README.md) does, and how to work on it. Installing it replaces the first version, and Mvp Next, as this one used to be called. It takes over the settings and list of uploads of either.
 
 - `player/` – the window: libmpv for the picture, egui for everything on it
-- `egl/` – a small DLL between the player and ANGLE, see below; `glutin-winit/` is somebody else's crate with one line of ours
+- `egl/` – a small DLL between the player and ANGLE, see below; `glutin-winit/` is somebody else's crate with one switch of ours
 - `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of MVP's port of shujaly's Recoder
 
 ## Running
@@ -38,7 +38,7 @@ To install the release build, with its own entry in the Start menu and under Def
 .\scripts\install.ps1
 ```
 
-`-Update` only replaces the files, `-Uninstall` takes everything back.
+`-Update` leaves the page for the default player closed, `-Uninstall` takes everything back.
 
 `scripts/pack.ps1 -Ffmpeg <folder>` makes `MVP-Setup.exe`: one file with the player, libmpv, ANGLE and ffmpeg in it. `libmpv-2.dll` and `libGLESv2.dll` have to be in `target\release`. Its window is `installer/`, in the player's own look; what it does to Windows is done by the same `install.ps1`. A shared build of ffmpeg makes it much smaller.
 
@@ -64,7 +64,7 @@ What differs from Windows:
 
 ## macOS
 
-Needs Apple silicon and macOS 15 or newer. It is new, and has been tried on GitHub's Macs only.
+Needs Apple silicon and macOS 15 or newer. It is new, and has been tried far less than the others.
 
 ```sh
 brew install mpv ffmpeg-full
@@ -204,7 +204,7 @@ Whatever makes a file out of a clip (Fit For Discord, Blur, CTT Upscale, Vertica
 
 `Undo` beside that message, or Ctrl+Z, takes it back until the player is closed: the original returns from the Recycle Bin to its place, and the new file to where it was before. One that was only made to take that place goes to the Recycle Bin instead. Several clips that were replaced together come back together.
 
-Vertical Crop and Merge keep the audio tracks of a recording apart, the game and the microphone for example, also those that aren't heard at the moment. With `One Track` under `Audio` they mix what is heard into one. Of a film only the language that is heard goes in. Fit For Discord always makes one track, because each of them takes from the size, and says so before that replaces a clip.
+Vertical Crop and Merge keep the audio tracks of a recording apart, the game and the microphone for example, also those that aren't heard at the moment. With `One Track` under `Audio` they mix what is heard into one. Discord and phones play only the first track, so choose that for a clip you want to send. Of a film only the language that is heard goes in. Fit For Discord always makes one track, because each of them takes from the size, and says so before that replaces a clip.
 
 ## Leaving things out
 
@@ -214,7 +214,7 @@ What is left out is in no menu and has no key. The same list is under `Features`
 
 ## Updates
 
-When its settings are opened, an installed MVP asks GitHub for the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest), once an hour at most. If that is newer, a button beside the title says so: `Update To 1.1.0`. A click on it downloads that version and puts it in the place of this one, also while the settings are closed, and `Restart` comes back with the clip that was open. `Update Failed` has the reason as its tip, and another click tries again. Nothing shows up anywhere else, and nothing is installed without a click.
+When its settings are opened, an installed MVP asks GitHub for the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest), once an hour at most, and again after a failure. If that is newer, a button beside the title says so: `Update To 1.1.0`. A click on it downloads that version and puts it in the place of this one, also while the settings are closed, and `Restart` comes back with the clip that was open. `Update Failed` has the reason as its tip, and another click tries again. Nothing shows up anywhere else, and nothing is installed without a click.
 
 Closing MVP gives a download up. Once files are being exchanged, it waits for that to end.
 

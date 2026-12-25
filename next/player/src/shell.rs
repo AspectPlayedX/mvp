@@ -50,7 +50,7 @@ use crate::library::rebased;
 /// What the place for deleted files is called here, and what is written on the way there.
 pub const BIN: &str = "Recycle Bin";
 pub const RECYCLE: &str = "Recycle";
-pub const NOT_RECYCLED: &str = "Recycling Failed";
+pub const NOT_RECYCLED: &str = "Recycle Failed";
 pub const SHOW: &str = "Show In Folder";
 /// How the file for this system ends in a release, see `update`.
 pub const DOWNLOAD: &str = "mvp-setup.exe";
@@ -100,7 +100,7 @@ pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
     // the same file, when only capitals change
     let same = old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase();
     if !same && new.exists() {
-        return Err("The Name Is Taken".into());
+        return Err("Name Taken".into());
     }
     std::fs::rename(old, new).map_err(|e| why(&e))
 }
@@ -108,9 +108,9 @@ pub fn rename(old: &Path, new: &Path) -> Result<(), String> {
 /// In few words.
 pub fn why(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        Some(32) => "The File Is In Use".into(),
+        Some(32) => "File In Use".into(),
         Some(5) => "No Access".into(),
-        Some(183) => "The Name Is Taken".into(),
+        Some(183) => "Name Taken".into(),
         _ if error.kind() == ErrorKind::StorageFull => "Disk Full".into(),
         _ => error.to_string(),
     }
@@ -198,7 +198,7 @@ pub fn installed() -> Option<PathBuf> {
 pub fn install(setup: &Path, _: &Path) -> Result<(), String> {
     let ran = Command::new(setup).arg("--update").output().map_err(|e| why(&e))?;
     let said = String::from_utf8_lossy(&ran.stderr);
-    if ran.status.success() { Ok(()) } else { Err(said.lines().next().unwrap_or("The Setup Stopped").into()) }
+    if ran.status.success() { Ok(()) } else { Err(said.lines().next().unwrap_or("Setup Failed").into()) }
 }
 
 pub fn start_again(player: &Path, clip: Option<&Path>) {
@@ -806,7 +806,7 @@ fn reason(code: HRESULT) -> String {
     if is(&[COPYENGINE_E_SHARING_VIOLATION_SRC, ERROR_SHARING_VIOLATION.to_hresult()]) {
         "File In Use".into()
     } else if is(&[COPYENGINE_E_ACCESS_DENIED_SRC, ERROR_ACCESS_DENIED.to_hresult()]) {
-        "Access Denied".into()
+        "No Access".into()
     } else if is(&[COPYENGINE_E_PATH_NOT_FOUND_SRC, ERROR_FILE_NOT_FOUND.to_hresult(), ERROR_PATH_NOT_FOUND.to_hresult()]) {
         "File Not Found".into()
     } else if is(&[ERROR_ALREADY_EXISTS.to_hresult()]) {

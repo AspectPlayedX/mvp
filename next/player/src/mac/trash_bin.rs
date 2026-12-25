@@ -100,7 +100,7 @@ fn short_reason(error: &NSError) -> String {
     #[allow(non_upper_case_globals)]
     match error.code() {
         NSFileNoSuchFileError | NSFileReadNoSuchFileError => "File Not Found".into(),
-        NSFileReadNoPermissionError | NSFileWriteNoPermissionError => "Access Denied".into(),
+        NSFileReadNoPermissionError | NSFileWriteNoPermissionError => "No Access".into(),
         NSFileWriteVolumeReadOnlyError => "Read-Only Drive".into(),
         NSFileWriteOutOfSpaceError => "Disk Full".into(),
         NSFeatureUnsupportedError => "No Trash On This Drive".into(),
@@ -517,7 +517,7 @@ mod tests {
         fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o500)).unwrap();
         let answer = trash(&file);
         fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(answer.unwrap_err(), "Access Denied");
+        assert_eq!(answer.unwrap_err(), "No Access");
         assert!(file.exists());
     }
 }

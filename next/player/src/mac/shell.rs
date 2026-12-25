@@ -129,7 +129,7 @@ fn version(text: &str) -> NSOperatingSystemVersion {
 fn replace_bundle(new: &Path, player: &Path) -> Result<(), String> {
     let beside = |ending: &str| player.with_file_name(format!(".MVP-{}.{ending}", std::process::id()));
     let (copy, old) = (beside("new"), beside("old"));
-    let done = run(Command::new("/usr/bin/ditto").arg(new).arg(&copy), "Can't Write To The Folder Of MVP")
+    let done = run(Command::new("/usr/bin/ditto").arg(new).arg(&copy), "No Access To MVP's Folder")
         .and_then(|()| run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R=identifier \"com.mvp.player\""]).arg(&copy), "Download Is Damaged"))
         .and_then(|()| runs_here(&copy))
         .and_then(|()| fs::rename(player, &old).map_err(|e| why(&e)))

@@ -603,11 +603,11 @@ impl Job<'_> {
         }
         originals.retain(|file| *file == original || file.exists());
         if own && !shell::is_free(&made.file) {
-            return Err(format!("{IN_USE}. {kept}"));
+            return Err(format!("{IN_USE} · {kept}"));
         }
         // all of them or none, as far as that can be known
         if let Some(held) = originals.iter().find(|file| several && !shell::is_free(file)) {
-            return Err(format!("{} In Use. {kept}", file_name(held)));
+            return Err(format!("{} In Use · {kept}", file_name(held)));
         }
         // Windows gives a file the date of the one that had its name a moment ago, so its own is only known until it moves
         let dated = fs::metadata(&made.file).ok();
@@ -615,7 +615,7 @@ impl Job<'_> {
         let (lay, mut copied) = (made.file.clone(), false);
         if own && lay.parent() != original.parent() {
             let beside = recoder::unique_path(original.with_file_name(file_name(&lay)));
-            copied = (self.world.bring)(&lay, &beside).map_err(|why| format!("{why}. {kept}"))?;
+            copied = (self.world.bring)(&lay, &beside).map_err(|why| format!("{why} · {kept}"))?;
             made.file = beside;
         }
         let go_back = |file: &Path| {
@@ -638,7 +638,7 @@ impl Job<'_> {
             match why.as_str() {
                 // Windows had no bin for it and asked
                 CANCELLED => kept.into(),
-                _ => format!("{why}. {kept}"),
+                _ => format!("{why} · {kept}"),
             }
         })?;
         let mut binned = vec![first];
@@ -651,7 +651,7 @@ impl Job<'_> {
             let rename = || fs::rename(&made.file, &name).map_err(|e| if e.kind() == ErrorKind::NotFound { "File Not Found" } else { IN_USE }.into());
             match patiently(rename) {
                 Ok(()) => made.file = name,
-                Err(_) => done = Err(format!("{RECYCLED}. New File Is {}", file_name(&made.file))),
+                Err(_) => done = Err(format!("{RECYCLED} · New File Is {}", file_name(&made.file))),
             }
         }
         keep_date(&made.file, recorded);
@@ -1103,9 +1103,9 @@ mod tests {
         fs::write(room.folder.join("clip - Blur.mkv"), "other").unwrap();
         let steps = || vec![Step::Exchange(vec![swap(&blurred, &[&room.clip])])];
         // the original can't go: the new one is back where it was, for another try
-        let stuck = World { recycle: |_| Err("Access Denied".into()), ..WORLD };
+        let stuck = World { recycle: |_| Err("No Access".into()), ..WORLD };
         let heard = room.run(stuck, steps(), &Canceller::default(), |_| {});
-        assert_eq!(heard.said[3], "failed: Access Denied. Both Files Kept");
+        assert_eq!(heard.said[3], "failed: No Access · Both Files Kept");
         assert_eq!((room.files(), blurred.exists()), (vec!["clip - Blur.mkv".into(), "clip.mp4".into(), "clips".into()], true));
         #[cfg(windows)]
         {
@@ -1113,7 +1113,7 @@ mod tests {
             // somebody has it open and doesn't let go: the original isn't touched
             let held = fs::OpenOptions::new().read(true).share_mode(3).open(&blurred).unwrap();
             let heard = room.run(WORLD, steps(), &Canceller::default(), |_| {});
-            assert_eq!(heard.said[3], "failed: File In Use. Both Files Kept");
+            assert_eq!(heard.said[3], "failed: File In Use · Both Files Kept");
             drop(held);
         }
         let heard = room.run(WORLD, steps(), &Canceller::default(), |_| {});
@@ -1151,7 +1151,7 @@ mod tests {
         let heard = room.run(slow, steps(), CALLED_OFF.get_or_init(Canceller::default), |_| {});
         assert_eq!(heard.said[3..], ["failed: Cancelled", "finished"]);
         untouched("called off");
-        let stuck = World { bring: copy, recycle: |_| Err("Access Denied".into()), ..WORLD };
+        let stuck = World { bring: copy, recycle: |_| Err("No Access".into()), ..WORLD };
         room.run(stuck, steps(), &Canceller::default(), |_| {});
         untouched("the original can't go");
         // the original gets another name meanwhile
@@ -1267,19 +1267,19 @@ mod tests {
             // somebody has it open: none of them is touched
             let held = fs::OpenOptions::new().read(true).share_mode(3).open(&two).unwrap();
             let heard = room.run(WORLD, steps(), &Canceller::default(), |_| {});
-            assert_eq!(heard.said[5..], ["failed: two.mp4 In Use. All Files Kept", "finished"]);
+            assert_eq!(heard.said[5..], ["failed: two.mp4 In Use · All Files Kept", "finished"]);
             assert!(all.iter().all(|file| fs::read(file).unwrap() == file_name(file).as_bytes()));
             drop(held);
         }
         // the first can't go, and so the others don't either
-        let stuck = World { recycle: |file| if file_name(file) == "one.mkv" { Err("Access Denied".into()) } else { to_bin(file) }, ..WORLD };
+        let stuck = World { recycle: |file| if file_name(file) == "one.mkv" { Err("No Access".into()) } else { to_bin(file) }, ..WORLD };
         let heard = room.run(stuck, steps(), &Canceller::default(), |_| {});
-        assert_eq!(heard.said[5..], ["failed: Access Denied. All Files Kept", "finished"]);
+        assert_eq!(heard.said[5..], ["failed: No Access · All Files Kept", "finished"]);
         assert!(all.iter().all(|file| file.exists()));
         // another one can't, which only shows once the first has gone: it is said which
-        let stuck = World { recycle: |file| if file_name(file) == "two.mp4" { Err("Access Denied".into()) } else { to_bin(file) }, ..WORLD };
+        let stuck = World { recycle: |file| if file_name(file) == "two.mp4" { Err("No Access".into()) } else { to_bin(file) }, ..WORLD };
         let heard = room.run(stuck, steps(), &Canceller::default(), |_| {});
-        assert_eq!(heard.said[5..], ["kept two.mp4: Access Denied", "made one.mp4", "finished"]);
+        assert_eq!(heard.said[5..], ["kept two.mp4: No Access", "made one.mp4", "finished"]);
         assert_eq!((heard.replaced[0].originals.clone(), two.exists(), three.exists()), (vec![one, three.clone()], true, false));
         assert_eq!(fs::read(room.folder.join("one.mp4")).unwrap(), b"merged.mp4");
     }
@@ -1306,16 +1306,16 @@ mod tests {
         let write = || files.iter().for_each(|(made, original)| [made, original].iter().for_each(|file| fs::write(file, file_name(file)).unwrap()));
         let steps = || vec![Step::Exchange(files.iter().map(|(made, original)| swap(made, &[original])).collect())];
         write();
-        let stuck = World { recycle: |file| if file_name(file) == "b.mkv" { Err("Access Denied".into()) } else { to_bin(file) }, ..WORLD };
+        let stuck = World { recycle: |file| if file_name(file) == "b.mkv" { Err("No Access".into()) } else { to_bin(file) }, ..WORLD };
         let heard = room.run(stuck, steps(), &Canceller::default(), |_| {});
-        assert!(heard.said.contains(&"kept b.mkv: Access Denied. Both Files Kept".into()), "{:?}", heard.said);
+        assert!(heard.said.contains(&"kept b.mkv: No Access · Both Files Kept".into()), "{:?}", heard.said);
         assert_eq!((heard.replaced.len(), heard.said.last().unwrap().as_str()), (2, "finished"));
         assert_eq!(room.files(), ["a.mp4", "b - Fit.mp4", "b.mkv", "bin", "c.mp4", "clip.mp4"]);
         assert_eq!(fs::read(room.folder.join("c.mp4")).unwrap(), b"c - Fit.mp4");
         // where none of them could, that is a failure like any other
         write();
-        let heard = room.run(World { recycle: |_| Err("Access Denied".into()), ..WORLD }, steps(), &Canceller::default(), |_| {});
-        assert_eq!(heard.said[heard.said.len() - 2..], ["failed: Access Denied. Both Files Kept", "finished"]);
+        let heard = room.run(World { recycle: |_| Err("No Access".into()), ..WORLD }, steps(), &Canceller::default(), |_| {});
+        assert_eq!(heard.said[heard.said.len() - 2..], ["failed: No Access · Both Files Kept", "finished"]);
     }
 
     /// Everything in the room: names, contents and dates, both of them where there are two.
@@ -1519,7 +1519,7 @@ mod tests {
         let made = room.run(WORLD, room.recoded(), &Canceller::default(), |_| {}).back.remove(0);
         as_it_was(&made, World { restore: full, ..WORLD }, "0 stays: Disk Full, try again");
         let new = fs::read(&room.clip).unwrap();
-        for (refusal, stuck) in [("no bin", World { recycle: |_| Err("Cancelled".into()), ..WORLD }), ("no right", World { recycle: |_| Err("Access Denied".into()), ..WORLD })] {
+        for (refusal, stuck) in [("no bin", World { recycle: |_| Err("Cancelled".into()), ..WORLD }), ("no right", World { recycle: |_| Err("No Access".into()), ..WORLD })] {
             assert_eq!(undo(&room, stuck, std::slice::from_ref(&made)), ["0 is back, clip (converted).mp4"], "{refusal}");
             let beside = room.folder.join("clip (converted).mp4");
             assert!(fs::read(&room.clip).unwrap() == original && fs::read(&beside).unwrap() == new, "{refusal}");
@@ -1624,9 +1624,9 @@ mod tests {
     #[test]
     fn both_files_are_kept_when_the_original_cannot_go() {
         let Some(room) = Room::new("kept") else { return };
-        let stuck = World { recycle: |_| Err("Access Denied".into()), ..WORLD };
+        let stuck = World { recycle: |_| Err("No Access".into()), ..WORLD };
         let heard = room.run(stuck, room.recoded(), &Canceller::default(), |_| {});
-        assert_eq!(heard.said[4..], ["failed: Access Denied. Both Files Kept", "finished"]);
+        assert_eq!(heard.said[4..], ["failed: No Access · Both Files Kept", "finished"]);
         assert_eq!(room.files(), ["clip (converted).mp4", "clip.mp4"]);
         // Windows asked whether to delete it for good, and the answer was no
         let asked = World { recycle: |_| Err("Cancelled".into()), ..WORLD };

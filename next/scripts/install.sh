@@ -34,7 +34,7 @@ how() {
         *' fedora '*) echo 'Run: sudo dnf install mpv-libs ffmpeg-free xdg-utils' ;;
         *' arch '*) echo 'Run: sudo pacman -S --needed mpv ffmpeg xdg-utils' ;;
         *' suse '* | *' opensuse '*) echo 'Run: sudo zypper install libmpv2 ffmpeg xdg-utils' ;;
-        *) echo 'Needed: libmpv 2, ffmpeg and xdg-utils' ;;
+        *) echo 'Needed: libmpv 2, FFmpeg And xdg-utils' ;;
     esac
 }
 
@@ -45,7 +45,7 @@ case ${1:-} in
     --uninstall)
         rm -f "$program" "$icon" "$entry"
         refresh
-        echo "Removed. Settings stay in $settings"
+        echo "Removed, Settings Stay In $settings"
         exit ;;
     *) fail 'Usage: install.sh [--uninstall]' ;;
 esac
@@ -93,5 +93,5 @@ fi
 rm -f "$HOME/.local/bin/mvp-next" "$data/icons/hicolor/scalable/apps/mvp-next.svg" "$data/applications/mvp-next.desktop"
 refresh
 
-echo 'Installed: MVP is in the applications menu'
-if ! has ffmpeg || ! has ffprobe; then echo "ffmpeg is missing, needed for cutting and sharing. $(how)"; fi
+echo 'Installed'
+if ! has ffmpeg || ! has ffprobe; then echo "FFmpeg Missing, Needed For Cutting And Sharing: $(how)"; fi

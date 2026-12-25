@@ -30,7 +30,7 @@ pub struct Pack {
 }
 
 fn broken() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "This File Is Incomplete. Download It Again")
+    io::Error::new(io::ErrorKind::InvalidData, "Download Is Damaged")
 }
 
 fn compress(data: &[u8]) -> io::Result<Vec<u8>> {
