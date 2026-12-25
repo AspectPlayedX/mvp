@@ -36,17 +36,30 @@ pub fn is_video(path: &Path) -> bool {
 /// of these endings, too. `was`: what it was called, `data`: where it is now.
 pub fn is_clip(was: &Path, data: &Path) -> bool {
     let ends = |all: &[&str]| was.extension().is_some_and(|ending| all.iter().any(|e| ending.eq_ignore_ascii_case(e)));
-    // most of the first are pictures, and most of the others the source of a program
-    is_video(was) && !ends(&["gif"]) && (!ends(&["ts", "mts", "m2ts"]) || is_stream(data))
+    // many of the first are pictures, and most of the others the source of a program
+    is_video(was) && (!ends(&["gif"]) || is_moving(data)) && (!ends(&["ts", "mts", "m2ts"]) || is_stream(data))
+}
+
+/// The first bytes of a file, fewer if it is shorter. None of one that can't be read, or would have to be downloaded first.
+fn start_of(file: &Path, length: u64) -> Vec<u8> {
+    let mut start = Vec::new();
+    let read = is_here(file) && File::open(file).and_then(|file| file.take(length).read_to_end(&mut start)).is_ok();
+    if read { start } else { Vec::new() }
+}
+
+/// Whether it is a GIF that plays over and over, as those from here do and nearly all others that move. A picture doesn't say that.
+fn is_moving(file: &Path) -> bool {
+    // it stands behind the colours, of which there are 768 bytes at most
+    let start = start_of(file, 4096);
+    start.starts_with(b"GIF8") && [b"NETSCAPE2.0", b"ANIMEXTS1.0"].iter().any(|mark| start.windows(mark.len()).any(|part| part == *mark))
 }
 
 /// Whether an MPEG transport stream is in it. That comes in packets of 188 bytes, or of 192 where the time stands before each, and every
 /// packet begins with the same byte. One that is too short to tell, or would have to be downloaded first, is none.
 fn is_stream(file: &Path) -> bool {
     const PACKETS: usize = 5;
-    let mut start = Vec::new();
-    let read = is_here(file) && File::open(file).and_then(|file| file.take(192 * PACKETS as u64).read_to_end(&mut start)).is_ok();
-    read && [(0, 188), (4, 192)].iter().any(|(first, length)| (0..PACKETS).all(|n| start.get(first + n * length) == Some(&0x47)))
+    let start = start_of(file, 192 * PACKETS as u64);
+    [(0, 188), (4, 192)].iter().any(|(first, length)| (0..PACKETS).all(|n| start.get(first + n * length) == Some(&0x47)))
 }
 
 /// Whether all of it is on this computer, and not only online: reading that would bring it here.
@@ -681,10 +694,17 @@ mod tests {
                 assert!(!is(name, other), "{name}");
             }
         }
-        // the others go by their names, as everywhere, but pictures are none of them
+        let gif = |mark: &[u8]| [b"GIF89a".as_slice(), &[0; 775], b"\x21\xFF\x0B", mark, b"\x03\x01\0\0\0"].concat();
+        for name in ["a.gif", "a.GIF"] {
+            assert!(is(name, &gif(b"NETSCAPE2.0")) && is(name, &gif(b"ANIMEXTS1.0")), "{name}");
+            for other in [&gif(b"XMP DataXMP")[..], &gif(b"NETSCAPE2.0")[1..], b"GIF89a", b"NETSCAPE2.0", b"", &stream(0, 188, 9)] {
+                assert!(!is(name, other), "{name}");
+            }
+        }
+        // the others go by their names, as everywhere
         assert!(is("a.mp4", b"") && is("a.MKV", b"text"));
-        for name in ["a.gif", "a.GIF", "a.txt", "a", ".a.mp4"] {
-            assert!(!is(name, &stream(0, 188, 9)), "{name}");
+        for name in ["a.txt", "a", ".a.mp4"] {
+            assert!(!is(name, &stream(0, 188, 9)) && !is(name, &gif(b"NETSCAPE2.0")), "{name}");
         }
         assert!(!is_clip(Path::new("a.ts"), &dir) && !is_clip(Path::new("a.ts"), &dir.join("gone")));
         std::fs::remove_dir_all(&dir).unwrap();
