@@ -171,6 +171,14 @@ jobs:
           7z x -y ffmpeg.zip -ounpacked
           mv unpacked/*/bin ffmpeg
 
+      # see next/README.md for why it is this version
+      - name: ANGLE
+        timeout-minutes: 5
+        run: |
+          gh release download v43.10.1 -R electron/electron -p electron-v43.10.1-win32-x64.zip -O electron.zip
+          echo "ff9986831bf094c492caa2cfc34c0a8a769841f0973866f23f24388b8041c15a  electron.zip" | sha256sum -c
+          7z e -y electron.zip libGLESv2.dll -otarget/release
+
       - name: Pack
         timeout-minutes: 30
         shell: pwsh

@@ -342,7 +342,6 @@ impl Player {
             mpv.load(file, begun.at, begun.settings.loop_playback && begun.hearing.added_to(file).is_none());
         }
         let native = Native::attach(native::handle(cc), ctx);
-        #[cfg(not(windows))]
         mpv::set_screen(cc);
         let bare = begun.file.is_none();
         if !bare {

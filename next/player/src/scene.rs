@@ -422,13 +422,15 @@ struct Building {
 impl Building {
     unsafe fn start(gl: &glow::Context) -> Result<Self, String> {
         let version = gl.version();
-        if version.is_embedded || (version.major, version.minor) < (3, 3) {
+        // of the smaller kind only ANGLE's has been tried
+        let (dialect, enough) = if version.is_embedded { (ES, cfg!(windows) && version.major >= 3) } else { (CORE, (version.major, version.minor) >= (3, 3)) };
+        if !enough {
             return Err(format!("OpenGL {}.{}", version.major, version.minor));
         }
         let mut b = Building { shaders: Vec::new(), programs: Vec::new() };
-        let vertex = b.shader(gl, glow::VERTEX_SHADER, VERTEX)?;
+        let vertex = b.shader(gl, glow::VERTEX_SHADER, &format!("{dialect}{VERTEX}"))?;
         for source in [REDUCE, DOWN, UP, SHOW, GLASS, TAKE, MIX, ROOM] {
-            let fragment = b.shader(gl, glow::FRAGMENT_SHADER, &format!("{COMMON}{source}"))?;
+            let fragment = b.shader(gl, glow::FRAGMENT_SHADER, &format!("{dialect}{COMMON}{source}"))?;
             let program = gl.create_program()?;
             gl.attach_shader(program, vertex);
             gl.attach_shader(program, fragment);
@@ -526,7 +528,9 @@ impl Target {
     pub unsafe fn resize(&mut self, gl: &glow::Context, size: [i32; 2]) -> Result<(), String> {
         gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
         let nothing = glow::PixelUnpackData::Slice(None);
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, self.format as i32, size[0], size[1], 0, glow::RGBA, glow::UNSIGNED_BYTE, nothing);
+        // OpenGL ES wants the one that goes with the format, even for nothing
+        let kind = if self.format == glow::RGB10_A2 { glow::UNSIGNED_INT_2_10_10_10_REV } else { glow::UNSIGNED_BYTE };
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, self.format as i32, size[0], size[1], 0, glow::RGBA, kind, nothing);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
         gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(self.texture), 0);
@@ -896,7 +900,15 @@ fn picture_area([w, h]: [i32; 2], video: Option<[i32; 2]>) -> [i32; 4] {
     [x + dx, y + dy, pw - 2 * dx, ph - 2 * dy]
 }
 
-const VERTEX: &str = "#version 330 core
+/// What a shader begins with, in OpenGL and in OpenGL ES.
+const CORE: &str = "#version 330 core
+";
+const ES: &str = "#version 300 es
+precision highp float;
+precision highp sampler2D;
+";
+
+const VERTEX: &str = "
 void main() {
     vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
     gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
@@ -904,7 +916,7 @@ void main() {
 ";
 
 /// Before every fragment shader. Colours stay in sRGB throughout, like egui's.
-const COMMON: &str = "#version 330 core
+const COMMON: &str = "
 uniform sampler2D image;
 uniform sampler2D other;
 uniform vec4 u[7];

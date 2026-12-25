@@ -17,9 +17,9 @@ $script = Join-Path $dest 'install.ps1'
 $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.lnk"
 # the desktop has no path while the drive it was moved to is missing: then this would lie in the program's own folder, and isn't made
 $onDesktop = [IO.Path]::Combine($dest, [Environment]::GetFolderPath('Desktop'), "$name.lnk")
-# what may be installed: the player with libmpv, and from the setup program its uninstaller, the licences and ffmpeg
+# what may be installed: the player with libmpv and ANGLE, and from the setup program its uninstaller, the licences and ffmpeg
 $ffmpeg = '(ffmpeg\.exe|ffprobe\.exe|(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll)'
-$ours = "(mvp\.exe|libmpv-2\.dll|uninstall\.exe|licences\.txt|$ffmpeg)"
+$ours = "(mvp\.exe|libmpv-2\.dll|libEGL\.dll|libGLESv2\.dll|uninstall\.exe|licences\.txt|$ffmpeg)"
 
 $classes = 'HKCU:\Software\Classes'
 $progId = 'mvp.video'

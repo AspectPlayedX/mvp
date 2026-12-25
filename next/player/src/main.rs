@@ -2,6 +2,8 @@
 //! worth doing with a clip (cutting, fitting, sharing) is done without leaving it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod angle;
 mod app;
 #[cfg(target_os = "linux")]
 #[path = "linux/bus.rs"]
@@ -103,6 +105,8 @@ fn main() -> eframe::Result {
     };
     settings::move_in();
     let settings = Settings::load();
+    #[cfg(windows)]
+    angle::prefer();
     // the slowest parts of starting, while Windows makes the window
     let volume = settings.volume.clamp(5.0, 100.0).to_string();
     let hearing = app::Hearing::new(settings.hear_all);
@@ -150,14 +154,21 @@ fn main() -> eframe::Result {
             viewport = viewport.with_position([x, y]).with_inner_size([w, h]).with_active(false);
         }
     }
-    let begun = app::Begun { file, at, listener, settings, watched, mpv, hearing, tools };
+    let mut begun = Some(app::Begun { file, at, listener, settings, watched, mpv, hearing, tools });
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     #[cfg(target_os = "linux")]
     native::choose_display(&mut options);
     #[cfg(target_os = "macos")]
     instance::expect_files();
-    let ended = eframe::run_native(app::NAME, options, Box::new(|cc| Ok(Box::new(app::Player::new(cc, begun)?))));
+    #[cfg(windows)]
+    let ended = match run(options.clone(), &mut begun) {
+        // nothing has begun yet: the same again, drawn the other way
+        Err(_) if begun.is_some() && angle::give_up() => run(options, &mut begun),
+        ended => ended,
+    };
+    #[cfg(not(windows))]
+    let ended = run(options, &mut begun);
     // Ending in the usual way, a graphics driver takes itself apart while mpv may still be decoding with it. Everything is
     // saved by now, so there is no need to wait for either.
     #[cfg(target_os = "linux")]
@@ -166,4 +177,16 @@ fn main() -> eframe::Result {
         unsafe { libc::_exit(0) };
     }
     ended
+}
+
+/// The window, until it is closed. Takes what has begun once there is something to draw with.
+fn run(options: eframe::NativeOptions, begun: &mut Option<app::Begun>) -> eframe::Result {
+    let make = |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(windows)]
+        if !cc.gl.as_ref().is_some_and(|gl| angle::is_fit(gl)) {
+            return Err("ANGLE Doesn't Work Here".into());
+        }
+        Ok(Box::new(app::Player::new(cc, begun.take().ok_or("Already Running")?)?))
+    };
+    eframe::run_native(app::NAME, options, Box::new(make))
 }

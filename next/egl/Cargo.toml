@@ -1,0 +1,17 @@
+[package]
+name = "egl"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+# what mpv asks for
+name = "libEGL"
+crate-type = ["cdylib"]
+# a test would need libGLESv2.dll beside it to start at all
+test = false
+doctest = false
+
+[lints.rust]
+# EGL's names, not ours
+non_snake_case = "allow"

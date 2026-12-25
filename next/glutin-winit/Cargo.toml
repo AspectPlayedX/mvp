@@ -1,0 +1,28 @@
+# glutin-winit 0.5.0 as its authors made it, but for `PREFER_EGL` in src/lib.rs: eframe asks for the driver's own OpenGL first and
+# leaves no choice, and on Windows the player wants ANGLE. The workspace has this take the place of the one on crates.io. It can go once
+# eframe passes a choice on.
+[package]
+name = "glutin-winit"
+version = "0.5.0"
+authors = ["Kirill Chibisov <contact@kchibisov.com>"]
+description = "Glutin bootstrapping helpers with winit"
+license = "MIT"
+repository = "https://github.com/rust-windowing/glutin"
+edition = "2021"
+rust-version = "1.70.0"
+
+[features]
+default = ["egl", "glx", "x11", "wayland", "wgl"]
+egl = ["glutin/egl"]
+glx = ["glutin/glx", "x11"]
+wgl = ["glutin/wgl"]
+x11 = ["glutin/x11", "winit/x11"]
+wayland = ["glutin/wayland", "winit/wayland"]
+
+[dependencies]
+glutin = { version = "0.32.0", default-features = false }
+raw-window-handle = "0.6"
+winit = { version = "0.30.0", default-features = false, features = ["rwh_06"] }
+
+[build-dependencies]
+cfg_aliases = "0.2.1"

@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["recoder", "player", "installer"]
+members = ["recoder", "player", "installer", "egl"]
+
+# see its Cargo.toml for what is different in it
+[patch.crates-io]
+glutin-winit = { path = "glutin-winit" }
 
 # The player is small next to libmpv; what counts is how quickly it starts and how little it does per frame.
 [profile.release]

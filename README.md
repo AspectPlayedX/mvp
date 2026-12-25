@@ -176,13 +176,14 @@ Yes. Choose Player Only in the Windows setup. It leaves out FFmpeg, trimming and
 
 You need [Rust](https://rustup.rs) and Git. Everything is in [`next/`](next): the player, the recoder that works on the clips, and the setup program. The [website](https://mvp-player.pages.dev) is in [`site/`](site).
 
-**Windows.** You also need `libmpv-2.dll`, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases), and `ffmpeg.exe` and `ffprobe.exe` on the PATH.
+**Windows.** You also need `libmpv-2.dll`, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases), and `ffmpeg.exe` and `ffprobe.exe` on the PATH. For the setup program, `libGLESv2.dll` too: the [full guide](next/README.md#angle) says where it comes from and what it is good for.
 
 ```powershell
 git clone https://github.com/AspectPlayedX/mvp.git
 cd mvp\next
-cargo build --release -p player
+cargo build --release -p player -p egl
 copy "C:\path\to\libmpv-2.dll" target\release
+copy "C:\path\to\libGLESv2.dll" target\release
 Set-ExecutionPolicy RemoteSigned -Scope Process -Force   # lets this window run the scripts
 .\scripts\install.ps1                                    # adds MVP to the Start menu
 .\scripts\pack.ps1 -Ffmpeg "C:\path\to\ffmpeg\bin"       # makes target\release\MVP-Setup.exe

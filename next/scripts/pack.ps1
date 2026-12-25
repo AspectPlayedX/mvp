@@ -1,4 +1,5 @@
-# Makes target\release\MVP-Setup.exe: the setup program with the player, libmpv, ffmpeg, install.ps1 and licences.txt in it.
+# Makes target\release\MVP-Setup.exe: the setup program with the player, libmpv, ANGLE, ffmpeg, install.ps1 and licences.txt in it.
+# libmpv-2.dll and libGLESv2.dll have to be in target\release.
 # -Ffmpeg names a folder with ffmpeg.exe and ffprobe.exe, and the DLLs beside them if it is a shared build, which is much smaller.
 param([Parameter(Mandatory)][string]$Ffmpeg)
 $ErrorActionPreference = 'Stop'
@@ -11,9 +12,9 @@ $release = Join-Path $target 'release'
 $flags = $env:CARGO_ENCODED_RUSTFLAGS
 $env:CARGO_ENCODED_RUSTFLAGS = @("$env:USERPROFILE=~", "$target=target", "$next=next" | ForEach-Object { "--remap-path-prefix=$_" }) -join [char]0x1f
 Push-Location $next
-try { cargo build --release -p player -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $flags }
+try { cargo build --release -p player -p egl -p setup; if ($LASTEXITCODE) { throw 'The build failed' } } finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $flags }
 
-$files = @('mvp.exe', 'libmpv-2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $release $_) })
+$files = @('mvp.exe', 'libmpv-2.dll', 'libEGL.dll', 'libGLESv2.dll' | ForEach-Object { Get-Item -LiteralPath (Join-Path $release $_) })
 $files += 'ffmpeg.exe', 'ffprobe.exe' | ForEach-Object { Get-Item -LiteralPath (Join-Path $Ffmpeg $_) }
 # keep in step with $ffmpeg in install.ps1
 $files += Get-ChildItem -LiteralPath $Ffmpeg -File | Where-Object Name -Match '^(avcodec|avdevice|avfilter|avformat|avutil|postproc|swresample|swscale)-\d+\.dll$'

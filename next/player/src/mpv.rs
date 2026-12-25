@@ -27,49 +27,6 @@ const SEEK_REPLY: u64 = 1;
 /// From here on they are about subtitles that were added, each with a number of its own.
 const ADD_REPLY: u64 = 2;
 
-#[cfg(windows)]
-mod system {
-    use super::*;
-
-    // OpenGL function lookup for mpv's renderer. eframe uses WGL on Windows, where core 1.1 functions only come from
-    // opengl32.dll and everything newer only from wglGetProcAddress.
-    #[link(name = "opengl32", kind = "raw-dylib")]
-    extern "system" {
-        fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
-    }
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    extern "system" {
-        fn LoadLibraryExA(name: *const c_char, reserved: *mut c_void, flags: u32) -> *mut c_void;
-        fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-
-    pub extern "C" fn get_proc_address(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
-        unsafe {
-            let p = wglGetProcAddress(name);
-            // wglGetProcAddress signals failure with 0, 1, 2, 3 or -1
-            if !matches!(p as isize, -1..=3) {
-                return p;
-            }
-            GetProcAddress(GetModuleHandleA(c"opengl32.dll".as_ptr()), name)
-        }
-    }
-
-    /// The renderer finds the graphics card by itself.
-    pub fn screen() -> Option<RenderParam> {
-        None
-    }
-
-    pub fn cuda_init() -> *mut c_void {
-        const SYSTEM32: u32 = 0x800;
-        unsafe {
-            let library = LoadLibraryExA(c"nvcuda.dll".as_ptr(), ptr::null_mut(), SYSTEM32);
-            if library.is_null() { library } else { GetProcAddress(library, c"cuInit".as_ptr()) }
-        }
-    }
-}
-
-#[cfg(not(windows))]
 mod system {
     use super::*;
     use eframe::glow::HasContext;
@@ -136,8 +93,8 @@ mod system {
         Some(RenderParam { kind: screen.kind, data: screen.line as *mut c_void })
     }
 
-    /// The Mac's decoder needs none.
-    #[cfg(target_os = "macos")]
+    /// Windows' decoder and the Mac's need none.
+    #[cfg(not(target_os = "linux"))]
     pub fn screen() -> Option<RenderParam> {
         None
     }
@@ -149,15 +106,29 @@ mod system {
             if library.is_null() { library } else { libc::dlsym(library, c"cuInit".as_ptr()) }
         }
     }
+
+    #[cfg(windows)]
+    pub fn cuda_init() -> *mut c_void {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        unsafe {
+            let library = LoadLibraryExA(windows::core::s!("nvcuda.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            let init = library.ok().and_then(|library| GetProcAddress(library, windows::core::s!("cuInit")));
+            init.map_or(ptr::null_mut(), |init| init as *mut c_void)
+        }
+    }
 }
 
-#[cfg(not(windows))]
 pub use system::set_screen;
 
 /// NVIDIA's decoder takes some 30 ms to wake up, once per process. mpv would do that on the window's thread, just before the
 /// first picture. Without such a card nothing happens.
 #[cfg(not(target_os = "macos"))]
 fn wake_decoder() {
+    // it isn't this one that decodes then
+    #[cfg(windows)]
+    if crate::angle::is_on() {
+        return;
+    }
     let init = system::cuda_init();
     if !init.is_null() {
         // SAFETY: that is what it looks like in NVIDIA's manual
@@ -591,9 +562,13 @@ impl Mpv {
         if !self.renderer.0.load(Ordering::Acquire).is_null() {
             return Ok(());
         }
-        #[cfg(not(windows))]
         if system::is_slow() {
             self.set("gpu-dumb-mode", "yes");
+        }
+        // the way ANGLE shares pictures; to try all the others as well would take more than a tenth of a second
+        #[cfg(windows)]
+        if crate::angle::is_on() {
+            unsafe { ffi::mpv_set_option_string(self.handle(), c"gpu-hwdec-interop".as_ptr(), c"d3d11-egl".as_ptr()) };
         }
         let init = OpenGlInitParams { get_proc_address: system::get_proc_address, get_proc_address_ctx: ptr::null_mut() };
         let mut params = [

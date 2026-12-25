@@ -175,7 +175,7 @@ pub fn run() -> eframe::Result {
     // a folder that is somebody's current one can't be deleted
     let _ = std::env::set_current_dir(std::env::temp_dir());
     // all else that is packed belongs to ffmpeg
-    let is_tool = |name: &str| ![PLAYER, "libmpv-2.dll", SCRIPT, "licences.txt"].contains(&name);
+    let is_tool = |name: &str| ![PLAYER, "libmpv-2.dll", "libEGL.dll", "libGLESv2.dll", SCRIPT, "licences.txt"].contains(&name);
     let (stage, size, tools) = match Pack::open(&me) {
         Ok(pack) => (Stage::Ready, pack.size(), pack.size_of(is_tool)),
         Err(_) if removing => (Stage::Ready, 0, 0),

@@ -19,7 +19,8 @@ try {
             $id = $left.Pop(); $package = $packages[$id]
             if ($seen[$id] -or ($package.targets | Where-Object { $_.kind -contains 'proc-macro' })) { continue }
             $seen[$id] = $true
-            if ($package.source) { $crates[$id] = $package }
+            # glutin-winit comes from here and is still somebody else's
+            if ($id -notin $all.workspace_members) { $crates[$id] = $package }
             foreach ($needed in $nodes[$id].deps) { if ($needed.dep_kinds | Where-Object { -not $_.kind }) { $left.Push($needed.pkg) } }
         }
     }
@@ -56,6 +57,11 @@ $out = @(
     '    FFmpeg, build for Windows https://github.com/BtbN/FFmpeg-Builds',
     '    both, builds for macOS    https://github.com/Homebrew/homebrew-core', '',
     'The page of each release says which versions it contains. The one for Linux uses those of the system.', '',
+    $line, 'ANGLE', $line, '',
+    'The download for Windows contains ANGLE (libGLESv2.dll), as it comes with Electron, with the libraries built into it. MVP changes',
+    'nothing in it. Its source code: https://chromium.googlesource.com/angle/angle', '',
+    'Abseil and the headers of Vulkan, which are in it too, come under the Apache License, version 2.0. Its text is further below.', '',
+    [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'angle.txt')).Replace("`r", '').TrimEnd(), '',
     $line, 'Rust libraries', $line, '', 'Built into MVP on one system or another. Those without a text of their own below come under the licence named here:', '')
 $out += $bare | ForEach-Object { "    $($_.name) $($_.version), $($_.license), $($_.repository)" }
 foreach ($one in $texts.Values) {

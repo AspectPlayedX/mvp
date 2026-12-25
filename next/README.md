@@ -3,6 +3,7 @@
 What [MVP](../README.md) does, and how to work on it. Installing it replaces the first version, and Mvp Next, as this one used to be called. It takes over the settings and list of uploads of either.
 
 - `player/` – the window: libmpv for the picture, egui for everything on it
+- `egl/` – a small DLL between the player and ANGLE, see below; `glutin-winit/` is somebody else's crate with one line of ours
 - `recoder/` – cutting, merging, cropping, re-encoding, blurring, upscaling, fitting to a size and measuring loudness with ffmpeg; grew out of MVP's port of shujaly's Recoder
 
 ## Running
@@ -14,6 +15,23 @@ cd next
 cargo run --release -p player -- "C:\path\to\video.mp4"
 ```
 
+### ANGLE
+
+With two more DLLs next to the exe the player draws through ANGLE, which is OpenGL ES on top of Direct3D 11. Then pictures that Windows' decoder makes stay on the graphics card, whoever made that; without ANGLE this only works with NVIDIA, and AMD and Intel copy every picture through the processor's memory. It also needs less than half of the memory with most clips. Where a DLL is missing, or ANGLE doesn't start, the player draws with the graphics card's own OpenGL, as it did before.
+
+- `libEGL.dll` is ours: `cargo build --release -p egl`. ANGLE's own works too, but mpv doesn't find the way to share pictures through it.
+- `libGLESv2.dll` is ANGLE itself. Electron ships it, up to version 43; newer ones have it inside their exe. `d3dcompiler_47.dll`, which it needs, is part of Windows.
+
+```powershell
+curl.exe -LO https://github.com/electron/electron/releases/download/v43.10.1/electron-v43.10.1-win32-x64.zip
+Get-FileHash electron-v43.10.1-win32-x64.zip     # as in SHASUMS256.txt on the same page
+tar -xf electron-v43.10.1-win32-x64.zip -C target\release libGLESv2.dll
+```
+
+mpv says in its log which way it went: `Using hardware decoding (d3d11va)` is without a copy, `d3d11va-copy` is with one.
+
+### Installing
+
 To install the release build, with its own entry in the Start menu and under Default apps:
 
 ```powershell
@@ -22,7 +40,7 @@ To install the release build, with its own entry in the Start menu and under Def
 
 `-Update` only replaces the files, `-Uninstall` takes everything back.
 
-`scripts/pack.ps1 -Ffmpeg <folder>` makes `MVP-Setup.exe`: one file with the player, libmpv and ffmpeg in it. Its window is `installer/`, in the player's own look; what it does to Windows is done by the same `install.ps1`. A shared build of ffmpeg makes it much smaller.
+`scripts/pack.ps1 -Ffmpeg <folder>` makes `MVP-Setup.exe`: one file with the player, libmpv, ANGLE and ffmpeg in it. `libmpv-2.dll` and `libGLESv2.dll` have to be in `target\release`. Its window is `installer/`, in the player's own look; what it does to Windows is done by the same `install.ps1`. A shared build of ffmpeg makes it much smaller.
 
 ## Linux
 
