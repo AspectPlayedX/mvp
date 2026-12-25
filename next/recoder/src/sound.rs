@@ -58,7 +58,7 @@ impl Sound {
 /// any more: the clip has been made anew since they were chosen, with its sound in fewer tracks.
 pub(crate) fn voices(info: &MediaInfo, heard: &[usize]) -> Vec<(usize, f32)> {
     let anew = !heard.is_empty() && heard.iter().all(|track| *track >= info.audio.len());
-    let heard = |track: &usize| anew || heard.contains(track);
+    let heard = |track: &usize| (anew || heard.contains(track)) && info.audio[*track].readable();
     let tracks = (0..info.audio.len()).filter(heard).map(|track| (track, info.audio[track].level));
     tracks.filter(|(_, level)| *level > 0.0).collect()
 }
@@ -182,6 +182,7 @@ mod tests {
         assert_eq!(Sound::choose(&replay, &[], 96, plays_everywhere), Sound::Silent);
         assert_eq!(Sound::choose(&replay, &[2, 3], 96, plays_everywhere), Sound::Encode { tracks: vec![(0, 1.0), (1, 1.0)], kbps: 96 }, "it has fewer now");
         assert_eq!(Sound::choose(&info(&[]), &[0], 96, plays_everywhere), Sound::Silent);
+        assert_eq!(Sound::choose(&info(&[("aac", 146.3), ("", 38.0)]), &[0, 1], 96, plays_everywhere), Sound::Copy { track: 0, kbps: 147 }, "nobody can read the other one");
         let graph = mix(1, &[(0, 1.0), (2, 1.0)], (1.5, f64::INFINITY), "t");
         assert_eq!(
             graph,

@@ -1181,6 +1181,33 @@ fn an_upright_recording_keeps_its_tracks_apart() {
     assert_eq!((made.audio.len(), tones(&room.sound(&made.path, 0), 0.1, 3.9)), (1, ONLY_MIC));
 }
 
+/// iPhones add a track that only Apple's players know. It can't go along, and mustn't keep the others from it.
+#[test]
+fn a_track_that_nobody_can_read_is_left_out() {
+    let Some(room) = Room::new("unknown") else { return };
+    let both = recording(&room, "both.mp4", 2, &[("Game", GAME), ("Mic", MIC)]);
+    let mut bytes = fs::read(&both).unwrap();
+    // what the file says about its last track: another name for the codec, and for what goes with it
+    let sample = bytes.windows(4).rposition(|four| four == b"mp4a").unwrap();
+    let more = sample + bytes[sample..].windows(4).position(|four| four == b"esds").unwrap();
+    bytes[sample..sample + 4].copy_from_slice(b"odd1");
+    bytes[more..more + 4].copy_from_slice(b"odd2");
+    let odd = room.folder.join("odd.mp4");
+    fs::write(&odd, bytes).unwrap();
+    assert_eq!(room.probe(&odd).audio.iter().map(|track| track.codec.as_str()).collect::<Vec<_>>(), ["aac", ""]);
+
+    let part = |source: &Path, heard: &[usize]| Part { source: source.to_path_buf(), range: None, heard: heard.to_vec(), levels: vec![] };
+    for (apart, heard) in [(true, &[0][..]), (true, &[0, 1]), (false, &[0, 1])] {
+        let options = VerticalOptions { part: part(&odd, heard), apart, at: 0.5, target: room.folder.join("up.mp4"), hardware: false, encoders: vec![] };
+        let made = vertical(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+        assert_eq!((made.audio.len(), tones(&room.sound(&made.path, 0), 0.02, 1.9)), (1, ONLY_GAME), "{apart} {heard:?}");
+    }
+    let options = MergeOptions { parts: vec![part(&odd, &[0]), part(&both, &[0])], apart: true, target: room.folder.join("all.mp4"), hardware: false, encoders: vec![] };
+    let made = merge(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+    let mic = room.sound(&made.path, 1);
+    assert_eq!((tones(&room.sound(&made.path, 0), 0.02, 3.9), tones(&mic, 0.02, 1.98), tones(&mic, 2.02, 3.9)), (ONLY_GAME, NEITHER, ONLY_MIC));
+}
+
 /// Whatever takes the place of a clip has all of its tracks, and they are called what they were.
 #[test]
 fn tracks_keep_their_names_in_whatever_is_made() {

@@ -124,6 +124,11 @@ impl Audio {
         (self.level - 1.0).abs() < 0.005
     }
 
+    /// ffmpeg knows what it is, and can decode it. iPhones add a track that only Apple's players know.
+    pub(crate) fn readable(&self) -> bool {
+        !self.codec.is_empty()
+    }
+
     pub(crate) fn kbps(&self) -> Option<u32> {
         self.bitrate.map(|b| (b / 1000.0).ceil() as u32)
     }

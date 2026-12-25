@@ -97,7 +97,7 @@ struct Ready {
 fn tracks_of(info: &MediaInfo, heard: &[usize], apart: bool) -> Vec<Vec<(usize, f32)>> {
     match voices(info, heard) {
         heard if heard.is_empty() => Vec::new(),
-        _ if apart => info.audio.iter().enumerate().map(|(i, track)| vec![(i, track.level)]).collect(),
+        _ if apart => info.audio.iter().enumerate().filter(|(_, track)| track.readable()).map(|(i, track)| vec![(i, track.level)]).collect(),
         heard => vec![heard],
     }
 }
@@ -222,10 +222,13 @@ impl Lane {
     }
 }
 
-/// The audio tracks there will be, as many as the part has that has most of them. That one says what they are called.
+/// The audio tracks there will be, as many as the part has that has most of them. That one says what they are called, or
+/// another one with as many if it has no names for them.
 fn lanes(parts: &[Ready]) -> Vec<Lane> {
     let count = parts.iter().map(|part| part.tracks.len()).max().unwrap_or(0);
-    let model = parts.iter().position(|part| part.apart && part.tracks.len() == count);
+    let has_all = |part: &Ready| part.apart && part.tracks.len() == count;
+    let named = parts.iter().position(|part| has_all(part) && part.names().iter().any(|name| !name.is_empty()));
+    let model = named.or_else(|| parts.iter().position(has_all));
     let lane = |n: usize| {
         let mut channels = parts.iter().filter(|part| part.tracks.len() > n).map(|part| part.track(n).map_or(2, |(_, track)| track.channels));
         let first = channels.next().filter(|first| [1, 6, 8].contains(first) && channels.all(|other| other == *first));
@@ -413,7 +416,7 @@ mod tests {
         let bt709 = || "bt709".to_string();
         let colour = Colour { primaries: bt709(), transfer: bt709(), matrix: bt709(), range: "tv".into() };
         let video = Video { width, height, fps, rate: format!("{fps:.0}/1"), pix_fmt: "yuv420p".into(), colour, ..Video::default() };
-        let info = MediaInfo { video: Some(video), audio: vec![Audio { channels: 2, ..Audio::default() }; 2], duration: 5.0, ..MediaInfo::default() };
+        let info = MediaInfo { video: Some(video), audio: vec![Audio { codec: "aac".into(), channels: 2, ..Audio::default() }; 2], duration: 5.0, ..MediaInfo::default() };
         let tracks = if voices.is_empty() { Vec::new() } else { vec![voices.to_vec()] };
         Ready { info, stretch, length: stretch.map_or(5.0, |s| s.end - s.start), tracks, apart: false, filters: Filters::default() }
     }
@@ -421,7 +424,7 @@ mod tests {
     /// With tracks of these names that stay apart.
     fn recorded(names: &[&str]) -> Ready {
         let mut part = ready(640, 360, 30.0, &[], None);
-        part.info.audio = names.iter().map(|name| Audio { title: (*name).into(), channels: 2, ..Audio::default() }).collect();
+        part.info.audio = names.iter().map(|name| Audio { title: (*name).into(), ..part.info.audio[0].clone() }).collect();
         (part.tracks, part.apart) = (tracks_of(&part.info, &[0], true), true);
         part
     }
@@ -508,6 +511,10 @@ mod tests {
         assert!(steps[4].starts_with("[3:a:0]") && steps[5].starts_with("[3:a:1]") && steps[5].contains("channel_layouts=mono"), "{graph}");
         assert!(steps[7].starts_with("anullsrc=r=48000:cl=stereo") && steps[8].starts_with("anullsrc=r=48000:cl=mono"), "{graph}");
         assert_eq!(steps[9], "[v0][a0_0][a0_1][v1][a1_0][a1_1][v2][a2_0][a2_1]concat=n=3:v=1:a=2[picture][sound0][sound1]");
+        // what has been made of a clip may have lost the names that another one still has
+        let model = |parts: &[Ready]| super::lanes(parts)[0].like;
+        assert_eq!(model(&[recorded(&["", ""]), recorded(&["Game"]), recorded(&["Game", "Mic"])]), Some((2, 0)));
+        assert_eq!(model(&[recorded(&["", ""]), recorded(&["", ""])]), Some((0, 0)));
     }
 
     #[test]
