@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>MVP, a video player that does all you ever wanted</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="MVP is a minimal video player for Windows, Linux and macOS that also trims, crops, merges, shrinks and shares your clips.">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b0c0e" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="https://mvp-player.pages.dev/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="MVP">
+<meta property="og:title" content="A video player that does all you ever wanted">
+<meta property="og:description" content="Plays your clips and films, and trims, crops, merges, shrinks and shares them too. Free for Windows, Linux and macOS.">
+<meta property="og:url" content="https://mvp-player.pages.dev/">
+<meta property="og:image" content="https://mvp-player.pages.dev/media/preview.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A canyon in MVP, being trimmed: the kept part is framed in yellow">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="media/mvp.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="media/canyon-run.webp" as="image" fetchpriority="high">
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js")</script>
+<script src="site.js" defer onerror="document.documentElement.className = 'plain'"></script>
+<noscript><style>.panel, .hint, .try { display: none; }</style></noscript>
+</head>
+<body>
+
+<header class="top wrap">
+  <span class="brand">
+    <svg viewBox="40 34 180 188" aria-hidden="true"><path fill="var(--kept)" d="M44 63.6A22 22 0 0 1 75.84 43.92L106 59V197L75.84 212.08A22 22 0 0 1 44 192.4Z"/><path fill="currentColor" d="M118 65L204.65 108.32A22 22 0 0 1 204.65 147.68L118 191Z"/></svg>
+    MVP
+  </span>
+  <a href="https://github.com/AspectPlayedX/mvp">GitHub</a>
+</header>
+
+<main>
+
+<section class="hero wrap">
+  <div class="halves">
+    <h1>A video player that does all you ever wanted</h1>
+    <div class="intro">
+      <p class="lead">MVP plays your clips and films, and edits them too. To trim one, press <kbd>T</kbd> where the good part starts, <kbd>T</kbd> where it ends, and <kbd>Enter</kbd> to save it as a new clip.</p>
+      <div class="actions">
+        <a class="button" id="get" href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/MVP-Setup.exe">Download for Windows</a>
+        <a id="others" href="#download">Linux and macOS</a>
+      </div>
+      <p class="needs small quiet" id="needs">Windows 10 or 11, 124&nbsp;MB</p>
+      <script>
+        // The button offers what fits this computer. For a new version, change the addresses here, above and in the list below
+        {
+          const files = 'https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/';
+          const [get, others, needs] = ['get', 'others', 'needs'].map((id) => document.getElementById(id));
+          const system = navigator.userAgentData?.platform || navigator.platform || '';
+          const offer = (name, file, other, need) => {
+            get.textContent = `Download for ${name}`;
+            get.href = files + file;
+            others.textContent = other;
+            needs.textContent = need;
+          };
+          if (/android|iphone|ipad/i.test(navigator.userAgent) || (/mac/i.test(system) && navigator.maxTouchPoints > 1)) {
+            get.textContent = 'See the downloads';
+            get.href = '#download';
+            others.remove();
+            needs.textContent = 'For Windows, Linux and macOS';
+          } else if (/mac/i.test(system)) {
+            offer('macOS', 'MVP-1.0.0-macos-arm64.dmg', 'Windows and Linux', 'Experimental. Apple silicon, macOS 15 or newer, 39\u00a0MB');
+          } else if (/linux/i.test(system)) {
+            offer('Linux', 'MVP-1.0.0-linux-x86_64.tar.gz', 'Windows and macOS', 'Needs libmpv 2 and FFmpeg, 7.7\u00a0MB');
+          }
+        }
+      </script>
+    </div>
+  </div>
+
+  <div class="player" id="player" role="group" tabindex="-1" aria-label="Trim a sample clip">
+    <video width="1600" height="900" muted playsinline loop preload="none" poster="media/canyon-run.webp" src="media/canyon-run.mp4" aria-label="A flight through a canyon"></video>
+    <p class="name">Canyon Run</p>
+    <div class="panel">
+      <div class="strip">
+        <div class="reel">
+          <canvas aria-hidden="true"></canvas>
+          <div class="away before"></div>
+          <div class="away after"></div>
+        </div>
+        <div class="keep">
+          <button class="grip start" type="button" role="slider" aria-label="Start" aria-valuemin="0" aria-valuemax="9.5" aria-valuenow="4" aria-valuetext="0:04.000"></button>
+          <button class="grip end" type="button" role="slider" aria-label="End" aria-valuemin="4.5" aria-valuemax="16" aria-valuenow="10" aria-valuetext="0:10.000"></button>
+        </div>
+        <div class="head"></div>
+      </div>
+      <div class="row">
+        <button class="play" type="button" aria-label="Play">
+          <svg class="go" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.2v13.6a1 1 0 0 0 1.5.86l11.2-6.8a1 1 0 0 0 0-1.72L6.5 2.34A1 1 0 0 0 5 3.2Z"/></svg>
+          <svg class="pause" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h3v14H5zM12 3h3v14h-3z"/></svg>
+        </button>
+        <span class="now" aria-hidden="true">0:04.0</span>
+        <span class="ends" aria-hidden="true">Start <b class="from">0:04.000</b></span>
+        <span class="ends" aria-hidden="true">End <b class="to">0:10.000</b></span>
+        <span class="long" aria-hidden="true">6.0&nbsp;s</span>
+        <button class="cut" type="button">Cut</button>
+      </div>
+      <p class="said" role="status"></p>
+    </div>
+  </div>
+  <div class="under small quiet">
+    <p class="hint">Try it: drag the yellow handles, then press Cut.</p>
+    <p>MVP cuts on the exact frame and re-encodes hardly anything.</p>
+  </div>
+</section>
+
+<section class="chapter wrap halves">
+  <h2>Your clips, by day</h2>
+  <p class="quiet">Your folders and clips on one screen. Recent has the ones you recorded or watched last.</p>
+  <div class="shot whole" style="background-image:url(data:image/webp;base64,UklGRngAAABXRUJQVlA4IGwAAADwAwCdASoUAAoAPxFwsFAsJiSisAgBgCIJYwC7O/7AwS10HjCRVHgAAP7ZLOOzNY+c/zlq9e9cNaQxnlJUAcS6lZxJb2GJ+jvmc+85gaTHWNtJw7hEcrsc0wOa+tGAfGAF0ujCkLeN0hJAAAA=)">
+    <img src="media/start-1200.webp" srcset="media/start-1200.webp 1200w, media/start-1920.webp 1920w" sizes="(min-width: 1280px) 1200px, (min-width: 640px) 100vw, 200vw" width="1920" height="960" loading="lazy" decoding="async" alt="The Videos folder in MVP: six folders, and below them seven clips grouped by day. Recent is one click away">
+  </div>
+  <div class="figures three">
+    <figure class="skim">
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRlIAAABXRUJQVlA4IEYAAABwAwCdASoUAA0APxFysFA4pqSisAgDECIJZACdACzcl//+CAAA/uuosL1imq+XFqCiTLcq4VAB7b4FBVJulvAElMWJ22AA)">
+        <img src="media/skim.webp" width="768" height="480" loading="lazy" decoding="async" alt="Glass orbs in front of a purple light"><div class="frames"></div><div class="line"></div>
+      </div>
+      <figcaption><h3>Look through a clip</h3><p class="quiet">Move across a clip to see what’s in it. <span class="try">Try it on this one.</span></p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmAAAABXRUJQVlA4IFQAAADQAwCdASoUAA0APxFwsFAsJiSisAgBgCIJYwCdACHagQ9NPdzUUAAA/uMp/QOhHC5nqDyycXxItsQtmXjrfwmSnSFc5I64zEk0mIOAb+jEtbOQAAA=)">
+        <img src="media/search.webp" width="960" height="600" loading="lazy" decoding="async" alt="A search for north that has found two clips">
+      </div>
+      <figcaption><h3>Search</h3><p class="quiet">Find a clip by its name or its time, in subfolders too.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmgAAABXRUJQVlA4IFwAAACQAwCdASoUAA0APxFwsFAsJiSisAgBgCIJZQAAXKuxKUMybq+AAP7NxeKbbXnrBY7A5AtwOlj7CxxpprmTmq1gcDaYpEEU+381SIWU/f7kcxHTHxNRzij/1+AAAA==)">
+        <img src="media/folders.webp" width="768" height="480" loading="lazy" decoding="async" alt="A clip being dragged onto the folder Highlights">
+      </div>
+      <figcaption><h3>Folders</h3><p class="quiet">Drag a clip onto a folder to move it there. On Windows, drag it straight into a chat, too.</p></figcaption>
+    </figure>
+  </div>
+  <div class="figures pair">
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmoAAABXRUJQVlA4IF4AAACwAwCdASoUAAsAPxFysFAsJqSisAgBgCIJZAAASkhKMN4ekAAmwAD+5Z9mV/xJUPJJBL/lNJ03lXMCYvFYpYA+i/Qvx7/zxoH7x8pEHEoFsJ6Lb/p0u7RfNC5DSaAA)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/timeline-narrow.webp" width="768" height="768"><img src="media/timeline.webp" srcset="media/timeline-792.webp 792w, media/timeline.webp 1584w" sizes="(min-width: 80rem) 792px, (min-width: 40rem) 64vw, 100vw" width="1584" height="892" loading="lazy" decoding="async" alt="A clip in the player. Its loudness is drawn in the timeline, and a small picture shows the moment under the pointer"></picture>
+      </div>
+      <figcaption><h3>Timeline</h3><p class="quiet">See where a clip gets loud, and what’s under the pointer. <kbd>,</kbd>&nbsp;and&nbsp;<kbd>.</kbd> step through it frame by frame.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmoAAABXRUJQVlA4IF4AAAAwBACdASoRABQAPxF8slGsKCSisBgIAYAiCWMAtOgQ6w6HDX7tQSfLFAAA/p5ZVnKFcSWblexBAF5T1GEzT5AOf9eu5gFEpY5HPmGMJZSIyKh3HjI7mLmCovEIMuAA)">
+        <img src="media/undo.webp" width="768" height="892" loading="lazy" decoding="async" alt="A message in the player: Moved To Recycle Bin, with an Undo button">
+      </div>
+      <figcaption><h3>Undo</h3><p class="quiet"><kbd>Ctrl</kbd>&nbsp;<kbd>Z</kbd> brings back a clip you deleted.</p></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="chapter wrap halves beside">
+  <div class="side">
+    <h2>Small enough for Discord</h2>
+    <p class="quiet">Pick 20, 50 or 100&nbsp;MB. MVP works out the resolution and frame rate that look best at that size, and shows you both before it starts.</p>
+  </div>
+  <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmgAAABXRUJQVlA4IFwAAADwBACdASoUABIAPxF+tlWsJ6SjKAgBgCIJZQC7AA9pd5v5YjM5Jc9EvTqPZhnMYgAA/uNJ3HxUzjd2i17+quI+YUsUaP82Et62BQ9QAsDMsQScVeRl8GZcJrxwAA==)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/fit-narrow.webp" width="768" height="1024"><img src="media/fit.webp" width="1176" height="1040" loading="lazy" decoding="async" alt="The Fit For Discord dialog: a clip of 73.7 MB, set to 20 MB, will be 720p at 30 FPS"></picture>
+      </div>
+</section>
+
+<section class="chapter wrap halves">
+  <h2>Every tool is a right-click away</h2>
+  <p class="quiet">What you make is a new file. Or let it replace the original, which goes to the Recycle Bin.</p>
+  <div class="figures two swipe">
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRlwAAABXRUJQVlA4IFAAAABwAwCdASoUAA4APxFysFAsJqSisAgBgCIJQBWABH2i1+yHBeAA/uk8Vku87XRqm9140f/0LH0etCE6mkefNJ96BioYLk7MIQGAY4WVx2xAAA==)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/menu-narrow.webp" width="768" height="1024"><img src="media/menu.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The right-click menu over a clip, from Trim to Always On Top"></picture>
+      </div>
+      <figcaption><h3>One menu</h3><p class="quiet">Star the clip, copy it or a single frame, rename it, loop it or change its speed.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRlQAAABXRUJQVlA4IEgAAACQAwCdASoUAA4APxFysFAsJqSisAgBgCIJY12ARhYgAgFxdggAAP7tZZfRT16KFs1VRcy3DPehFxFPpi+uGO9dlkZsZIeAAAA=)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/vertical-narrow.webp" width="768" height="1024"><img src="media/vertical.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The Vertical Crop dialog, with a tall frame over a wide picture"></picture>
+      </div>
+      <figcaption><h3>Vertical Crop</h3><p class="quiet">Slide the frame over a wide clip and get a 1080&nbsp;×&nbsp;1920 one.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRlQAAABXRUJQVlA4IEgAAADQAwCdASoUAA4APxFyslCsJqSisAgBgCIJZQAAXKO06CavrN/jqJIA/uQWUGfS4QRHPEG8L6Er9Xe3hhB65HpOzSVsln2vAAA=)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/merge-narrow.webp" width="768" height="1024"><img src="media/merge.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The Merge dialog with two clips in order"></picture>
+      </div>
+      <figcaption><h3>Merge</h3><p class="quiet">Join clips in the order you like. The largest one sets the size.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRlgAAABXRUJQVlA4IEwAAAAwBACdASoUAA4APxFwsFAsJiSisAgBgCIJZQCuHCHh5OnFfxdKKdRfHPAA8/7kn/Iqcn4AVt9kPZLmd7UtVr2w/sqlFI5xV18qKVAA)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/volume-narrow.webp" width="768" height="1024"><img src="media/volume.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The Track Volume dialog: Game at 140%, Microphone at 55%"></picture>
+      </div>
+      <figcaption><h3>Track Volume</h3><p class="quiet">Turn the game up and the microphone down, for playback and everything you export.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmIAAABXRUJQVlA4IFYAAAAQBACdASoUAA4APxFysFAsJqSisAgBgCIJZQCsACHu1qDk5EWfTgjigAD9m7Auk3/i0aFFYpu2ysGvgoR62VwQ1v7RGo3Cr21FlDtuYeeaPtJmXAEAAA==)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/blur-narrow.webp" width="768" height="1024"><img src="media/blur.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The preview in the Blur dialog, with 21 frames blended into one"></picture>
+      </div>
+      <figcaption><h3>Blur</h3><p class="quiet">Add motion blur, with a preview that follows the render. It uses the separate <a href="https://github.com/f0e/blur">Blur</a> app.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmoAAABXRUJQVlA4IF4AAABwBACdASoUAA4APxFysVAsJqSisAgBgCIJQBYhmTE/wHkn+LVaIRjpwGlsgAD7uE69DnZK7SHmSHHN6IxO/nOzZ7UIbdj/IYMCBE71ItNX23MXmFgwjiak6Dn9jYAA)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/upscale-narrow.webp" width="768" height="1024"><img src="media/upscale.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The CTT Upscale dialog, set to 2160p"></picture>
+      </div>
+      <figcaption><h3>CTT Upscale</h3><p class="quiet">Enlarge a clip to 4K, so that YouTube gives it a higher bitrate.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRlIAAABXRUJQVlA4IEYAAABQAwCdASoUAA4APxF2sVCsJySisAgBgCIJZQCo9CzbpGH1UAD+60ZFN7jsfQ1+47Q7YzrdclaNFaGrWjw0OHHotI1KQAAA)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/recode-narrow.webp" width="768" height="1024"><img src="media/recode.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The Re-encode dialog: H.265, about 27.6 MB, 23% smaller"></picture>
+      </div>
+      <figcaption><h3>Re-encode</h3><p class="quiet">Make a file smaller with H.265, AV1 or VP9. You see the expected size first.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmQAAABXRUJQVlA4IFgAAADwAwCdASoUAA4APxFysFAsJqSisAgBgCIJQBajUABp1i85fGGjeSDgAP7i3kSpi8p53AAmUmVtDwJDNQAiNxUfwVplEUTI0CZa61VVNqmRGQ3IMJOIM8AA)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/share-narrow.webp" width="768" height="1024"><img src="media/share.webp" width="1176" height="840" loading="lazy" decoding="async" alt="The Share dialog with a choice of Catbox and Litterbox"></picture>
+      </div>
+      <figcaption><h3>Share</h3><p class="quiet">Upload to Catbox or Litterbox. The link is copied for you.</p></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="chapter wrap halves">
+  <h2>Films too</h2>
+  <p class="quiet">MVP plays MP4, MKV, MOV, AVI, WebM and whatever else mpv can. Each film remembers its audio track and subtitles.</p>
+  <div class="figures pair">
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRloAAABXRUJQVlA4IE4AAACQAwCdASoUAAsAPxFysVAsJqSisAgBgCIJYwAAXHJfx5CYFzvYAP7LWGjg0AAgX2h/XyV0YP3aobquB5VFioMO7VrL6FThYp2x20oAAAA=)">
+        <picture><source media="(max-width: 59.99rem)" srcset="media/subtitles-narrow.webp" width="768" height="768"><img src="media/subtitles.webp" width="1584" height="892" loading="lazy" decoding="async" alt="Visual Options for subtitles, with a larger, yellow line of text on the film"></picture>
+      </div>
+      <figcaption><h3>Subtitles</h3><p class="quiet">Choose their font, size and colours, and see them on the line being spoken.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRnYAAABXRUJQVlA4IGoAAABQBACdASoRABQAPxFwtFMsJaSisBgIAYAiCUAWI/HYNTYVnIOFu0RT4muAAP7cbTkgeLFnqioaq0wSaKB86LCG+XpX94qZcHffNpd2yuwN39kEooohA/+T6sbpET1vfaB5U2akIVSD5AAA)">
+        <img src="media/film.webp" width="768" height="892" loading="lazy" decoding="async" alt="Two films on the start screen. The first was watched up to 12:40 of 51:30">
+      </div>
+      <figcaption><h3>Pick up where you left off</h3><p class="quiet">A film goes on from where you stopped watching.</p></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="chapter wrap halves">
+  <h2>Set it up your way</h2>
+  <p class="quiet">The settings are behind the icon at the top right of the start screen.</p>
+  <div class="figures three swipe">
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRk4AAABXRUJQVlA4IEIAAABQAwCdASoPABQAPxFysFAsJqSisAgBgCIJZQAAhAgWStUSAAD+7WUPZsAXytt2EaoYuROFWTu4s/R6g1irNuwgAAA=)">
+        <img src="media/settings.webp" width="768" height="1024" loading="lazy" decoding="async" alt="The settings, with the glass look chosen">
+      </div>
+      <figcaption><h3>Look</h3><p class="quiet">Glass or solid, with the sizes and folder colour you like.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRk4AAABXRUJQVlA4IEIAAACwAwCdASoPABQAPxFwsFAsJiSisAgBgCIJZwAAW+kgBVGCTvdAAAD+6fa/bHINb7A0xibYFQUTQrxd9zo2IdbgAAA=)">
+        <img src="media/features.webp" width="768" height="1024" loading="lazy" decoding="async" alt="The list of features, with CTT Upscale unticked">
+      </div>
+      <figcaption><h3>Features</h3><p class="quiet">Untick a tool you never use, and it’s gone from the menu.</p></figcaption>
+    </figure>
+    <figure>
+      <div class="shot" style="background-image:url(data:image/webp;base64,UklGRkoAAABXRUJQVlA4ID4AAAAwAwCdASoPABQAPxFysFAsJqSisAgBgCIJZwAAewSldrXwAP7uUDFg56Pxc9iZIdAt1/bbyTCfALCFa8QAAA==)">
+        <img src="media/keys.webp" width="768" height="1024" loading="lazy" decoding="async" alt="The list of shortcuts">
+      </div>
+      <figcaption><h3>Shortcuts</h3><p class="quiet">Play, trim and sort your clips without the mouse. <kbd>F1</kbd> lists the keys.</p></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="chapter closing wrap halves" id="download">
+  <div class="side">
+    <h2>Keep the good part</h2>
+    <p class="quiet">MVP is free, and its source is on GitHub. There’s no account, and a clip only leaves your computer when you share it.</p>
+  </div>
+  <div>
+    <ul class="list files">
+      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/MVP-Setup.exe"><strong>Download for Windows</strong><span class="size quiet">124&nbsp;MB</span><span class="quiet">Windows 10 or 11, 64-bit</span></a></li>
+      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/MVP-1.0.0-linux-x86_64.tar.gz"><strong>Download for Linux</strong><span class="size quiet">7.7&nbsp;MB</span><span class="quiet">x86-64, as new as Ubuntu 24.04, with libmpv 2 and FFmpeg installed</span></a></li>
+      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/MVP-1.0.0-macos-arm64.dmg"><strong>Download for macOS</strong><span class="size quiet">39&nbsp;MB</span><span class="quiet">Experimental. Apple silicon, macOS 15 or newer</span></a></li>
+    </ul>
+    <p class="note small quiet">MVP isn’t code-signed yet. Windows may ask you to confirm the first start, and macOS blocks it until you allow it in System Settings. <a href="https://github.com/AspectPlayedX/mvp#download">How to install it</a></p>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot wrap quiet">
+  <p>MVP 1.0.0 by shujaly and AspectPlayedX. Not affiliated with Discord, YouTube or any other service named here.</p>
+  <ul>
+    <li><a href="https://github.com/AspectPlayedX/mvp">Source</a></li>
+    <li><a href="https://github.com/AspectPlayedX/mvp/issues">Report a bug</a></li>
+    <li><a href="https://github.com/AspectPlayedX/mvp/blob/main/LICENSE">GPL-3.0 licence</a></li>
+  </ul>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,260 @@
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; min-width: 0; }
+
+html { background: var(--page); -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  background: var(--page);
+  color: var(--text);
+  font: var(--body);
+  letter-spacing: var(--body-track);
+  text-wrap: pretty;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+img, video, canvas, svg { display: block; }
+ul { padding: 0; list-style: none; }
+button { font: inherit; letter-spacing: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+a { color: inherit; text-decoration-color: var(--underline); text-underline-offset: 0.2em; text-decoration-thickness: 1px; }
+::selection { background: var(--selection); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: var(--radius-inner); }
+
+@media (hover: hover) {
+  a:hover { text-decoration-color: currentColor; }
+}
+
+.wrap { width: 100%; max-width: calc(var(--column) + 2 * var(--margin)); margin-inline: auto; padding-inline: var(--margin); }
+.quiet { color: var(--text-quiet); }
+.small { font: var(--small); }
+
+h1, .closing h2 { font: var(--display); font-stretch: var(--wide); letter-spacing: var(--display-track); text-wrap: balance; }
+.closing h2 { max-width: 7em; }
+h2 { font: var(--heading); font-stretch: var(--wide); letter-spacing: var(--heading-track); text-wrap: balance; }
+
+/* Top */
+
+.top { display: flex; align-items: center; justify-content: space-between; min-height: var(--s16); }
+.brand { display: flex; align-items: center; gap: var(--s2); font: var(--strong); font-stretch: var(--wide); }
+.brand svg { width: 1.5rem; height: 1.5rem; }
+.top a, .foot a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+.top a { font: var(--strong); text-decoration: none; }
+
+/* Two halves: what it is on the left, how it goes on the right */
+
+.halves { display: grid; gap: var(--s6); }
+.halves > p, .side p, .intro > p:first-child { max-width: var(--measure); text-wrap: balance; }
+.halves .shot.whole { grid-column: 1 / -1; margin-top: var(--s2); }
+.lead { font: var(--lead); }
+.chapter { padding-top: var(--chapter); }
+.side { display: grid; align-content: start; gap: var(--s6); }
+
+.hero { padding-top: var(--s8); }
+.actions { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s6); margin-top: var(--s6); }
+.actions > a { display: inline-flex; align-items: center; min-height: var(--s12); }
+.needs { margin-top: var(--s2); }
+kbd { font: var(--strong); padding-inline: var(--s2); border-radius: var(--radius-inner); margin-inline: var(--s0); box-shadow: var(--key-edge); }
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--s12);
+  padding: var(--s2) var(--s6);
+  border-radius: var(--radius-control);
+  background: var(--button);
+  color: var(--button-text);
+  font: var(--strong);
+  text-decoration: none;
+  transition: background-color var(--press) var(--ease-out), transform var(--press) var(--ease-out);
+}
+.button:focus-visible { border-radius: var(--radius-control); }
+.button:active { transform: scale(var(--press-scale)); }
+@media (hover: hover) { .button:hover { background: var(--button-hover); } }
+
+/* The trimmer: the player's own controls over a clip. --a and --b are the ends of the kept part, --p is where it plays */
+
+.player {
+  --a: 0.25;
+  --b: 0.625;
+  --p: 0.25;
+  --grip: 14px;
+  --in: 0px;
+  --strip: 64px;
+  color-scheme: dark;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  height: clamp(20rem, 100svh - 27rem, 30rem);
+  margin-top: var(--s8);
+  border-radius: var(--radius-picture);
+  background: var(--empty) url("media/canyon-run.webp") center / cover;
+  color: var(--text);
+  font: var(--small);
+}
+.player:focus { outline: 0; }
+.player video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.player::after, .shot::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: var(--picture-edge); pointer-events: none; }
+.player .name { position: absolute; inset: 0 0 auto; height: 9rem; padding: var(--s4); background: var(--shade-top); font: var(--small-strong); pointer-events: none; }
+.panel { position: absolute; inset: auto 0 0; padding: var(--s24) var(--s4) var(--s4); background: var(--shade); }
+
+.strip { position: relative; height: var(--strip); touch-action: pan-y pinch-zoom; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.reel { position: absolute; inset: 0; overflow: hidden; border-radius: var(--radius-control); background: var(--empty); }
+.reel canvas { width: 100%; height: 100%; transform-origin: 0 0; }
+.away { position: absolute; inset-block: 0; background: var(--cut-away); transition: opacity var(--quick) var(--ease-out), visibility var(--quick); }
+.away.before { left: 0; width: calc(var(--a) * 100%); }
+.away.after { right: 0; width: calc((1 - var(--b)) * 100%); }
+
+.keep { position: absolute; inset-block: calc(-1 * var(--s1)); border-block: var(--s1) solid var(--kept); border-radius: var(--radius-control); left: calc(var(--a) * 100% - var(--grip)); right: calc((1 - var(--b)) * 100% - var(--grip)); pointer-events: none; transition: opacity var(--quick) var(--ease-out), visibility var(--quick); }
+.keep::before { content: ""; position: absolute; inset: 0 var(--grip); border-radius: var(--radius-inner); box-shadow: var(--kept-corners); }
+/* as wide as a finger, outwards from the kept part. What is seen of it is its ::before, with a line to hold it by */
+.grip { position: absolute; inset-block: calc(-1 * var(--s1)); width: 2.75rem; cursor: ew-resize; pointer-events: auto; touch-action: pan-y pinch-zoom; }
+.grip.start { left: calc(var(--grip) - 2.75rem + var(--in)); }
+.grip.end { right: calc(var(--grip) - 2.75rem + var(--in)); }
+.grip::before, .grip::after { content: ""; position: absolute; inset-block: 0; }
+.grip::before { width: var(--grip); background: var(--kept); }
+.grip::after { width: 2px; height: 1.5rem; margin-block: auto; border-radius: var(--radius-inner); background: var(--on-kept); }
+.grip.start::before { right: var(--in); border-radius: var(--radius-control) 0 0 var(--radius-control); }
+.grip.end::before { left: var(--in); border-radius: 0 var(--radius-control) var(--radius-control) 0; }
+.grip.start::after { right: calc(var(--in) + var(--grip) / 2 - 1px); }
+.grip.end::after { left: calc(var(--in) + var(--grip) / 2 - 1px); }
+/* at the ends of the strip there is no room outwards, so a finger may also be a little inside */
+@media (pointer: coarse) { .player { --in: 15px; } }
+.grip:focus-visible { outline: 0; }
+.grip:focus-visible::before { outline: 2px solid var(--text); outline-offset: 2px; }
+.head { position: absolute; inset-block: calc(-1 * var(--s2)); left: calc(var(--p) * 100% - 1px); width: 2px; border-radius: var(--radius-inner); background: var(--text); box-shadow: var(--playhead-edge); pointer-events: none; }
+
+/* until the frame closes in on the good part */
+.js .player:not(.ready) :is(.keep, .away, .head) { opacity: 0; }
+
+.is-cut :is(.away, .keep), .is-moving :is(.away, .keep, .head) { opacity: 0; visibility: hidden; }
+.is-cut .ends { display: none; }
+.is-cut + .under .hint { visibility: hidden; }
+.is-cut .grip { pointer-events: none; }
+.player .said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); margin-top: var(--s3); }
+/* every digit takes the same room, as in the player: the fixed-width ones of Mona Sans have a stroke through the zero */
+.row i { display: inline-block; width: 0.64em; font-style: normal; text-align: center; }
+.play { flex: none; display: grid; place-items: center; width: 2.75rem; height: 2.75rem; margin-inline-start: calc(-1 * var(--s3)); }
+.play svg { width: 1.25rem; height: 1.25rem; fill: currentColor; }
+.play .pause, .playing .play .go { display: none; }
+.playing .play .pause { display: block; }
+.now { min-width: 3rem; margin-inline-start: calc(-1 * var(--s3)); }
+.ends { display: none; color: var(--text-quiet); }
+.ends b { font: inherit; color: var(--text); margin-inline-start: var(--s1); }
+.long { font: var(--small-strong); white-space: nowrap; }
+.cut {
+  min-width: 5.5rem;
+  min-height: 2.75rem;
+  margin-inline-start: auto;
+  padding-inline: var(--s4);
+  border-radius: var(--radius-control);
+  background: var(--kept);
+  color: var(--on-kept);
+  font: var(--strong);
+  transition: background-color var(--press) var(--ease-out), transform var(--press) var(--ease-out);
+}
+.cut:active { background: var(--kept-pressed); transform: scale(var(--press-scale)); }
+@media (hover: hover) { .cut:hover:not(:active) { background: var(--kept-hover); } }
+.is-cut .cut { background: var(--undo); color: var(--text); }
+@media (hover: hover) { .is-cut .cut:hover:not(:active) { background: var(--undo-hover); } }
+.player :focus-visible:not(.grip) { outline-color: var(--text); border-radius: var(--radius-control); }
+.under { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s1) var(--s6); margin-top: var(--s3); }
+
+/* without its script: only the clip */
+.plain :is(.panel, .hint, .try) { display: none; }
+
+/* Pictures of the player */
+
+.shot { position: relative; overflow: hidden; border-radius: var(--radius-picture); background: var(--empty) center / 100% 100%; }
+.shot img { width: 100%; height: auto; }
+/* on a phone, the top left corner of the window at a size that can be read */
+@media (max-width: 39.99rem) {
+  .shot.whole { aspect-ratio: 1; background-size: cover; background-position: 0 0; }
+  .shot.whole img { height: 100%; object-fit: cover; object-position: 0 0; }
+}
+
+/* Every feature: its picture, its name and a line about it */
+
+.figures { grid-column: 1 / -1; display: grid; gap: var(--s12) var(--s6); margin-top: var(--s6); }
+figure { display: grid; grid-template-rows: auto auto; align-content: start; row-gap: var(--s4); }
+h3 { font: var(--strong); }
+figcaption p { max-width: var(--measure); text-wrap: balance; }
+
+/* under a finger, a row to swipe through, with a part of the next one in sight */
+@media (max-width: 39.99rem) and (pointer: coarse) {
+  .swipe { grid-auto-flow: column; grid-auto-columns: 84%; column-gap: var(--s3); margin-inline: calc(-1 * var(--margin)); padding-inline: var(--margin); scroll-padding-inline: var(--margin); overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
+  .swipe > * { scroll-snap-align: start; }
+}
+
+/* The clip to look through: the picture under the pointer, a line and its time, as on the player's start screen */
+.skim .shot { color-scheme: dark; aspect-ratio: 8 / 5; touch-action: pan-y pinch-zoom; }
+.frames { position: absolute; inset: 0 -5.56%; background-size: 400% 600%; }
+.shot:focus-visible { border-radius: var(--radius-picture); }
+.line { position: absolute; inset: 0; }
+.line::before { content: ""; position: absolute; inset-block: 0; left: calc(var(--at) - 1px); width: 2px; background: var(--text); box-shadow: var(--playhead-edge); }
+.line::after { content: attr(data-time); position: absolute; bottom: var(--s2); left: clamp(1.75rem, var(--at), 100% - 1.75rem); translate: -50%; padding: var(--s0) var(--s2); border-radius: var(--radius-inner); background: var(--plate); color: var(--text); font: var(--small-strong); }
+.skim .shot:not(.ready) :is(.frames, .line) { visibility: hidden; }
+
+/* Lists */
+
+.list > * { padding-block: var(--s4); border-top: 1px solid var(--line); }
+.list > :last-child { border-bottom: 1px solid var(--line); }
+
+.files li { padding: 0; }
+.files a { display: grid; grid-template-columns: 1fr auto; column-gap: var(--s4); padding-block: var(--s4); text-decoration: none; transition: background-color var(--press) var(--ease-out); }
+.files strong { font: var(--strong); text-decoration: underline 1px var(--underline); text-underline-offset: 0.2em; }
+.files .quiet { grid-column: 1; }
+.files .size { grid-column: 2; grid-row: 1; }
+/* kerned, 7.7 reads as 77 */
+.files .size, .needs { font-kerning: none; }
+.files a:active { background: var(--hover); }
+@media (hover: hover) { .files a:hover { background: var(--hover); } .files a:hover strong { text-decoration-color: currentColor; } }
+.note { margin-top: var(--s4); }
+/* larger than their words, for a finger */
+figcaption a, .note a { display: inline-block; padding: var(--s3) var(--s2); margin: calc(-1 * var(--s3)) calc(-1 * var(--s2)); }
+
+/* Bottom */
+
+.foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--s6); margin-top: var(--chapter); padding-block: var(--s6) var(--s8); font: var(--small); }
+.foot ul { display: flex; flex-wrap: wrap; gap: 0 var(--s6); }
+.foot p { padding-block: var(--s3); }
+
+@media (min-width: 40rem) {
+  .ends { display: block; }
+  .beside, .two, .pair { grid-template-columns: 1fr 1fr; }
+  .three { grid-template-columns: repeat(3, 1fr); }
+  .pair > figure { grid-row: span 2; grid-template-rows: subgrid; }
+  .pair img { height: 100%; object-fit: cover; object-position: 50% 0; }
+  .pair .shot { aspect-ratio: 1; }
+}
+
+@media (min-width: 40rem) and (max-width: 59.99rem) and (pointer: coarse) {
+  .three.swipe { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 46%; margin-inline: calc(-1 * var(--margin)); padding-inline: var(--margin); scroll-padding-inline: var(--margin); overflow: auto hidden; scroll-snap-type: x mandatory; scrollbar-width: none; }
+  .three.swipe > * { scroll-snap-align: start; }
+}
+
+@media (min-width: 60rem) {
+  .halves { grid-template-columns: 1fr 1fr; }
+  /* one of two thirds and one of a third, equally tall */
+  .pair { grid-template-columns: repeat(3, 1fr); }
+  .pair > :first-child { grid-column: span 2; }
+  .pair .shot { aspect-ratio: auto; }
+  .halves .shot.whole { margin-top: var(--s6); }
+  .side h2 { text-box: trim-start cap alphabetic; }
+  .hero { padding-top: var(--s12); }
+  .hero .halves { align-items: end; }
+  .player { --strip: 72px; height: clamp(20rem, 100svh - 26rem, 42rem); margin-top: var(--s12); }
+  .player .name { padding: var(--s6); }
+  .panel { padding: var(--s24) var(--s6) var(--s4); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button, .cut, .files a { transition-property: background-color; }
+}
+
+@media (forced-colors: active) {
+  .keep::before { outline: 2px solid Highlight; }
+  .grip::before, .cut { forced-color-adjust: none; }
+  .button, kbd { border: 1px solid; }
+  .play { background: Canvas; border-radius: var(--radius-control); }
+}

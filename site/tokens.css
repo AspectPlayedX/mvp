@@ -1,0 +1,134 @@
+/* Every raw value of the site lives here. The dark colours are the player's own (next/player/src/theme.rs). */
+@font-face {
+  font-family: "Mona Sans";
+  src: url("fonts/mona-sans.woff2") format("woff2");
+  font-weight: 400 600;
+  font-stretch: 100% 112%;
+  font-display: swap;
+}
+
+/* as wide as Mona Sans, so that nothing moves when it arrives */
+@font-face {
+  font-family: "Mona Sans Fallback";
+  src: local("Arial");
+  size-adjust: 102.6%;
+  ascent-override: 106.2%;
+  descent-override: 31.2%;
+  line-gap-override: 0%;
+}
+
+:root {
+  color-scheme: light dark;
+
+  --page: light-dark(#ffffff, #0b0c0e);
+  --text: light-dark(#17181b, #edeef0);
+  --text-quiet: light-dark(#5e636e, #b4b8bf);
+  --line: light-dark(rgb(17 18 21 / 0.12), rgb(255 255 255 / 0.12));
+  --underline: light-dark(rgb(17 18 21 / 0.5), rgb(255 255 255 / 0.45));
+  --hover: light-dark(rgb(17 18 21 / 0.045), rgb(255 255 255 / 0.06));
+  --button: light-dark(#17181b, #edeef0);
+  --button-hover: light-dark(#2c2e33, #ffffff);
+  --button-text: light-dark(#ffffff, #111215);
+  --focus: var(--text);
+  --edge: light-dark(rgb(17 18 21 / 0.1), rgb(255 255 255 / 0.12));
+  --empty: #1d1e22;
+
+  /* the part you keep, and nothing else */
+  --kept: #f8d14f;
+  --kept-hover: #fbdc73;
+  --kept-pressed: #ecc33f;
+  --on-kept: #111215;
+  --undo: rgb(255 255 255 / 0.14);
+  --undo-hover: rgb(255 255 255 / 0.22);
+  --cut-away: rgb(11 12 14 / 0.66);
+  --shade: linear-gradient(to top, rgb(11 12 14 / 0.86), rgb(11 12 14 / 0.6) 55%, rgb(11 12 14 / 0));
+  --shade-top: radial-gradient(24rem 9rem at 0 0, rgb(11 12 14 / 0.8), rgb(11 12 14 / 0.66) 45%, rgb(11 12 14 / 0));
+  --plate: rgb(11 12 14 / 0.72);
+  --playhead-edge: 0 0 0 1px rgb(11 12 14 / 0.45);
+  --kept-corners: 0 0 0 4px var(--kept);
+  --key-edge: 0 0 0 1px var(--line);
+  --picture-edge: inset 0 0 0 1px var(--edge);
+  --selection: rgb(248 209 79 / 0.4);
+
+  --font: "Mona Sans", "Mona Sans Fallback", system-ui, sans-serif;
+  --wide: 112%;
+  --display: 540 clamp(2.5rem, 1.7rem + 2.6vw, 4rem) / 1 var(--font);
+  --display-track: -0.035em;
+  --heading: 540 clamp(1.75rem, 1.4rem + 1.4vw, 2.5rem) / 1.1 var(--font);
+  --heading-track: -0.025em;
+  --lead: 400 1.125rem / 1.75rem var(--font);
+  --body: 400 1rem / 1.5rem var(--font);
+  --strong: 540 1rem / 1.5rem var(--font);
+  --small: 400 0.875rem / 1.25rem var(--font);
+  --small-strong: 540 0.875rem / 1.25rem var(--font);
+  --body-track: -0.005em;
+
+  --s0: 2px;
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s6: 24px;
+  --s8: 32px;
+  --s10: 40px;
+  --s12: 48px;
+  --s16: 64px;
+  --s24: 96px;
+  --s40: 160px;
+
+  --radius-inner: 4px;
+  --radius-control: 8px;
+  --radius-picture: 12px;
+
+  --margin: max(var(--s4), env(safe-area-inset-left), env(safe-area-inset-right));
+  --column: 1200px;
+  --measure: 27rem;
+  --chapter: var(--s24);
+
+  --press: 100ms;
+  --quick: 150ms;
+  --slow: 300ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-move: cubic-bezier(0.2, 0, 0, 1);
+  --press-scale: 0.97;
+}
+
+/* before light-dark() (Safari 17.4 and older) it is always dark */
+@supports not (color: light-dark(#000, #fff)) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0c0e;
+    --text: #edeef0;
+    --text-quiet: #b4b8bf;
+    --line: rgb(255 255 255 / 0.12);
+    --underline: rgb(255 255 255 / 0.45);
+    --hover: rgb(255 255 255 / 0.06);
+    --button: #edeef0;
+    --button-hover: #ffffff;
+    --button-text: #111215;
+    --edge: rgb(255 255 255 / 0.12);
+  }
+}
+
+@media (min-width: 40rem) {
+  :root { --margin: max(var(--s10), env(safe-area-inset-left), env(safe-area-inset-right)); }
+}
+
+@media (min-width: 60rem) {
+  :root {
+    --chapter: var(--s40);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --text-quiet: var(--text);
+    --line: var(--text);
+    --edge: var(--text);
+    --cut-away: rgb(11 12 14 / 0.85);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --press-scale: 1; }
+}

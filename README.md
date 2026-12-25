@@ -10,7 +10,7 @@
 
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square)](#download) [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-f7b733?style=flat-square&logo=linux&logoColor=black)](#download) [![macOS experimental](https://img.shields.io/badge/macOS-experimental-8e8e93?style=flat-square&logo=apple&logoColor=white)](#download) [![Plays with mpv](https://img.shields.io/badge/plays%20with-mpv-691f69?style=flat-square&logo=mpv&logoColor=white)](https://mpv.io) [![Cuts with FFmpeg](https://img.shields.io/badge/cuts%20with-FFmpeg-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org)
 
-[**Download**](https://github.com/AspectPlayedX/mvp/releases/latest) · [Screenshots](#screenshots) · [Features](#features) · [Shortcuts](#shortcuts) · [Build from source](#build-from-source) · [Full guide](next/README.md) · [Report a bug](https://github.com/AspectPlayedX/mvp/issues/new)
+[**Download**](https://github.com/AspectPlayedX/mvp/releases/latest) · [**Website**](https://mvp-player.pages.dev) · [Screenshots](#screenshots) · [Features](#features) · [Shortcuts](#shortcuts) · [Build from source](#build-from-source) · [Full guide](next/README.md) · [Report a bug](https://github.com/AspectPlayedX/mvp/issues/new)
 
 <img src="docs/readme/hero.webp" alt="MVP's start screen with folders and clips, and in front of it a clip being trimmed" width="100%">
 
@@ -174,7 +174,7 @@ Yes. Choose Player Only in the Windows setup. It leaves out FFmpeg, trimming and
 <details>
 <summary>Requirements and commands</summary>
 
-You need [Rust](https://rustup.rs) and Git. Everything is in [`next/`](next): the player, the recoder that works on the clips, and the setup program.
+You need [Rust](https://rustup.rs) and Git. Everything is in [`next/`](next): the player, the recoder that works on the clips, and the setup program. The [website](https://mvp-player.pages.dev) is in [`site/`](site).
 
 **Windows.** You also need `libmpv-2.dll`, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases), and `ffmpeg.exe` and `ffprobe.exe` on the PATH.
 
