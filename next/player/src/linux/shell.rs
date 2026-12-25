@@ -74,8 +74,12 @@ pub fn installed() -> Option<PathBuf> {
 pub fn install(download: &Path, _: &Path) -> Result<(), String> {
     let folder = download.parent().ok_or("Not A File")?;
     let run = |what: &mut Command| {
-        let ran = what.stdin(Stdio::null()).output().map_err(|e| why(&e))?;
+        let ran = what.env("LC_ALL", "C").stdin(Stdio::null()).output().map_err(|e| why(&e))?;
         let said = String::from_utf8_lossy(&ran.stderr);
+        // tar has words of its own for it
+        if !ran.status.success() && ["No space left on device", "Wrote only"].iter().any(|full| said.contains(full)) {
+            return Err("Disk Full".into());
+        }
         let said = said.lines().map(str::trim).filter(|line| !line.is_empty()).take(3).collect::<Vec<_>>().join(" · ");
         if ran.status.success() { Ok(()) } else { Err(if said.is_empty() { "The Installer Stopped".into() } else { said }) }
     };

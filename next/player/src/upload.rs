@@ -558,12 +558,12 @@ pub(crate) mod tests {
         assert_eq!(std::fs::metadata(&to.0).unwrap().len(), 1_000_000);
 
         assert_eq!(get(&serve(vec![("404 Not Found", b"Not Found".into())])), Err("GitHub Error 404".into()));
-        let (link, server) = host(|mut stream| {
-            stream.read_exact(&mut [0; 50]).unwrap();
-            stream.write_all(HALF).unwrap();
-        });
+        // it has read all that it was asked: hung up on sooner, the connection may be lost before any of the answer is seen
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = thread::spawn(move || asked(&listener).write_all(HALF));
         assert_eq!(get(&link), Err("Download Broke Off".into()));
-        server.join().unwrap();
+        server.join().unwrap().unwrap();
         let folder = to.0.with_file_name("gone").join("file");
         assert_eq!(fetch(&serve(vec![("200 OK", b"abc".into())]), "GitHub", &folder, &Canceller::default(), &mut |_| {}), Err("Can't Save Download".into()));
         assert_eq!(unsaved(io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 })), "Disk Full");

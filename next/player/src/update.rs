@@ -4,6 +4,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -120,7 +121,7 @@ impl Updates {
     fn begin(&mut self, ctx: &Context, again: bool) {
         let Some(update) = self.out.clone() else { return };
         let get = move |cancel: &Canceller, tell: &dyn Fn(Stage)| {
-            let update = if again { look()?.ok_or("No Newer Version")? } else { update };
+            let update = if again { unless_cancelled(cancel, look)?.ok_or("No Newer Version")? } else { update };
             bring(&update, &place(), cancel, tell, |file| shell::install(file, installed().ok_or("MVP Isn't Installed")?))
         };
         self.work = Some(work(ctx, get));
@@ -149,6 +150,20 @@ fn work(ctx: &Context, get: impl FnOnce(&Canceller, &dyn Fn(Stage)) -> Result<()
         tell(get(&given_up, &tell).map_or_else(Stage::Failed, |()| Stage::Placed));
     });
     Work { stage, cancel, thread }
+}
+
+/// What `ask` finds out. GitHub may take its time to answer: when this is cancelled that goes on without us.
+fn unless_cancelled<T: Send + 'static>(cancel: &Canceller, ask: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (tx, answer) = channel();
+    thread::spawn(move || tx.send(ask()));
+    loop {
+        match answer.recv_timeout(Duration::from_millis(50)) {
+            _ if cancel.is_cancelled() => return Err("Cancelled".into()),
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("No Answer From GitHub".into()),
+        }
+    }
 }
 
 /// Downloads it to a folder of its own in `place` and has it installed from there.
@@ -309,7 +324,6 @@ mod tests {
     use super::*;
     use crate::upload::tests::{serve, stall, HALF};
     use sha2::{Digest, Sha256};
-    use std::sync::mpsc::channel;
 
     const SUM: &str = "861347bb9ecb12214ba04d8dfbd5190d9d87a8c7fcfd661fc711d9fea4d3c345";
 
@@ -438,6 +452,23 @@ mod tests {
         go_on.send(()).unwrap();
         assert!(ends(&placing, 5000));
         assert_eq!((placing.stage(), scratch.holds()), (Some(Stage::Placed), 0));
+    }
+
+    #[test]
+    fn an_answer_that_does_not_come_is_not_waited_for() {
+        let cancel = Canceller::default();
+        assert_eq!((unless_cancelled(&cancel, || Ok(7)), unless_cancelled(&cancel, || Err::<(), _>("No Answer".into()))), (Ok(7), Err("No Answer".into())));
+        let (since, soon) = (Instant::now(), cancel.clone());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            soon.cancel();
+        });
+        let late = || {
+            thread::sleep(Duration::from_secs(60));
+            Ok(())
+        };
+        assert_eq!(unless_cancelled(&cancel, late), Err("Cancelled".into()));
+        assert!(since.elapsed() < Duration::from_secs(10), "{:?}", since.elapsed());
     }
 
     #[test]

@@ -25,9 +25,7 @@ refresh() {
 # never half a file, and one that is running can be replaced
 put() {
     mkdir -p "$(dirname "$2")"
-    cp "$1" "$2.new"
-    chmod "$3" "$2.new"
-    mv -f "$2.new" "$2"
+    { cp "$1" "$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"; } || { rm -f "$2.new"; exit 1; }
 }
 
 how() {

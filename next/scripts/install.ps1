@@ -45,6 +45,14 @@ function Write-RegValue([string]$Key, [string]$Name, $Value, [string]$Type = 'St
     New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
 }
 
+# What checks a new file for viruses may keep it from being renamed, for a moment
+function Move-File([string]$From, [string]$To) {
+    for ($try = 1; ; $try++) {
+        try { return Move-Item -LiteralPath $From -Destination $To } catch { if ($try -eq 15) { throw } }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
 # A running player keeps its files from being overwritten, but not from being renamed. The new ones are all complete beside the old ones
 # before the first of those steps aside, and if one can't, everything goes back to where it was: there is always a whole player here.
 function Install-Files([string[]]$Files) {
@@ -52,7 +60,7 @@ function Install-Files([string[]]$Files) {
     $moved = New-Object Collections.Stack
     try {
         foreach ($file in $Files) { Copy-Item -LiteralPath $file -Destination (Join-Path $dest "$(Split-Path $file -Leaf).new") -Force }
-        $rename = { param($from, $to) Move-Item -LiteralPath $from -Destination $to; $moved.Push(@($from, $to)) }
+        $rename = { param($from, $to) Move-File $from $to; $moved.Push(@($from, $to)) }
         foreach ($file in $Files) {
             $to = Join-Path $dest (Split-Path $file -Leaf)
             if (Test-Path -LiteralPath $to) { & $rename $to "$to.$aside" }
@@ -60,7 +68,7 @@ function Install-Files([string[]]$Files) {
         }
     } catch {
         $why = $_
-        while ($moved.Count) { $from, $to = $moved.Pop(); Move-Item -LiteralPath $to -Destination $from -ErrorAction SilentlyContinue }
+        while ($moved.Count) { $from, $to = $moved.Pop(); try { Move-File $to $from } catch { } }
         foreach ($file in $Files) { Remove-Item -LiteralPath (Join-Path $dest "$(Split-Path $file -Leaf).new") -Force -ErrorAction SilentlyContinue }
         # Windows' own words for these are long, and in its language
         switch ($why.Exception.HResult) {

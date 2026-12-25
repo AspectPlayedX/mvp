@@ -1160,7 +1160,7 @@ mod tests {
         // that part of the real one, for a folder of the test's own
         let real = include_str!("../../scripts/install.ps1");
         let part = |from: &str, to: &str| real[real.find(from).unwrap()..].split_once(to).unwrap().0.to_owned();
-        let parts = [part("$ErrorActionPreference", "$name ="), part("$ffmpeg = ", "$classes ="), part("function Install-Files", "# Explorer keeps")].concat();
+        let parts = [part("$ErrorActionPreference", "$name ="), part("$ffmpeg = ", "$classes ="), part("function Move-File", "# Explorer keeps")].concat();
         let files = ["avcodec-62.dll", "libmpv-2.dll", "swscale-9.dll", "mvp.exe"];
         let list = files.map(|name| format!("(Join-Path $Source '{name}')")).join(", ");
         let file = dir.join(SCRIPT);
@@ -1173,9 +1173,22 @@ mod tests {
         fs::write(there.join("mvp.exe.639021234567890123.old"), "older").unwrap();
         fs::write(there.join("libmpv-2.dll.new"), "half").unwrap();
 
-        // the third can't be moved, as some program that looks at it is in the way
-        let held = fs::OpenOptions::new().read(true).share_mode(1).open(there.join("swscale-9.dll")).unwrap();
-        assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Err("A File Is In Use".into()));
+        // the third can't be moved, as some program that looks at it is in the way. Another one looks at the first, which is new by
+        // then, and still does when that is to go back
+        let look_at = |name: &str| fs::OpenOptions::new().read(true).share_mode(1).open(there.join(name));
+        let held = look_at("swscale-9.dll").unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let since = std::time::Instant::now();
+                while since.elapsed() < std::time::Duration::from_secs(60) {
+                    if let Ok(_held) = look_at("avcodec-62.dll") {
+                        return thread::sleep(std::time::Duration::from_secs(4));
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Err("A File Is In Use".into()));
+        });
         drop(held);
         assert_eq!(all_in(&there), before);
         // one of them is missing
@@ -1183,7 +1196,14 @@ mod tests {
         assert!(script(&file, &["-Source", &dir.to_string_lossy()]).is_err());
         fs::rename(dir.join("away"), dir.join("mvp.exe")).unwrap();
         assert_eq!(all_in(&there), before);
+        // one that lets go of it soon is waited for
+        let held = look_at("swscale-9.dll").unwrap();
+        let soon = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(1500));
+            drop(held);
+        });
         assert_eq!(script(&file, &["-Source", &dir.to_string_lossy()]), Ok(()));
+        soon.join().unwrap();
         let after = [("avcodec-62.dll", "new"), ("libmpv-2.dll", "new"), ("mine.old", "mine"), ("mvp.exe", "new"), ("swscale-9.dll", "new")];
         assert_eq!(all_in(&there), after.map(|(name, text)| (name.to_owned(), text.to_owned())));
 
