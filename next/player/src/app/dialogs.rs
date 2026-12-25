@@ -218,7 +218,10 @@ impl Player {
     /// Open a dialog about a file. What it will want to know is found out from here on.
     fn show_about(&mut self, ctx: &Context, panel: Panel, file: &Path) {
         if let Some(tools) = self.tools.get() {
-            work::warm_up(ctx, tools, &self.encoders);
+            // a GIF needs none of them, and its size is there sooner when they aren't tried out beside it
+            if !matches!(panel, Panel::Gif(..)) {
+                work::warm_up(ctx, tools, &self.encoders);
+            }
             if self.clip.as_ref().is_none_or(|c| c.path != file) {
                 self.read_other(ctx, file.to_path_buf());
             }

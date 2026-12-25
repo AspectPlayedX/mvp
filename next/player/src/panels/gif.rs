@@ -79,14 +79,14 @@ pub fn gif(ui: &mut Ui, form: &mut GifForm, known: Known, settings: &mut Setting
                     let (tools, mut info) = (tools.clone(), facts.info.clone());
                     // it may be called something else by now
                     info.path.clone_from(&form.source);
-                    move |cancel| recoder::estimate_gif(&tools, &info, range, prefs, cancel)
+                    move |cancel, rough| recoder::estimate_gif(&tools, &info, range, prefs, cancel, rough)
                 });
                 let shape = format!("{width} × {height} · {} FPS", fps.round());
                 let about = |bytes: u64| format!("~{}", recoder::human_size(bytes));
                 match (size.cloned(), form.estimate.last()) {
                     (Some(Ok(bytes)), _) => Outcome::new(about(bytes), shape),
                     (Some(Err(why)), _) => Outcome::new("Size Unknown", why),
-                    // what it was a moment ago says more than nothing
+                    // what it was a moment ago, or is about to be, says more than nothing
                     (None, last) => Outcome { says: last.map(about), color: T3, ..Outcome::new("", shape) },
                 }
             }

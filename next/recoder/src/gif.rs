@@ -7,6 +7,7 @@
 //! than ffmpeg's usual one, shows no bands, and doesn't shimmer. New colours for every frame can take three times as much.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,8 +32,9 @@ const COLOURED: usize = 48;
 /// From so many seconds on, the keyframes alone will do for that if there are half as many, which spares decoding all of it.
 const LONG: f64 = 30.0;
 const USE: &str = "paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle";
-/// How much of the work choosing the colours is.
+/// How much of the work choosing the colours is: all of the clip is decoded for it, or only the keyframes.
 const FIRST_PASS: f64 = 0.25;
+const BY_KEYFRAMES: f64 = 0.05;
 
 /// Choices the person can make. None, or more than the clip has, leaves it to us.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -64,14 +66,21 @@ pub struct GifOptions {
 }
 
 /// Filters to the pictures as they go into it, but for their number of colours.
-fn pictures(tools: &Tools, video: &Video, (width, height): (u32, u32)) -> String {
+fn pictures(filters: Filters, video: &Video, (width, height): (u32, u32)) -> String {
     // an even number of pixels makes them a little off square, and a GIF can only say so in steps that show
-    for_every_screen(video, Filters::needed_for(tools, video), width, height, "bgra").join(",") + ",setsar=1"
+    for_every_screen(video, filters, width, height, "bgra").join(",") + ",setsar=1"
 }
 
 /// So many frames a second, each the one on screen at its moment. ffmpeg would rather take the nearest, and lose the first.
 fn paced(fps: f64) -> String {
     format!("fps={fps:.6}:start_time=0:round=up")
+}
+
+/// Counts the colours and chooses the best. In steps of two, with black and white among them, because a noisy picture has so
+/// many that counting each takes several times as long, and nobody sees the difference.
+fn choose() -> String {
+    let step = "'bitand(val,254)+gt(val,127)'";
+    format!("lutrgb=r={step}:g={step}:b={step},palettegen")
 }
 
 /// The keyframe before each of these moments, which follow each other. None where a file can be begun anywhere, as a recording
@@ -119,7 +128,7 @@ impl Job<'_> {
     fn choosing(&self, quick: bool) -> Vec<OsString> {
         let mut a = self.read(quick, if quick && self.sparse { &["-skip_frame", "nokey"] } else { &[] });
         let apart = format!("select='isnan(prev_selected_t)+gte(t-prev_selected_t,{:.6})'", (self.length / COLOURED as f64).max(1.0 / self.fps));
-        a.extend(["-map", "0:V:0", "-vf", &(self.chain(apart) + ",palettegen"), "-frames:v", "1", "-update", "1"].map(OsString::from));
+        a.extend(["-map", "0:V:0", "-vf", &(self.chain(apart) + "," + &choose()), "-frames:v", "1", "-update", "1"].map(OsString::from));
         a.push(self.palette.into());
         a
     }
@@ -160,13 +169,16 @@ pub fn gif(tools: &Tools, options: &GifOptions, cancel: &Canceller, on_fraction:
         keys.dedup();
         keys.iter().flatten().count() >= COLOURED / 2
     };
-    let job = Job { info: &info, stretch, length, fps, pictures: pictures(tools, video, (width, height)), palette: &palette, sparse };
+    let job = Job { info: &info, stretch, length, fps, pictures: pictures(Filters::needed_for(tools, video), video, (width, height)), palette: &palette, sparse };
     sweep(options.target.parent().unwrap_or(Path::new("")));
     let work = Work::on(&options.target, Kind::Recode);
+    // a folder that takes no files is told of at once, not after the first pass
+    File::create(&*work).map_err(|e| explain_io(&e))?;
+    let first = if sparse { BY_KEYFRAMES } else { FIRST_PASS };
     let mut make = |quick: bool| {
         run_job(worker(ffmpeg).args(job.choosing(quick)), length, cancel, &mut |_| {})?;
-        on_fraction(FIRST_PASS);
-        run_job(worker(ffmpeg).args(job.making(quick, &work)), length, cancel, &mut |f| on_fraction(FIRST_PASS + f * (1.0 - FIRST_PASS)))
+        on_fraction(first);
+        run_job(worker(ffmpeg).args(job.making(quick, &work)), length, cancel, &mut |f| on_fraction(first + f * (1.0 - first)))
     };
     let mut done = make(true);
     if done.is_err() && !cancel.is_cancelled() {
@@ -182,17 +194,27 @@ pub fn gif(tools: &Tools, options: &GifOptions, cancel: &Canceller, on_fraction:
     Ok(made)
 }
 
-/// Frames that follow each other are what a GIF is made of: each only takes what has changed. So its size is measured on so
-/// many runs of so many frames. With five of them, four changes, it doesn't matter that every other frame of a recording
-/// at 30 or 60 FPS moves twice as far at 20.
-const RUNS: usize = 6;
+/// Frames that follow each other are what a GIF is made of: each only takes what has changed. So its size is measured on
+/// runs of so many frames. With five of them, four changes, it doesn't matter that every other frame of a recording at 30
+/// or 60 FPS moves twice as far at 20.
 const RUN: usize = 5;
-/// From so many seconds on there is likely to be more than one scene, and it takes twice as many runs. Not for pictures larger
+/// So many runs, or twice as many where that costs little.
+const RUNS: usize = 6;
+/// From so many seconds on there is likely to be more than one scene, and it takes twice as many. Not for pictures larger
 /// than this: each run may need a decoder of its own, and theirs take much memory.
 const SCENES: f64 = 30.0;
 const LARGE: u32 = 1920 * 1088;
-/// So many pixels are decoded in a second or so. What has no more than that is read once, from its beginning to its end.
+/// So many pixels are decoded in a second or so, or in much less with a graphics card's help. What has no more than that is
+/// read from its beginning to its end.
 const QUICK: f64 = 0.5e9;
+/// And so is what has up to so many times more, if the runs say that they can't speak for the rest.
+const PATIENT: f64 = 15.0;
+/// Where all of it is read, a copy of all of it is made as well, this high. Its frames wait in memory until the colours are
+/// chosen, so there is an end to how many there may be: this is about 70 MB.
+const COPY: u32 = 90;
+const COPIED: usize = 1200;
+/// So far off the runs may be. They are on films and games, but not on a screen on which something happens now and then.
+const OFF: f64 = 0.15;
 /// What is in front of the first frame and after the last one, without the colours, which ffmpeg counts to the first.
 const AROUND: u64 = 20;
 
@@ -203,44 +225,55 @@ struct Sample<'a> {
     length: f64,
     fps: f64,
     count: usize,
-    /// so many runs of them are weighed
-    runs: usize,
     pictures: String,
+    /// the same for the small copy
+    copy: String,
 }
+
+/// What ffmpeg is asked to read, and what to do with it.
+type Asked = (Vec<OsString>, String);
 
 impl Sample<'_> {
     /// All of a short one is weighed, and then nothing has to be guessed.
     fn is_all(&self) -> bool {
-        self.count <= self.runs * RUN
+        self.count <= 2 * RUNS * RUN
+    }
+
+    /// Where the runs begin that are taken from all of it.
+    fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..2 * RUNS).map(|i| i * (self.count - RUN) / (2 * RUNS - 1))
     }
 
     /// Reads it from its beginning to its end. `quick`: with the graphics card's help.
-    fn once(&self, quick: bool) -> (Vec<OsString>, String) {
+    fn once(&self, quick: bool) -> Asked {
         let mut a: Vec<OsString> = ["-hwaccel", "auto"].iter().filter(|_| quick).map(OsString::from).collect();
         a.extend(["-ss", &self.info.seek(self.from), "-t", &format!("{:.6}", self.length), "-i"].map(OsString::from));
         a.push(self.info.path.clone().into());
-        let runs = (0..self.runs).map(|i| i * self.count.saturating_sub(RUN) / (self.runs - 1)).map(|n| format!("between(n,{n},{})", n + RUN - 1));
-        let wanted = if self.is_all() { "1".into() } else { runs.collect::<Vec<_>>().join("+") };
-        (a, format!("[0:V:0]{},select='{wanted}',{}", paced(self.fps), self.pictures))
+        let (paced, pictures) = (paced(self.fps), &self.pictures);
+        if self.is_all() {
+            return (a, format!("[0:V:0]{paced},{pictures}"));
+        }
+        let wanted = self.places().map(|n| format!("between(n,{n},{})", n + RUN - 1)).collect::<Vec<_>>().join("+");
+        (a, format!("[0:V:0]{paced},split[all][some];[all]{}[copy];[some]select='{wanted}',{pictures}", self.copy))
     }
 
-    /// A moment for each run, evenly spread: as the keyframe before it and how many frames later that is. If more than `most` seconds
-    /// had to be decoded for them, they move nearer to their keyframes. None if there are only one or two of those, and reading
-    /// all of it isn't too much.
-    fn moments(&self, tools: &Tools, most: f64, cancel: &Canceller) -> Result<Option<Vec<(f64, usize)>>, String> {
+    /// A moment for each of so many runs, evenly spread: as the keyframe before it and how many frames later that is. If more than
+    /// `most` seconds had to be decoded for them, they move nearer to their keyframes. None if there are only one or two of
+    /// those, and reading all of it isn't too much.
+    fn moments(&self, tools: &Tools, runs: usize, most: f64, cancel: &Canceller) -> Result<Option<Vec<(f64, usize)>>, String> {
         let last = self.length - 2.0 * RUN as f64 / self.fps;
-        let wanted: Vec<f64> = (0..self.runs).map(|i| self.from + (self.length * (i as f64 + 0.5) / self.runs as f64).min(last)).collect();
+        let wanted: Vec<f64> = (0..runs).map(|i| self.from + (self.length * (i as f64 + 0.5) / runs as f64).min(last)).collect();
         let keys: Vec<f64> = keys_before(tools, self.info, &wanted, cancel)?.into_iter().zip(&wanted).map(|(key, at)| key.unwrap_or(*at)).collect();
         let after = |i: usize| wanted[i] - keys[i];
-        if keys.chunk_by(|a, b| a == b).count() < 3 && self.length < 3.0 * most {
+        if keys.chunk_by(|a, b| a == b).count() < 3 && self.length < 3.0 * most && self.count <= COPIED {
             return Ok(None);
         }
-        let nearer = (most / (0..self.runs).map(after).sum::<f64>()).min(1.0);
-        Ok(Some((0..self.runs).map(|i| (keys[i], (after(i) * nearer * self.fps) as usize)).collect()))
+        let nearer = (most / (0..runs).map(after).sum::<f64>()).min(1.0);
+        Ok(Some((0..runs).map(|i| (keys[i], (after(i) * nearer * self.fps) as usize)).collect()))
     }
 
     /// Begins at each of these.
-    fn in_places(&self, moments: &[(f64, usize)], quick: bool) -> (Vec<OsString>, String) {
+    fn in_places(&self, moments: &[(f64, usize)], quick: bool) -> Asked {
         let (mut a, mut graph, mut order) = (Vec::new(), String::new(), String::new());
         for (i, (key, later)) in moments.iter().enumerate() {
             a.extend(["-hwaccel", "auto"].iter().filter(|_| quick).map(OsString::from));
@@ -252,51 +285,87 @@ impl Sample<'_> {
         (a, format!("{graph}{order}concat=n={}", moments.len()))
     }
 
-    /// The bytes that each of the frames takes.
-    fn weigh(&self, ffmpeg: &Path, (read, graph): (Vec<OsString>, String), cancel: &Canceller) -> Result<Vec<u64>, String> {
-        // one frame of each run is enough to choose the colours by
-        let few = if self.is_all() { String::new() } else { format!("select=not(mod(n\\,{RUN})),") };
-        let graph = format!("{graph},setpts=N/{:.6}/TB,split[one][other];[one]{few}palettegen[palette];[other][palette]{USE}[gif]", self.fps);
-        let mut ask = command(ffmpeg);
-        ask.args(QUIET).args(read).args(["-filter_complex", &graph, "-map", "[gif]", "-c:v", "gif"]).args(TIMED).args(["-f", "framecrc", "-"]);
-        let ran = run_until(&mut ask, Duration::from_secs(300), cancel)?;
-        let sizes = sizes(&ran.text());
-        if ran.code == Some(0) && !sizes.is_empty() { Ok(sizes) } else { Err(explain(&ran.stderr)) }
+    /// The bytes that each of the frames takes, and each of the copy's if there is one.
+    fn weigh(&self, ffmpeg: &Path, asked: &dyn Fn(bool) -> Asked, cancel: &Canceller) -> Result<[Vec<u64>; 2], String> {
+        let weigh = |quick: bool| {
+            let (read, graph) = asked(quick);
+            let copied = graph.contains("[copy]");
+            // one frame of each run is enough to choose the colours by
+            let few = if self.is_all() { String::new() } else { format!("select=not(mod(n\\,{RUN})),") };
+            let (shared, copy) = if copied { (",split[palette][same]", format!(";[copy][same]{USE}[small]")) } else { ("[palette]", String::new()) };
+            let graph = format!("{graph},setpts=N/{:.6}/TB,split[one][other];[one]{few}{}{shared};[other][palette]{USE}[gif]{copy}", self.fps, choose());
+            let mut ask = command(ffmpeg);
+            ask.args(QUIET).args(read).args(["-filter_complex", &graph, "-map", "[gif]"]).args(["-map", "[small]"].iter().filter(|_| copied));
+            ask.args(["-c:v", "gif"]).args(TIMED).args(["-f", "framecrc", "-"]);
+            let ran = run_until(&mut ask, Duration::from_secs(300), cancel)?;
+            let sizes = sizes(&ran.text());
+            if ran.code == Some(0) && !sizes[0].is_empty() { Ok(sizes) } else { Err(explain(&ran.stderr)) }
+        };
+        // as above
+        weigh(true).or_else(|why| if cancel.is_cancelled() { Err(why) } else { weigh(false) })
     }
 
     /// What all of it takes, going by these.
-    fn total(&self, sizes: &[u64]) -> u64 {
+    fn total(&self, [sizes, copy]: &[Vec<u64>; 2]) -> u64 {
+        if self.is_all() {
+            return AROUND + sizes.iter().sum::<u64>();
+        }
         // the first one of a run is a whole picture, as only the very first will be
-        let run = if self.is_all() { sizes.len() } else { RUN };
-        let changes: Vec<u64> = sizes.iter().enumerate().filter(|(i, _)| i % run != 0).map(|(_, size)| *size).collect();
-        let each = changes.iter().sum::<u64>() as f64 / changes.len().max(1) as f64;
-        AROUND + sizes[0] + (each * (self.count - 1) as f64).round() as u64
+        let changes = sizes.chunks(RUN).flat_map(|run| &run[1..]);
+        let (many, changes) = (changes.clone().count().max(1), changes.sum::<u64>());
+        if copy.is_empty() {
+            return AROUND + sizes[0] + (changes as f64 / many as f64 * (self.count - 1) as f64).round() as u64;
+        }
+        // the copy tells how much of what happens the runs have seen
+        let seen = |n: usize| copy.get(n).copied().unwrap_or(0);
+        let seen = seen(0) + self.places().flat_map(|n| n + 1..n + RUN).map(seen).sum::<u64>();
+        let rest = copy.iter().sum::<u64>() as f64 / seen.max(1) as f64;
+        AROUND + ((sizes[0] + changes) as f64 * rest).round() as u64
+    }
+
+    /// Whether other runs could well have come to another size: what these saw differs too much, or is so little that a single new
+    /// picture somewhere between them would count.
+    fn is_doubtful(&self, sizes: &[u64]) -> bool {
+        let runs: Vec<f64> = sizes.chunks(RUN).map(|run| run[1..].iter().sum::<u64>() as f64).collect();
+        let (many, sum) = (runs.len() as f64, runs.iter().sum::<f64>());
+        let spread = (runs.iter().map(|run| (run - sum / many).powi(2)).sum::<f64>() * many / (many - 1.0).max(1.0)).sqrt();
+        spread > OFF * sum || sizes[0] as f64 > OFF * sum / (many * (RUN - 1) as f64) * self.count as f64
     }
 }
 
-/// ffmpeg's list of what it has encoded: "0, 5, 5, 1, 58624, 0xdc46e96f", the fifth being the bytes.
-fn sizes(list: &str) -> Vec<u64> {
-    list.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split(',').nth(4)?.trim().parse().ok()).collect()
+/// ffmpeg's list of what it has encoded: "0, 5, 5, 1, 58624, 0xdc46e96f", the first being which of the two it is of and the
+/// fifth the bytes.
+fn sizes(list: &str) -> [Vec<u64>; 2] {
+    ["0", "1"].map(|which| {
+        let of = list.lines().map(|line| line.split(',').map(str::trim).collect::<Vec<_>>()).filter(|parts| parts[0] == which);
+        of.filter_map(|parts| parts.get(4)?.parse().ok()).collect()
+    })
 }
 
-/// How large the GIF will be, found out by making some of its frames, which takes a second or two. Until it ends or is
-/// cancelled, the file can't be moved or deleted.
-pub fn estimate_gif(tools: &Tools, info: &MediaInfo, range: Option<(f64, f64)>, prefs: GifPrefs, cancel: &Canceller) -> Result<u64, String> {
+/// How large the GIF will be, found out by making some of its frames, which takes a second or two. Where they turn out to say little
+/// about the others, as on a screen on which something happens now and then, `rough` hears of that size, and all of the clip is
+/// looked at, which can take several times as long. Until it ends or is cancelled, the file can't be moved or deleted.
+pub fn estimate_gif(tools: &Tools, info: &MediaInfo, range: Option<(f64, f64)>, prefs: GifPrefs, cancel: &Canceller, rough: &mut dyn FnMut(u64)) -> Result<u64, String> {
     let ffmpeg = tools.ffmpeg()?;
     let video = info.picture()?;
     let whole = video.length.filter(|l| *l > 0.0).map_or_else(|| info.known_length(), Ok)?;
     let (from, to) = range.map_or((0.0, whole), |(from, to)| (from, to.min(whole)));
     let ((width, height, fps), length) = (prefs.shape(video), (to - from).max(0.0));
-    let count = ((length * fps).round() as usize).max(1);
-    let runs = if length > SCENES && video.width * video.height <= LARGE { 2 * RUNS } else { RUNS };
-    let sample = Sample { info, from, length, fps, count, runs, pictures: pictures(tools, video, (width, height)) };
+    let filters = Filters::needed_for(tools, video);
+    let [pictures, copy] = [(width, height), sized((width, height), COPY)].map(|size| pictures(filters, video, size));
+    let sample = Sample { info, from, length, fps, count: ((length * fps).round() as usize).max(1), pictures, copy };
     let most = QUICK / (f64::from(video.width) * f64::from(video.height) * video.fps.max(1.0));
-    let long = length > most && count > 2 * runs * RUN;
-    let moments = if long { sample.moments(tools, most, cancel)? } else { None };
-    let weigh = |quick: bool| sample.weigh(ffmpeg, moments.as_ref().map_or_else(|| sample.once(quick), |moments| sample.in_places(moments, quick)), cancel);
-    // as above
-    let sizes = weigh(true).or_else(|why| if cancel.is_cancelled() { Err(why) } else { weigh(false) })?;
-    Ok(sample.total(&sizes))
+    let runs = if length > SCENES && video.width * video.height <= LARGE { 2 * RUNS } else { RUNS };
+    let long = (length > most || sample.count > COPIED) && !sample.is_all();
+    if let Some(moments) = if long { sample.moments(tools, runs, most, cancel)? } else { None } {
+        let weighed = sample.weigh(ffmpeg, &|quick| sample.in_places(&moments, quick), cancel)?;
+        let size = sample.total(&weighed);
+        if !sample.is_doubtful(&weighed[0]) || length > PATIENT * most || sample.count > COPIED {
+            return Ok(size);
+        }
+        rough(size);
+    }
+    Ok(sample.total(&sample.weigh(ffmpeg, &|quick| sample.once(quick), cancel)?))
 }
 
 #[cfg(test)]
@@ -333,7 +402,7 @@ mod tests {
         let info = MediaInfo { path: "a.mp4".into(), ..MediaInfo::default() };
         let mut job = Job { info: &info, stretch: None, length: 24.0, fps: 20.0, pictures: "scale=854:480,format=bgra".into(), palette: Path::new("p.png"), sparse: false };
         let first = words(job.choosing(true));
-        assert!(first.contains("-hwaccel auto -i a.mp4 -map 0:V:0 -vf select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.500000)',scale=854:480,format=bgra,palettegen "), "{first}");
+        assert!(first.contains("-hwaccel auto -i a.mp4 -map 0:V:0 -vf select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.500000)',scale=854:480,format=bgra,lutrgb=r='bitand(val,254)+gt(val,127)':g=") && first.contains(",palettegen "), "{first}");
         let second = words(job.making(true, Path::new("a.gif")));
         assert!(second.contains("-i a.mp4 -i p.png -filter_complex [0:V:0]fps=20.000000:start_time=0:round=up,scale=854:480,format=bgra[pictures];[pictures][1:V:0]paletteuse="), "{second}");
         assert!(second.contains("-loop 0") && second.ends_with("-f gif -progress pipe:1 -nostats a.gif"), "{second}");
@@ -347,23 +416,49 @@ mod tests {
         assert!(words(job.choosing(true)).contains("-skip_frame nokey") && !words(job.choosing(false)).contains("nokey") && !words(job.making(true, Path::new("a.gif"))).contains("nokey"));
     }
 
+    fn sample(info: &MediaInfo, count: usize) -> Sample<'_> {
+        Sample { info, from: 2.0, length: count as f64 / 20.0, fps: 20.0, count, pictures: "large".into(), copy: "small".into() }
+    }
+
     #[test]
     fn a_size_is_worked_out_from_what_changes() {
         let info = MediaInfo::default();
-        let sample = |count: usize| Sample { info: &info, from: 2.0, length: count as f64 / 20.0, fps: 20.0, count, runs: RUNS, pictures: "null".into() };
+        let sample = |count| sample(&info, count);
         // six runs, each with a whole picture in front
         let runs = [1000, 100, 110, 90, 100].repeat(RUNS);
-        assert_eq!(sample(481).total(&runs), AROUND + 1000 + 48_000);
+        assert_eq!(sample(481).total(&[runs, vec![]]), AROUND + 1000 + 48_000);
         // of a short one all is known, and the first of a run is one like the others
-        assert_eq!(sample(6).total(&[1000, 100, 100, 100, 100, 700]), AROUND + 2100);
-        assert_eq!(sample(1).total(&[1000]), AROUND + 1000);
-        assert!(sample(6).once(false).1.contains("select='1'"));
-        let (read, graph) = sample(105).once(true);
-        assert!(graph.contains("select='between(n,0,4)+between(n,20,24)+") && graph.contains("between(n,100,104)'"), "{graph}");
-        assert!(words(read).starts_with("-hwaccel auto -ss 2.000000 -t 5.250000 -i"));
+        assert_eq!(sample(6).total(&[vec![1000, 100, 100, 100, 100, 700], vec![]]), AROUND + 2100);
+        assert_eq!(sample(1).total(&[vec![1000], vec![]]), AROUND + 1000);
+        // nothing moves but somewhere between the runs, and only the copy has seen it
+        let mut copy = vec![1; 500];
+        (copy[0], copy[12]) = (100, 100);
+        let runs = [1000, 10, 10, 10, 10].repeat(2 * RUNS);
+        assert_eq!(sample(500).total(&[runs, copy]), AROUND + (1480.0_f64 * 698.0 / 148.0).round() as u64);
+    }
+
+    #[test]
+    fn runs_that_differ_or_say_nothing_are_not_believed() {
+        let info = MediaInfo::default();
+        let doubtful = |count, runs: [u64; RUNS]| sample(&info, count).is_doubtful(&runs.map(|change| [1000, change, change, change, change]).concat());
+        assert!(!doubtful(200, [100, 120, 90, 110, 100, 80]));
+        assert!(doubtful(200, [100, 0, 0, 110, 100, 0]));
+        // as good as nothing happens in any of them. In the course of an hour, one new picture wouldn't count
+        assert!(doubtful(200, [1; RUNS]) && !doubtful(72_000, [1; RUNS]));
+    }
+
+    #[test]
+    fn all_of_it_is_read_with_a_small_copy_or_only_some_places() {
+        let info = MediaInfo::default();
+        let sample = |count| sample(&info, count);
+        assert_eq!(sample(60).once(false).1, format!("[0:V:0]{},large", paced(20.0)));
+        let (read, graph) = sample(115).once(true);
+        assert!(graph.contains(",split[all][some];[all]small[copy];[some]select='between(n,0,4)+between(n,10,14)+") && graph.ends_with("+between(n,110,114)',large"), "{graph}");
+        assert!(words(read).starts_with("-hwaccel auto -ss 2.000000 -t 5.750000 -i"));
         let (read, graph) = sample(480).in_places(&[(2.0, 0), (8.0, 4)], false);
         assert!(words(read).ends_with("-noaccurate_seek -ss 8.000500 -i "));
-        assert!(graph.contains("[1:V:0]setpts=PTS-STARTPTS,fps=20.000000:start_time=0:round=up,trim=start_frame=4:end_frame=9,null[run1];") && graph.ends_with("[run0][run1]concat=n=2"), "{graph}");
-        assert_eq!(sizes("#software: Lavf\n#sar 0: 1/1\n0,          0,          0,        1,    58624, 0xa707b039\n0,          1,          1,        1,      312, 0x014c0da5, S=1, 1024\n"), [58624, 312]);
+        assert!(graph.contains("[1:V:0]setpts=PTS-STARTPTS,fps=20.000000:start_time=0:round=up,trim=start_frame=4:end_frame=9,large[run1];") && graph.ends_with("[run0][run1]concat=n=2"), "{graph}");
+        let list = "#software: Lavf\n#sar 0: 1/1\n0,          0,          0,        1,    58624, 0xa707b039\n1,          0,          0,        1,      900, 0xa707b039\n0,          1,          1,        1,      312, 0x014c0da5, S=1, 1024\n";
+        assert_eq!(sizes(list), [vec![58624, 312], vec![900]]);
     }
 }

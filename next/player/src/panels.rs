@@ -1257,7 +1257,7 @@ struct SizeEstimate<W> {
     /// one at a time: a slider dragged to and fro mustn't pile them up
     running: Option<TestEncode<W>>,
     known: Vec<(W, Result<u64, String>)>,
-    /// the last one that was told
+    /// the last one that was told, or a first idea of the one wanted
     last: Option<u64>,
 }
 
@@ -1270,8 +1270,14 @@ impl<W> Default for SizeEstimate<W> {
 /// Given up as soon as nobody waits for it. Until it ends, Windows lets nobody rename or delete the file.
 struct TestEncode<W> {
     wanted: W,
-    size: Receiver<Result<u64, String>>,
+    size: Receiver<Told>,
     cancel: Canceller,
+}
+
+enum Told {
+    /// a first idea, and it goes on
+    Rough(u64),
+    Size(Result<u64, String>),
 }
 
 impl<W> Drop for TestEncode<W> {
@@ -1284,25 +1290,28 @@ impl<W> Drop for TestEncode<W> {
 const STILL: f64 = 0.4;
 
 impl<W: Copy + PartialEq> SizeEstimate<W> {
-    /// `still`: so long must it have been the same that is wanted. `begin` prepares the encode, which then runs in a thread.
+    /// `still`: so long must it have been the same that is wanted. `begin` prepares the encode, which then runs in a thread and may
+    /// tell a first idea before it is done.
     fn of<E>(&mut self, ctx: &Context, wanted: W, still: f64, begin: impl FnOnce() -> E) -> Option<&Result<u64, String>>
     where
-        E: FnOnce(&Canceller) -> Result<u64, String> + Send + 'static,
+        E: FnOnce(&Canceller, &mut dyn FnMut(u64)) -> Result<u64, String> + Send + 'static,
     {
         let now = ctx.input(|i| i.time);
         if self.wanted != Some(wanted) {
             (self.wanted, self.since) = (Some(wanted), now);
         }
-        if let Some(running) = &self.running {
+        while let Some(running) = &self.running {
             let size = match running.size.try_recv() {
-                Ok(size) => Some(size),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("Test Encode Failed".into())),
+                Ok(Told::Rough(bytes)) => {
+                    self.last = Some(bytes);
+                    continue;
+                }
+                Ok(Told::Size(size)) => size,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => Err("Test Encode Failed".into()),
             };
-            if let Some(size) = size {
-                self.known.push((running.wanted, size));
-                self.running = None;
-            }
+            self.known.push((running.wanted, size));
+            self.running = None;
         }
         let found = self.known.iter().position(|(w, _)| *w == wanted);
         if found.is_none() && self.running.as_ref().is_none_or(|r| r.wanted != wanted) {
@@ -1313,8 +1322,12 @@ impl<W: Copy + PartialEq> SizeEstimate<W> {
                 let ((tx, size), cancel) = (mpsc::channel(), Canceller::default());
                 let (ctx, stop, encode) = (ctx.clone(), cancel.clone(), begin());
                 std::thread::spawn(move || {
-                    let _ = tx.send(encode(&stop));
-                    ctx.request_repaint();
+                    let tell = |told| {
+                        let _ = tx.send(told);
+                        ctx.request_repaint();
+                    };
+                    let size = encode(&stop, &mut |bytes| tell(Told::Rough(bytes)));
+                    tell(Told::Size(size));
                 });
                 self.running = Some(TestEncode { wanted, size, cancel });
             }
@@ -1381,7 +1394,7 @@ pub fn recode(
             let (codec, quality) = (settings.codec, settings.quality);
             let size = form.estimate.of(ui.ctx(), (codec, quality, encoder), STILL, || {
                 let (tools, source) = (tools.clone(), form.source.clone());
-                move |cancel| recoder::estimate_size(&tools, &source, codec, quality, encoder, cancel)
+                move |cancel, _| recoder::estimate_size(&tools, &source, codec, quality, encoder, cancel)
             });
             size.cloned()
         });
@@ -3443,6 +3456,35 @@ mod tests {
             assert_eq!(form.target(), native_path("C:\\v\\a.b.gif"));
             assert_eq!(promise(&Room::new(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, Some(&facts), &mut s, &tools)), &["Export"]), (says.into(), "no"));
         }
+    }
+
+    #[test]
+    fn a_first_idea_of_a_size_is_told_before_the_size() {
+        let (ctx, (go, wait)) = (Context::default(), mpsc::channel::<()>());
+        let (mut estimate, mut wait) = (SizeEstimate::<u8>::default(), Some(wait));
+        let mut ask = |estimate: &mut SizeEstimate<u8>| {
+            let begin = || {
+                let wait = wait.take().expect("it is only begun once");
+                move |_: &Canceller, rough: &mut dyn FnMut(u64)| {
+                    rough(5);
+                    wait.recv().map(|()| 7).map_err(|e| e.to_string())
+                }
+            };
+            std::thread::sleep(Duration::from_millis(5));
+            estimate.of(&ctx, 1, 0.0, begin).cloned()
+        };
+        let mut until = |last| {
+            for _ in 0..2000 {
+                let size = ask(&mut estimate);
+                if estimate.last() == Some(last) {
+                    return size;
+                }
+            }
+            panic!("{last} hasn't been told in ten seconds");
+        };
+        assert_eq!(until(5), None, "it isn't the size yet");
+        go.send(()).unwrap();
+        assert_eq!(until(7), Some(Ok(7)));
     }
 
     #[test]

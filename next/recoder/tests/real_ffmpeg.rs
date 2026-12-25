@@ -720,7 +720,7 @@ fn a_gif_can_be_made_of_a_single_frame_and_of_any_size() {
     let one = room.make("one.mp4", &["testsrc2=s=1280x720:r=60"], &["-frames:v", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"]);
     let made = room.gif(&one, None, None, None);
     assert_eq!((made.video.unwrap().width, room.delays(&made.path).len()), (854, 1));
-    assert_eq!(estimate_gif(&room.tools, &room.probe(&one), None, GifPrefs::default(), &Canceller::default()).unwrap(), made.size);
+    assert_eq!(estimate_gif(&room.tools, &room.probe(&one), None, GifPrefs::default(), &Canceller::default(), &mut |_| {}).unwrap(), made.size);
     // an odd number of pixels each way stays, and pixels that aren't square become so
     let odd = room.make("odd.mkv", &["testsrc=s=321x181:r=30:d=1"], &["-c:v", "libx264", "-pix_fmt", "yuv444p"]);
     let tall = room.make("tall.mkv", &["testsrc2=s=360x240:r=30:d=1,setsar=2"], &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
@@ -728,6 +728,11 @@ fn a_gif_can_be_made_of_a_single_frame_and_of_any_size() {
         let video = room.gif(&source, None, None, None).video.unwrap();
         assert_eq!((video.width, video.height), size, "{}", source.display());
     }
+    // where nothing can be written, nobody has to wait for the first pass to hear of it
+    let nowhere = GifOptions { target: room.folder.join("none").join("one.gif"), ..animated(&one, None, None, None) };
+    let mut begun = false;
+    let refused = gif(&room.tools, &nowhere, &Canceller::default(), &mut |_| begun = true).unwrap_err();
+    assert!(refused == "Folder Not Found" && !begun, "{refused}");
     // a GIF of a GIF
     let again = room.gif(&room.folder.join("odd.gif"), None, None, Some(10));
     assert_eq!((again.path.file_name().unwrap().to_str(), room.delays(&again.path).len()), (Some("odd (2).gif"), 10));
@@ -753,7 +758,7 @@ fn the_size_of_a_gif_is_known_before_it_is_made() {
     let source = room.make("clip.mp4", &["testsrc2=s=640x360:r=30:d=10,noise=alls=6:allf=t"], &h264("90"));
     let info = room.probe(&source);
     for (range, height, fps, within) in [(None, None, None, 0.15), (Some((1.0, 9.0)), Some(240), Some(15), 0.15), (Some((2.0, 7.0)), None, Some(10), 0.15), (Some((3.0, 4.0)), Some(240), None, 0.03)] {
-        let guess = estimate_gif(&room.tools, &info, range, GifPrefs { height, fps }, &Canceller::default()).unwrap() as f64;
+        let guess = estimate_gif(&room.tools, &info, range, GifPrefs { height, fps }, &Canceller::default(), &mut |_| {}).unwrap() as f64;
         let made = room.gif(&source, range, height, fps);
         let off = guess / made.size as f64 - 1.0;
         eprintln!("{range:?} {height:?} {fps:?}: {:.1} kB, {:+.1}%", guess / 1000.0, off * 100.0);
@@ -763,11 +768,24 @@ fn the_size_of_a_gif_is_known_before_it_is_made() {
     for gop in ["60", "500"] {
         let still = "testsrc2=s=1280x720:r=60:d=12,loop=loop=360:size=1:start=0";
         let large = room.make("large.mp4", &[still], &["-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", gop, "-sc_threshold", "0"]);
-        let guess = estimate_gif(&room.tools, &room.probe(&large), None, GifPrefs::default(), &Canceller::default()).unwrap() as f64;
+        let guess = estimate_gif(&room.tools, &room.probe(&large), None, GifPrefs::default(), &Canceller::default(), &mut |_| {}).unwrap() as f64;
         let made = room.gif(&large, None, None, None).size as f64;
         eprintln!("a keyframe every {gop}: {:.1} kB, {:+.1}%", guess / 1000.0, (guess / made - 1.0) * 100.0);
         assert!((guess / made - 1.0).abs() < 0.15, "a keyframe every {gop}: {guess} is far from {made}");
     }
+}
+
+#[test]
+fn a_gif_of_a_screen_on_which_little_happens_is_weighed_right_too() {
+    let Some(room) = Room::new("gif-screen") else { return };
+    // still but for a second and a half, which most of the runs miss
+    let screen = "testsrc2=s=1280x720:r=60:d=1.5,tpad=start_mode=clone:start_duration=6.2:stop_mode=clone:stop_duration=4.3";
+    let source = room.make("screen.mp4", &[screen], &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "120"]);
+    let mut rough = Vec::new();
+    let guess = estimate_gif(&room.tools, &room.probe(&source), None, GifPrefs::default(), &Canceller::default(), &mut |size| rough.push(size)).unwrap() as f64;
+    let made = room.gif(&source, None, None, None).size as f64;
+    eprintln!("{rough:?}, then {guess} of {made}: {:+.1}%", (guess / made - 1.0) * 100.0);
+    assert!(rough.len() == 1 && (guess / made - 1.0).abs() < 0.15, "{rough:?}, then {guess} of {made}");
 }
 
 /// Weighs and makes a GIF of real clips, to compare the two by hand: RECODER_GIF_SAMPLES="path|from|to;path". Skipped without it.
@@ -782,7 +800,7 @@ fn weighs_real_samples() {
         let source = PathBuf::from(parts.next().unwrap());
         let range = parts.next().zip(parts.next()).map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap()));
         let (info, began) = (room.probe(&source), Instant::now());
-        let guess = estimate_gif(&room.tools, &info, range, GifPrefs::default(), &Canceller::default()).unwrap();
+        let guess = estimate_gif(&room.tools, &info, range, GifPrefs::default(), &Canceller::default(), &mut |_| {}).unwrap();
         let (guessed, began) = (began.elapsed(), Instant::now());
         let options = GifOptions { target: room.folder.join("sample.gif"), ..animated(&source, range, None, None) };
         let made = gif(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
@@ -935,7 +953,7 @@ fn an_estimate_lets_go_of_the_clip_when_nobody_wants_it_any_more() {
         }
     });
     assert_eq!(recoder::estimate_size(&room.tools, &source, CodecKey::H265, 100, "libx265", &cancel).unwrap_err(), "Cancelled");
-    assert_eq!(estimate_gif(&room.tools, &room.probe(&source), None, GifPrefs::default(), &cancel).unwrap_err(), "Cancelled", "it doesn't even begin");
+    assert_eq!(estimate_gif(&room.tools, &room.probe(&source), None, GifPrefs::default(), &cancel, &mut |_| {}).unwrap_err(), "Cancelled", "it doesn't even begin");
     assert!(stopping.join().unwrap().elapsed() < Duration::from_secs(8), "went on until {:?}", began.elapsed());
     fs::rename(&source, room.folder.join("other name.mp4")).unwrap();
 }
