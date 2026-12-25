@@ -475,7 +475,7 @@ mod tests {
         let mut was = HashMap::new();
         for name in ["index.ts", "logo.gif", "folder/a.mp4", "b.mp4"] {
             fs::write(trash.join(name), "export const answer = 42;\n").unwrap();
-            was.insert(trash.join(name), scratch.0.join(name));
+            was.insert(trash.join(name), Origin { was: scratch.0.join(name), when: Some(SystemTime::now()) });
         }
         let found = videos_in(&trash, &was).unwrap();
         assert_eq!(found.iter().map(|t| t.file.clone()).collect::<Vec<_>>(), [scratch.0.join("b.mp4")]);
