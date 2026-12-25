@@ -6,7 +6,7 @@
 
 **A minimal video player for Windows, Linux and macOS that also trims, shrinks and shares your clips.**
 
-[![Release 1.0.0](https://img.shields.io/badge/release-1.0.0-f8d14f?style=for-the-badge&labelColor=17181b)](https://github.com/AspectPlayedX/mvp/releases/latest) [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-17181b?style=for-the-badge&labelColor=17181b&logo=rust&logoColor=white)](#build-from-source)
+[![Release 1.0.1](https://img.shields.io/badge/release-1.0.1-f8d14f?style=for-the-badge&labelColor=17181b)](https://github.com/AspectPlayedX/mvp/releases/latest) [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-17181b?style=for-the-badge&labelColor=17181b&logo=rust&logoColor=white)](#build-from-source)
 
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4?style=flat-square)](#download) [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-f7b733?style=flat-square&logo=linux&logoColor=black)](#download) [![macOS experimental](https://img.shields.io/badge/macOS-experimental-8e8e93?style=flat-square&logo=apple&logoColor=white)](#download) [![Plays with mpv](https://img.shields.io/badge/plays%20with-mpv-691f69?style=flat-square&logo=mpv&logoColor=white)](https://mpv.io) [![Cuts with FFmpeg](https://img.shields.io/badge/cuts%20with-FFmpeg-007808?style=flat-square&logo=ffmpeg&logoColor=white)](https://ffmpeg.org)
 
@@ -30,7 +30,7 @@ It plays films too, with subtitles, several audio tracks and the place where you
 | Look through a clip by moving the pointer across it | Fit a clip under 20, 50 or 100 MB at the best picture that fits |
 | Step frame by frame, as smoothly backwards as forwards | Crop to 1080 × 1920 with a frame you slide into place |
 | The clip's loudness drawn in the timeline | Motion blur with a live preview |
-| Films go on from where you left them | Merge clips, and set the volume of each audio track |
+| Films go on from where you left them | Merge clips with their audio tracks kept apart, and set the volume of each |
 | Subtitles in the font, size and colours you choose | Upload to Catbox or Litterbox and get a link |
 
 ## Screenshots
@@ -74,7 +74,7 @@ It plays films too, with subtitles, several audio tracks and the place where you
 | Linux | `MVP-1.0.0-linux-x86_64.tar.gz` | A system as new as Ubuntu 24.04, X11 or Wayland, with mpv and FFmpeg installed |
 | macOS (experimental) | `MVP-1.0.0-macos-arm64.dmg` | Apple silicon, macOS 15 or newer. mpv and FFmpeg are included. |
 
-Get the files from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). The Windows setup needs no administrator rights, lets you leave out tools you don't want, and comes with an uninstaller. It isn't code-signed yet, so SmartScreen may ask you to confirm the first start.
+Get the Windows setup from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). Linux and macOS are still at [1.0.0](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.0), without what 1.0.1 added. The Windows setup needs no administrator rights, lets you leave out tools you don't want, and comes with an uninstaller. It isn't code-signed yet, so SmartScreen may ask you to confirm the first start.
 
 <details>
 <summary>Installing on Linux</summary>
@@ -121,13 +121,15 @@ The macOS version is new and has had far less testing than the others: please [r
 
 **Sharing.** Upload to Catbox, which keeps a file for good, or to Litterbox, which deletes it after an hour, 12 hours, a day or three days. The link is copied for you. With the userhash of a Catbox account you can also delete an upload from the player.
 
-**Editing.** Merge several clips into one video, cut a vertical video out of a wide one, or make a single audio track louder or quieter, for playback and everything you export. Re-encode turns whole files into H.265, H.264, AV1 or VP9, on the graphics card if it can. Whatever you make from a clip can take its place: Replace Original gives the new file the clip's name and date and moves the old one to the Recycle Bin.
+**Editing.** Merge several clips into one video, cut a vertical video out of a wide one, or make a single audio track louder or quieter, for playback and everything you export. Re-encode turns whole files into H.265, H.264, AV1 or VP9, on the graphics card if it can. Whatever you make from a clip can take its place: Replace Original gives the new file the clip's name and date and moves the old one to the Recycle Bin, and <kbd>Ctrl</kbd> <kbd>Z</kbd> takes that back until you close the player. Merge and Vertical Crop keep the game and the microphone on tracks of their own. Discord and phones play only the first one, so choose One Track for a clip you want to send.
 
 **Blur and upscaling.** Motion blur has every option of [Blur](https://github.com/f0e/blur), which has to be installed, and its preview follows the render. CTT Upscale enlarges a clip so that YouTube gives it a higher bitrate.
 
 **Films.** A film goes on from where you left it, with the same audio track and subtitles. Subtitle files beside a film are found by its name, others can be dropped on the window. In Visual Options you choose how subtitles look and see it on the line being spoken.
 
 **Make it yours.** Choose glass or solid, how see-through the glass is, the size of the start screen and the menu, and the colour of the folders. With glass, the latest clip on the start screen lights it.
+
+**Updates.** When a newer version is out, the settings have a button for it. Nothing is installed until you press it, and Restart brings you back to your clip. 1.0.0 can't do this yet: from there, run the new setup once.
 
 ## Shortcuts
 
@@ -140,6 +142,7 @@ The macOS version is new and has had far less testing than the others: please [r
 | Volume | <kbd>↑</kbd> <kbd>↓</kbd> | Rename | <kbd>F2</kbd> |
 | Mute | <kbd>M</kbd> | Previous or next | <kbd>Page Up</kbd> <kbd>Page Down</kbd> |
 | Fullscreen | <kbd>F</kbd> | Recycle | <kbd>Delete</kbd> |
+| Start or end | <kbd>Home</kbd> <kbd>End</kbd> | Undo | <kbd>Ctrl</kbd> <kbd>Z</kbd> |
 
 Press <kbd>F1</kbd> in the player for more.
 
@@ -154,13 +157,19 @@ Hardly any. The clip is copied out of the file, not encoded again, except for th
 <details>
 <summary>Does it upload anything by itself?</summary>
 
-No. A clip leaves your computer when you choose Share and press Upload.
+No. A clip leaves your computer when you choose Share and press Upload. When you open the settings, MVP asks GitHub whether there is a newer version. Nothing about your clips goes along.
 </details>
 
 <details>
 <summary>Which videos does it play?</summary>
 
 Whatever mpv plays, among them MP4, MKV, MOV, AVI and WebM.
+</details>
+
+<details>
+<summary>Does it decode on the graphics card?</summary>
+
+Yes, if the card can. On Windows the pictures then stay there instead of being copied through memory. On AMD and Intel that is new in 1.0.1 and hasn't been tried on a real card yet: please [report](https://github.com/AspectPlayedX/mvp/issues/new) what looks wrong.
 </details>
 
 <details>
@@ -224,7 +233,7 @@ Made by [shujaly](https://github.com/shujaly) and [AspectPlayedX](https://github
 <summary>Third-party projects</summary>
 
 - [mpv](https://mpv.io) plays the videos, and [FFmpeg](https://ffmpeg.org) cuts and encodes them.
-- The window is drawn with [egui](https://github.com/emilk/egui).
+- The window is drawn with [egui](https://github.com/emilk/egui), on Windows through [ANGLE](https://chromium.googlesource.com/angle/angle).
 - Motion blur is rendered by [Blur](https://github.com/f0e/blur).
 - CTT Upscale follows the [upscaler](https://ctt.cx/video/ffmpeg/upscaling/) of Couleur Tweak Tips and can use [FSRCNNX](https://github.com/igv/FSRCNN-TensorFlow).
 - Uploads go to [Catbox](https://catbox.moe) and [Litterbox](https://litterbox.catbox.moe).
