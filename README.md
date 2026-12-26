@@ -18,21 +18,9 @@
 
 ## What is MVP?
 
-MVP is a video player for people who record clips. It opens on your latest recordings, plays them with mpv, and keeps the few edits a clip needs one right-click away: trim it, get it under an upload limit, crop it for a phone, turn it into a GIF, or upload it and copy the link.
+MVP is a video player for people who record clips. It opens on your latest recordings, and what a clip needs before you send it is one right-click away: trim it, get it under an upload limit, crop it for a phone, turn it into a GIF, or upload it and copy the link.
 
-It plays films too, with subtitles and several audio tracks, and goes on from where you stopped. There is no account, no ads and no tracking, and your clips stay on your computer until you share one.
-
-## What it does
-
-| Watching | Making clips |
-| --- | --- |
-| A start screen with your latest clips, folders and favourites | Trim to the exact frame with hardly any re-encoding |
-| Look through a clip on the start screen by moving the pointer across it | Get a clip under 20, 50 or 100 MB, looking as good as that size allows |
-| Step frame by frame, as smoothly backwards as forwards | Crop to 1080 × 1920 with a frame you slide into place |
-| The clip's loudness drawn in the timeline | Motion blur with a live preview |
-| Films go on from where you left them | Export a GIF and see its approximate size first |
-| Deleted clips played and restored straight from the Recycle Bin | Merge clips with their audio tracks kept apart, and set the volume of each |
-| Subtitles in the font, size and colours you choose | Upload to Catbox or Litterbox and get a link |
+It plays films too, with subtitles and several audio tracks. MVP uses [mpv](https://mpv.io) to play videos and [FFmpeg](https://ffmpeg.org) to cut and encode them. There are no ads, no tracking and nothing to sign up for, and your clips stay on your computer until you share one.
 
 ## Screenshots
 
@@ -79,9 +67,11 @@ It plays films too, with subtitles and several audio tracks, and goes on from wh
 | Linux | `MVP-1.0.0-linux-x86_64.tar.gz` | A system as new as Ubuntu 24.04, X11 or Wayland, with mpv and FFmpeg installed |
 | macOS (experimental) | `MVP-1.0.0-macos-arm64.dmg` | Apple silicon, macOS 15 or newer. mpv and FFmpeg are included. |
 
-Get the Windows setup from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). The setup needs no administrator rights, lets you leave out tools you don't want, and comes with an uninstaller. It isn't code-signed yet, so SmartScreen may ask you to confirm the first start.
+On Windows, get `MVP-Setup.exe` from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). It doesn't need administrator rights, it lets you leave out the tools you don't want, and it comes with an uninstaller. The setup isn't code-signed yet, so SmartScreen may warn you when you first open it. If it does, choose **More info**, then **Run anyway**.
 
-Linux and macOS are still at [1.0.0](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.0). GIF export, the Recycle Bin on the start screen, undo for Replace Original, separate audio tracks in Merge and Vertical Crop, and the update button came with [1.0.1](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.1).
+When a newer version comes out, a button for it appears in MVP's settings. Nothing is installed until you press it. Once the new version is in place, press Restart and MVP comes back with the clip you had open. If you have 1.0.0 on Windows, run the new setup once, because that version doesn't have the button.
+
+Linux and macOS are still on [1.0.0](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.0). GIF export, the Recycle Bin on the start screen, undo for Replace Original, separate audio tracks in Merge and Vertical Crop, and the update button came with [1.0.1](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.1), so those two don't have them.
 
 <details>
 <summary>Installing on Linux</summary>
@@ -93,9 +83,9 @@ Linux and macOS are still at [1.0.0](https://github.com/AspectPlayedX/mvp/releas
 | Arch | `sudo pacman -S --needed mpv ffmpeg xdg-utils` |
 | openSUSE | `sudo zypper install libmpv2 xdg-utils opi`, then `opi codecs` |
 
-Fedora and openSUSE ship FFmpeg without the H.264 and H.265 encoders that trimming needs, so there it comes from RPM Fusion and Packman.
+Fedora and openSUSE ship FFmpeg without the H.264 and H.265 encoders that trimming needs, which is why those two get it from RPM Fusion and Packman.
 
-Then unpack MVP and run the installer. It installs for the current user only. `./install.sh --uninstall` removes it again and keeps your settings.
+Then unpack MVP and run the installer, which installs it for your user only. To remove it later, run `./install.sh --uninstall`; your settings are kept.
 
 ```bash
 tar xf MVP-1.0.0-linux-x86_64.tar.gz
@@ -103,42 +93,64 @@ cd MVP-1.0.0-linux-x86_64
 ./install.sh
 ```
 
-On Linux, clips can't be dragged out of the window, so use Copy instead. Encoding on the graphics card works with NVIDIA and Intel, but not with AMD.
+You can't drag a clip out of the window on Linux, so use Copy instead. Encoding on the graphics card works with NVIDIA and Intel, but not with AMD.
 
 </details>
 
 <details>
 <summary>Installing on macOS</summary>
 
-Open the disk image and drag MVP to Applications. The app isn't notarised, so macOS refuses it at first. Open it once, go to System Settings, Privacy & Security, and choose **Open Anyway** beside MVP. After that it opens like any other app.
+Open the disk image and drag MVP to Applications. The app isn't notarised, so macOS refuses to open it the first time. Try it once, then go to System Settings, Privacy & Security, and choose **Open Anyway** beside MVP. After that it opens like any other app.
 
-<kbd>⌘</kbd> takes the place of <kbd>Ctrl</kbd>, and deleted clips go to the Trash. As on Linux, clips can't be dragged out of the window. To open every video with MVP, choose Set As Default in the settings.
+Use <kbd>⌘</kbd> wherever this page says <kbd>Ctrl</kbd>. Deleted clips go to the Trash, and as on Linux you can't drag a clip out of the window. To open every video with MVP, choose Set As Default in the settings.
 
-The macOS version is new and has had far less testing than the others: please [report](https://github.com/AspectPlayedX/mvp/issues/new) what doesn't work.
+The macOS version is new and has had far less testing than the other two, so please [report](https://github.com/AspectPlayedX/mvp/issues/new) anything that doesn't work.
 
 </details>
 
 ## Features
 
-**Finding clips.** The start screen has two views. Recent shows the clips you made or watched last. The other shows one folder with everything in it, grouped by day, and searches its subfolders too. Star a clip to keep it among your favourites, drag it onto a folder to move it there or, on Windows, drag it out of the window into a chat or an editor. A deleted clip goes to the Recycle Bin. Until you close the player, <kbd>Ctrl</kbd> <kbd>Z</kbd> brings it back. The Recycle Bin is also there on the start screen, before the folders: play what's in it, restore it or delete it for good.
+### Finding clips
 
-**Trimming.** Press <kbd>T</kbd> at the start, <kbd>T</kbd> at the end and <kbd>Enter</kbd> to cut. The picture is copied as it is, apart from a short piece at the edges that is encoded again so that the clip starts and ends where you marked. That works with H.264, H.265 and AV1. Any other video starts at the keyframe before your mark.
+The start screen has two views. Recent shows the clips you recorded or watched last. The other shows one folder, grouped by day, and its search looks through the subfolders as well. Move the pointer across a clip to look through it without opening it.
 
-**Fit For Discord.** Pick 20, 50 or 100 MB. MVP works out the resolution and frame rate that look best at that size, and shows both before it starts.
+Star a clip to keep it among your favourites, or drag it onto a folder to move it there. On Windows you can also drag it out of the window, straight into a chat or an editor.
 
-**Sharing.** Upload to Catbox, which keeps a file for good, or to Litterbox, which deletes it after an hour, 12 hours, a day or three days. The link is copied for you. With the userhash of a Catbox account you can also delete an upload from the player.
+A deleted clip goes to the Recycle Bin. Until you close the player, <kbd>Ctrl</kbd> <kbd>Z</kbd> brings it back. You'll also find the Recycle Bin on the start screen, in front of the folders, and there you can play a deleted clip, restore it or delete it for good.
 
-**Editing.** Merge several clips into one video, cut a vertical video out of a wide one, or make a single audio track louder or quieter, for playback and everything you export. Re-encode turns a clip, or the part you marked, into H.265, H.264, AV1 or VP9, on the graphics card if it can. Any video you make from a clip can take its place: Replace Original gives the new file the clip's name and date and moves the old one to the Recycle Bin. Until you close the player, <kbd>Ctrl</kbd> <kbd>Z</kbd> undoes that. Merge and Vertical Crop keep the game and the microphone on tracks of their own. Discord and phones play only the first one, so choose One Track for a clip you want to send.
+### Watching
 
-**GIFs.** Press <kbd>G</kbd> to turn a clip, or the part you marked, into a GIF. Before it starts, MVP shows about how large the file will be at the resolution and frame rate you pick. GIF is also one of the formats in Export.
+The timeline shows how loud the clip is, so the loud moments are easy to spot. Stepping back frame by frame is as smooth as stepping forward.
 
-**Blur and upscaling.** Motion blur has every option of [Blur](https://github.com/f0e/blur), which has to be installed, and its preview follows the render. CTT Upscale enlarges a clip so that YouTube gives it a higher bitrate.
+A film picks up where you left it, with the same audio track and subtitles. Subtitle files that lie beside the film and share its name are loaded with it, and you can drop others on the window. Visual Options sets their font, size and colours, and shows the result on the line being spoken.
 
-**Films.** A film goes on from where you left it, with the same audio track and subtitles. Subtitle files beside a film are found by its name, others can be dropped on the window. In Visual Options you choose how subtitles look and see it on the line being spoken.
+### Trimming
 
-**Make it yours.** Choose glass or solid, how see-through the glass is, the size of the start screen and the menu, and the colour of the folders. With glass, the latest clip on the start screen lights it.
+Press <kbd>T</kbd> where the clip should start, <kbd>T</kbd> again where it should end, then <kbd>Enter</kbd>. MVP copies the video as it is and re-encodes only a short piece at the edges, so that the new clip starts and ends where you marked. That works with H.264, H.265 and AV1. With any other video the new clip starts at the last keyframe before your mark, because a copy can only begin at a keyframe.
 
-**Updates.** When a newer version is out, the settings have a button for it. Nothing is installed until you press it, and Restart brings you back to your clip. 1.0.0 can't do this yet: from there, run the new setup once.
+### Sending a clip
+
+Fit For Discord gets a clip under 20, 50 or 100 MB. It works out which resolution and frame rate look best at that size, and shows you both before it starts.
+
+If you'd rather send a link, upload the clip to Catbox, which keeps it for good, or to Litterbox, which deletes it after an hour, 12 hours, a day or three days. The link is copied for you. With the userhash of your Catbox account you can also delete an upload from the player.
+
+<kbd>G</kbd> turns a clip, or the part you marked, into a GIF. Pick a resolution and a frame rate, and MVP tells you roughly how large the file will be before it makes one. GIF is also one of the formats in Export.
+
+### Editing
+
+Merge joins several clips into one video. Vertical Crop cuts a 1080 × 1920 video out of a wide one, with a frame you slide into place. If your recordings have the game and the microphone on separate audio tracks, both tools leave them that way. Discord and phones only play the first track, though, so for a clip you want to send, choose One Track, which mixes them. Track Volume makes a single track louder or quieter, in the player and in everything you export.
+
+Re-encode turns a clip, or the part you marked, into H.265, H.264, AV1 or VP9, on the graphics card if it can.
+
+Any video you make from a clip can take its place. Replace Original gives the new file the clip's name and date and moves the old one to the Recycle Bin. Until you close the player, <kbd>Ctrl</kbd> <kbd>Z</kbd> undoes this too.
+
+### Blur and upscaling
+
+Motion blur is done by [Blur](https://github.com/f0e/blur), which you install separately. MVP has all of its options, and a preview that shows the video as it renders. CTT Upscale enlarges a clip so that YouTube gives it a higher bitrate.
+
+### Appearance
+
+Choose a glass or a solid look, and how see-through the glass is. With glass, the latest clip lights the start screen in its own colours. You can also change the size of the start screen and the menu, and the colour of the folders.
 
 ## Shortcuts
 
@@ -161,37 +173,37 @@ Press <kbd>F1</kbd> in the player for more, or see [all shortcuts](next/README.m
 <details>
 <summary>Does trimming cost quality?</summary>
 
-Hardly any. The clip is copied out of the file, not encoded again, except for the short piece between the frame you marked and the next keyframe, and in MKV files sometimes the last few frames. Turn off Exact Frame in the settings to copy those too: the clip then starts at the keyframe before your mark.
+Hardly any. Only the short piece between the frame you marked and the next keyframe is encoded again, and in MKV files sometimes the last few frames. The rest is copied. If you'd rather have everything copied, turn off Exact Frame in the settings; the clip then starts at the keyframe before your mark.
 </details>
 
 <details>
 <summary>Does it upload anything by itself?</summary>
 
-No. A clip leaves your computer when you choose Share and press Upload. When you open the settings, MVP asks GitHub whether there is a newer version. Nothing about your clips goes along.
+No. A clip only leaves your computer when you choose Share and press Upload. When you open the settings, MVP does ask GitHub whether there's a newer version, but it sends nothing about your clips.
 </details>
 
 <details>
 <summary>Which videos does it play?</summary>
 
-Whatever mpv plays, among them MP4, MKV, MOV, AVI and WebM.
+Whatever mpv plays, and that includes MP4, MKV, MOV, AVI and WebM.
 </details>
 
 <details>
 <summary>Does it decode on the graphics card?</summary>
 
-Yes, if the card can. On Windows the pictures then stay there instead of being copied through memory, except with clips filmed upright on a phone. On AMD and Intel that is new in 1.0.1 and hasn't been tried on a real card yet: please [report](https://github.com/AspectPlayedX/mvp/issues/new) what looks wrong.
+Yes, if your card can. On Windows the decoded frames then stay on the card instead of being copied through memory, except with clips filmed upright on a phone. With AMD and Intel, keeping them there is new in 1.0.1 and hasn't been tried on a real card yet, so please [report](https://github.com/AspectPlayedX/mvp/issues/new) anything that looks wrong.
 </details>
 
 <details>
 <summary>How much memory does it need?</summary>
 
-About 100 MB on the start screen just after opening, and 340 MB while a 1440p clip plays at 60 FPS. That was measured with MVP 1.0.1 on Windows with an RTX 5070. Version 1.0.0 took 403 and 931 MB.
+Version 1.0.1 takes about 100 MB on the start screen just after opening, and about 340 MB while a 1440p clip plays at 60 FPS. Version 1.0.0 took about 400 and 930 MB. All of this was measured on Windows with an RTX 5070.
 </details>
 
 <details>
 <summary>Can I have just the player?</summary>
 
-Yes. Choose Player Only in the Windows setup. It leaves out FFmpeg, trimming and every other tool except Track Volume, which sets how loud each audio track is. That saves about 200 MB. The timeline then doesn't show the clip's loudness either. You can also leave out single tools, there or later in the settings.
+Yes. Choose Player Only in the Windows setup. You then get MVP without FFmpeg, which saves about 200 MB, and without trimming or any other tool except Track Volume. The timeline won't show how loud the clip is either. If you only want to lose a tool or two, leave them out in the setup, or later in the settings.
 </details>
 
 ## Build from source
@@ -201,7 +213,7 @@ Yes. Choose Player Only in the Windows setup. It leaves out FFmpeg, trimming and
 
 You need [Rust](https://rustup.rs) and Git. Everything is in [`next/`](next): the player, the recoder that works on the clips, and the setup program. The [website](https://mvp-player.pages.dev) is in [`site/`](site).
 
-**Windows.** You also need `libmpv-2.dll`, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases), and `ffmpeg.exe` and `ffprobe.exe` on the PATH. For the setup program, `libGLESv2.dll` too: the [full guide](next/README.md#angle) says where it comes from and what it is good for.
+**Windows.** You also need `libmpv-2.dll`, from the `mpv-dev-x86_64` archive of an [mpv build](https://github.com/shinchiro/mpv-winbuild-cmake/releases), and `ffmpeg.exe` and `ffprobe.exe` on the PATH. For the setup program, `libGLESv2.dll` too: the [full guide](next/README.md#angle) says where to get it and what it does.
 
 ```powershell
 git clone https://github.com/AspectPlayedX/mvp.git
@@ -239,7 +251,7 @@ Run the tests with `cargo test`. On Windows they need `libmpv-2.dll` in `target\
 
 ## Contributing
 
-Found a bug, or missing something? Open an [issue](https://github.com/AspectPlayedX/mvp/issues/new). For a clip that won't play or cut, say what recorded it.
+If you find a bug or something's missing, open an [issue](https://github.com/AspectPlayedX/mvp/issues/new). For a clip that won't play or cut, say what you recorded it with.
 
 ## Credits
 
@@ -253,12 +265,12 @@ Made by [shujaly](https://github.com/shujaly) and [AspectPlayedX](https://github
 - Motion blur is rendered by [Blur](https://github.com/f0e/blur).
 - CTT Upscale follows the [upscaler](https://ctt.cx/video/ffmpeg/upscaling/) of Couleur Tweak Tips and can use [FSRCNNX](https://github.com/igv/FSRCNN-TensorFlow).
 - Uploads go to [Catbox](https://catbox.moe) and [Litterbox](https://litterbox.catbox.moe).
-- [`licences.txt`](next/scripts/licences.txt), which every download contains, has the licences of all that is built in.
+- [`licences.txt`](next/scripts/licences.txt), which comes with every download, has the licences of everything that is built in.
 
 </details>
 
 ## Licence
 
-MVP is free software under the [GNU General Public License, version 3](LICENSE): use it, change it and pass it on. Whoever passes on a changed version shares its source under the same licence. It comes without any warranty.
+MVP is free software under the [GNU General Public License, version 3](LICENSE): use it, change it and pass it on. If you pass on a changed version, you have to share its source under the same licence. There is no warranty.
 
 MVP is an independent project and isn't affiliated with Discord, YouTube or any other service named here.
