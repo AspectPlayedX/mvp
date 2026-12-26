@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{vec2, Align2, Color32, Context, CursorIcon, Id, Key, Modal, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand};
-use recoder::{BlurEngine, Canceller, CutOptions, GifOptions, GifPrefs, Keyframes, Part, MOST_PARTS};
+use recoder::{BlurEngine, Canceller, CutOptions, GifOptions, Keyframes, Part, MOST_PARTS};
 
 use super::jobs::{Do, Then};
 use super::menu::SAMPLED;
@@ -688,7 +688,7 @@ impl Player {
         let encoders = self.encoders.get();
         match panel {
             Panel::Export(form, file) => {
-                match panels::export_options(ui, form, known(&self.clip, &self.other, file), &mut self.settings) {
+                match panels::export_options(ui, form, known(&self.clip, &self.other, file), &mut self.settings, self.tools.get()) {
                     None => return false,
                     Some(ExportAction::Folder) => {
                         self.pick_clip_folder(ctx);
@@ -696,6 +696,7 @@ impl Player {
                     }
                     Some(ExportAction::Cancel) => {}
                     Some(ExportAction::Export { cut, replace }) => self.export_cut(ctx, cut, replace),
+                    Some(ExportAction::Gif { range, target }) => self.make_gif(ctx, file.clone(), Some(range), target),
                 }
             }
             Panel::After(form) => match panels::after_export(ui, form, &mut self.settings, encoders) {
@@ -818,11 +819,7 @@ impl Player {
                 match panels::gif(ui, form, known(&self.clip, &self.other, file), &mut self.settings, tools) {
                     None => return false,
                     Some(GifAction::Cancel) => {}
-                    Some(GifAction::Export) => {
-                        let prefs = GifPrefs { height: self.settings.gif_height, fps: self.settings.gif_fps };
-                        let step = Step::Gif(GifOptions { source: file.clone(), range: form.range(), prefs, target: form.target() });
-                        self.run(ctx, None, vec![step], Then::Gif);
-                    }
+                    Some(GifAction::Export) => self.make_gif(ctx, file.clone(), form.range(), form.target()),
                 }
             }
             Panel::Merge(form) => match panels::merge(ui, form, |file| self.others.known(file), &mut self.settings, encoders) {
@@ -979,6 +976,11 @@ impl Player {
             let heard = self.heard_now();
             self.run(ctx, None, vec![Step::Cut(cut)], Then::Cut { source, trim, copy: false, heard });
         }
+    }
+
+    fn make_gif(&mut self, ctx: &Context, source: PathBuf, range: Option<(f64, f64)>, target: PathBuf) {
+        let prefs = panels::gif_prefs(&self.settings);
+        self.run(ctx, None, vec![Step::Gif(GifOptions { source, range, prefs, target })], Then::Gif);
     }
 
     /// Do it to the clip, or to the part of it that is marked: that is cut out first.

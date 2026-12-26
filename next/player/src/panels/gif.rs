@@ -1,6 +1,6 @@
 //! A clip as a GIF: how large, how fast, and what that comes to.
 
-use recoder::{GifPrefs, GIF_FPS, GIF_HEIGHTS};
+use recoder::{GifPrefs, Video, GIF_FPS, GIF_HEIGHTS};
 
 use super::*;
 
@@ -60,37 +60,51 @@ fn number_row(ui: &mut Ui, name: &str, unit: &str, listed: &[u32], saved: &mut O
     });
 }
 
+/// How large and how fast it will be. `video`: what it is made of, if that is known.
+pub(super) fn gif_rows(ui: &mut Ui, video: Option<&Video>, settings: &mut Settings) {
+    let shape = |height, fps| video.map(|v| GifPrefs { height, fps }.shape(v));
+    number_row(ui, "Resolution", "p", &GIF_HEIGHTS, &mut settings.gif_height, |height| shape(height, None).map(|(width, height, _)| width.min(height)));
+    number_row(ui, "Frame Rate", " FPS", &GIF_FPS, &mut settings.gif_fps, |fps| shape(None, fps).map(|(.., fps)| fps.round() as u32));
+}
+
+/// What is in the settings.
+pub fn gif_prefs(settings: &Settings) -> GifPrefs {
+    GifPrefs { height: settings.gif_height, fps: settings.gif_fps }
+}
+
+/// How much it will weigh, measured in the background, and its shape. `source`: the clip may be called something else by now.
+pub(super) fn gif_outcome(ctx: &Context, estimate: &mut SizeEstimate<GifPrefs>, source: &Path, range: Option<(f64, f64)>, facts: Option<&Facts>, settings: &Settings, tools: &Tools) -> Outcome {
+    let Some((facts, video)) = facts.and_then(|facts| Some((facts, facts.info.video.as_ref()?))) else { return Outcome::UNKNOWN };
+    let prefs = gif_prefs(settings);
+    let (width, height, fps) = prefs.shape(video);
+    let size = estimate.of(ctx, prefs, 0.0, || {
+        let (tools, mut info) = (tools.clone(), facts.info.clone());
+        info.path = source.to_path_buf();
+        move |cancel, rough| recoder::estimate_gif(&tools, &info, range, prefs, cancel, rough)
+    });
+    let shape = format!("{width} × {height} · {} FPS", fps.round());
+    let about = |bytes: u64| format!("~{}", recoder::human_size(bytes));
+    match (size.cloned(), estimate.last()) {
+        (Some(Ok(bytes)), _) => Outcome::new(about(bytes), shape),
+        (Some(Err(why)), _) => Outcome::new("Size Unknown", why),
+        // what it was a moment ago, or is about to be, says more than nothing
+        (None, last) => Outcome { says: last.map(about), color: T3, ..Outcome::new("", shape) },
+    }
+}
+
 pub fn gif(ui: &mut Ui, form: &mut GifForm, known: Known, settings: &mut Settings, tools: &Tools) -> Option<GifAction> {
     let facts = known.and_then(|k| k.as_ref().ok());
     let problem = picture_problem(known).or(facts.filter(|f| f.length() <= 0.0).map(|_| (NO_LENGTH, "")));
     let video = facts.and_then(|f| f.info.video.as_ref()).filter(|_| problem.is_none());
     let (name, after, color) = about(&form.source, form.part.as_ref(), facts.map(Facts::size_and_length).unwrap_or_default());
     let pressed = page(ui, "Export As GIF", Some((&name, &after, color)), |ui| {
-        let shape = |height, fps| video.map(|v| GifPrefs { height, fps }.shape(v));
-        number_row(ui, "Resolution", "p", &GIF_HEIGHTS, &mut settings.gif_height, |height| shape(height, None).map(|(width, height, _)| width.min(height)));
-        number_row(ui, "Frame Rate", " FPS", &GIF_FPS, &mut settings.gif_fps, |fps| shape(None, fps).map(|(.., fps)| fps.round() as u32));
-
-        let prefs = GifPrefs { height: settings.gif_height, fps: settings.gif_fps };
-        let outcome = match (problem, facts, video.map(|v| prefs.shape(v))) {
-            (Some((says, detail)), ..) => Outcome::error(says, detail),
-            (_, Some(facts), Some((width, height, fps))) => {
+        gif_rows(ui, video, settings);
+        let outcome = match problem {
+            Some((says, detail)) => Outcome::error(says, detail),
+            None => {
                 let range = form.range();
-                let size = form.estimate.of(ui.ctx(), prefs, 0.0, || {
-                    let (tools, mut info) = (tools.clone(), facts.info.clone());
-                    // it may be called something else by now
-                    info.path.clone_from(&form.source);
-                    move |cancel, rough| recoder::estimate_gif(&tools, &info, range, prefs, cancel, rough)
-                });
-                let shape = format!("{width} × {height} · {} FPS", fps.round());
-                let about = |bytes: u64| format!("~{}", recoder::human_size(bytes));
-                match (size.cloned(), form.estimate.last()) {
-                    (Some(Ok(bytes)), _) => Outcome::new(about(bytes), shape),
-                    (Some(Err(why)), _) => Outcome::new("Size Unknown", why),
-                    // what it was a moment ago, or is about to be, says more than nothing
-                    (None, last) => Outcome { says: last.map(about), color: T3, ..Outcome::new("", shape) },
-                }
+                gif_outcome(ui.ctx(), &mut form.estimate, &form.source, range, facts, settings, tools)
             }
-            _ => Outcome::UNKNOWN,
         };
         Foot { enabled: problem.is_none(), ..Foot::new("Export", outcome) }
     });
