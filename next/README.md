@@ -53,7 +53,7 @@ cargo build --release -p player
 ./scripts/install.sh
 ```
 
-It installs for the current user only, under `~/.local`; `--uninstall` takes everything back. `Set As Default Player` is in the settings.
+It installs for the current user only, under `~/.local`; `--uninstall` takes everything back. `Set As Default` is in the settings.
 
 What differs from Windows:
 
@@ -184,7 +184,8 @@ Before the folders of the chosen directory is the Recycle Bin, or the Trash on L
 - **GIF** is one of the choices under `Content` in `Export`, for a selection. Without one, G makes a GIF of the whole clip. It plays over and over and has no sound. You choose its quality, resolution and frame rate, and MVP says beforehand about how large the file will be, measured on a few frames of the clip. In a short clip where something only happens now and then, such as a screen recording, that number is grey until MVP has looked at all of it.
   - `Low` has 64 colours, and came to between 0.55 and 0.66 times the size of `Medium` in our tests. `High` has as many colours as `Medium`, 256, but blends them more finely, and took 1.2 to 2.5 times as much.
   - `Auto` is 480p at 20 FPS, or what the clip has if that is less.
-- Some recorders write the same sound on two tracks, a moment apart or at another speed, which echoes when both play. The second one is left out of `All` as soon as the clip has been read, and can still be chosen under Audio. One that has more on it, such as your voice, stays. For a clip you haven't opened yet, or one over 3 GB, MVP doesn't know, so what it makes of one has all tracks.
+  - In 1.0.1 for Windows, GIF is among the formats and in the right-click menu instead, and has no choice of quality.
+- Some recorders write the same sound on two tracks, a moment apart or at another speed, which echoes when both play. The second one is left out of `All` as soon as the clip has been read, and can still be chosen under Audio. One that has more on it, such as your voice, stays. For a clip you haven't opened yet, or one over 3 GB, MVP doesn't know, so what it makes of one has all tracks. 1.0.1 for Windows doesn't do any of this yet: `All` plays both there.
 - **Track Volume**, under Audio, sets how loud each audio track is, from 0 to 200%. It is heard at once, applies to everything made of the clip, and lasts until the player is closed.
 
 ## Watching

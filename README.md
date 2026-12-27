@@ -18,7 +18,7 @@
 
 ## What is MVP?
 
-MVP is a video player for people who record clips. It opens on your latest recordings, and what a clip needs before you send it is one right-click away: trim it, get it under an upload limit, crop it for a phone, turn it into a GIF, or upload it and copy the link.
+MVP is a video player for people who record clips. It opens on your latest recordings, and what a clip needs before you send it is one right-click away: trim it, get it under an upload limit, crop it for a phone, or upload it and copy the link. <kbd>G</kbd> turns it into a GIF.
 
 It plays films too, with subtitles and several audio tracks. MVP uses [mpv](https://mpv.io) to play videos and [FFmpeg](https://ffmpeg.org) to cut and encode them. There are no ads, no tracking and nothing to sign up for, and your clips stay on your computer until you share one.
 
@@ -64,14 +64,14 @@ It plays films too, with subtitles and several audio tracks. MVP uses [mpv](http
 | Platform | File | Needs |
 | --- | --- | --- |
 | Windows | `MVP-Setup.exe` | Windows 10 or 11, 64-bit. mpv and FFmpeg are included. |
-| Linux | `MVP-1.0.0-linux-x86_64.tar.gz` | A system as new as Ubuntu 24.04, X11 or Wayland, with mpv and FFmpeg installed |
-| macOS (experimental) | `MVP-1.0.0-macos-arm64.dmg` | Apple silicon, macOS 15 or newer. mpv and FFmpeg are included. |
+| Linux | `MVP-1.0.1-linux-x86_64.tar.gz` | A system as new as Ubuntu 24.04, X11 or Wayland, with mpv and FFmpeg installed |
+| macOS (experimental) | `MVP-1.0.1-macos-arm64.dmg` | Apple silicon, macOS 15 or newer. mpv and FFmpeg are included. |
 
-On Windows, get `MVP-Setup.exe` from the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). It doesn't need administrator rights, it lets you leave out the tools you don't want, and it comes with an uninstaller. The setup isn't code-signed yet, so SmartScreen may warn you when you first open it. If it does, choose **More info**, then **Run anyway**.
+All three are in the [latest release](https://github.com/AspectPlayedX/mvp/releases/latest). On Windows, run `MVP-Setup.exe`. It doesn't need administrator rights, it lets you leave out the tools you don't want, and it comes with an uninstaller. The setup isn't code-signed yet, so SmartScreen may warn you when you first open it. If it does, choose **More info**, then **Run anyway**.
 
-When a newer version comes out, a button for it appears in MVP's settings. Nothing is installed until you press it. Once the new version is in place, press Restart and MVP comes back with the clip you had open. If you have 1.0.0 on Windows, run the new setup once, because that version doesn't have the button.
+When a newer version comes out, a button for it appears in MVP's settings. Nothing is installed until you press it. Once the new version is in place, press Restart and MVP comes back with the clip you had open. If you still have 1.0.0, install the new version by hand once, because 1.0.0 doesn't have the button.
 
-Linux and macOS are still on [1.0.0](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.0). GIF export, the Recycle Bin on the start screen, undo for Replace Original, separate audio tracks in Merge and Vertical Crop, and the update button came with [1.0.1](https://github.com/AspectPlayedX/mvp/releases/tag/1.0.1), so those two don't have them.
+The Linux and macOS files came out after the Windows one and are slightly ahead of it. They let you choose the quality of a GIF, and when a recorder has written the same sound to two tracks, they play it once instead of with an echo. Windows gets both with the next release.
 
 <details>
 <summary>Installing on Linux</summary>
@@ -88,8 +88,8 @@ Fedora and openSUSE ship FFmpeg without the H.264 and H.265 encoders that trimmi
 Then unpack MVP and run the installer, which installs it for your user only. To remove it later, run `./install.sh --uninstall`; your settings are kept.
 
 ```bash
-tar xf MVP-1.0.0-linux-x86_64.tar.gz
-cd MVP-1.0.0-linux-x86_64
+tar xf MVP-1.0.1-linux-x86_64.tar.gz
+cd MVP-1.0.1-linux-x86_64
 ./install.sh
 ```
 
@@ -102,7 +102,7 @@ You can't drag a clip out of the window on Linux, so use Copy instead. Encoding 
 
 Open the disk image and drag MVP to Applications. The app isn't notarised, so macOS refuses to open it the first time. Try it once, then go to System Settings, Privacy & Security, and choose **Open Anyway** beside MVP. After that it opens like any other app.
 
-Use <kbd>⌘</kbd> wherever this page says <kbd>Ctrl</kbd>. Deleted clips go to the Trash, and as on Linux you can't drag a clip out of the window. To open every video with MVP, choose Set As Default in the settings.
+Use <kbd>⌘</kbd> wherever this page says <kbd>Ctrl</kbd>. Deleted clips go to the Trash. MVP can only show you what's in there once it has Full Disk Access, which you turn on in System Settings, Privacy & Security; without it, a click on the Trash opens it in Finder. To open every video with MVP, choose Set As Default in the settings.
 
 The macOS version is new and has had far less testing than the other two, so please [report](https://github.com/AspectPlayedX/mvp/issues/new) anything that doesn't work.
 
@@ -114,7 +114,7 @@ The macOS version is new and has had far less testing than the other two, so ple
 
 The start screen has two views. Recent shows the clips you recorded or watched last. The other shows one folder, grouped by day, and its search looks through the subfolders as well. Move the pointer across a clip to look through it without opening it.
 
-Star a clip to keep it among your favourites, or drag it onto a folder to move it there. On Windows you can also drag it out of the window, straight into a chat or an editor.
+Star a clip to keep it among your favourites, or drag it onto a folder to move it there. On Windows and macOS you can also drag it out of the window, into a folder or another program.
 
 A deleted clip goes to the Recycle Bin. Until you close the player, <kbd>Ctrl</kbd> <kbd>Z</kbd> brings it back. You'll also find the Recycle Bin on the start screen, in front of the folders, and there you can play a deleted clip, restore it or delete it for good.
 
@@ -134,7 +134,7 @@ Fit For Discord gets a clip under 20, 50 or 100 MB. It works out which resolutio
 
 If you'd rather send a link, upload the clip to Catbox, which keeps it for good, or to Litterbox, which deletes it after an hour, 12 hours, a day or three days. The link is copied for you. With the userhash of your Catbox account you can also delete an upload from the player.
 
-<kbd>G</kbd> turns a clip, or the part you marked, into a GIF. Pick a resolution and a frame rate, and MVP tells you roughly how large the file will be before it makes one. GIF is also one of the formats in Export.
+<kbd>G</kbd> turns a clip, or the part you marked, into a GIF. Pick a resolution and a frame rate, and MVP tells you roughly how large the file will be before it makes one. GIF is in Export too: on Linux and macOS under Content, with a choice of quality, and on Windows among the formats.
 
 ### Editing
 
