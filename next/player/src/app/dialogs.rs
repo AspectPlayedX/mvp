@@ -21,7 +21,7 @@ use crate::input::fresh;
 use crate::later::Later;
 use crate::library::rebased;
 use crate::panels::{
-    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, GifAction, GifForm, Known, LookForm, MergeAction, MergeForm, Piece,
+    self, AfterAction, AfterExport, BlurAction, BlurForm, ExportAction, ExportForm, FitChoice, FitForm, Known, LookForm, MergeAction, MergeForm, Piece,
     RecodeAction, RecodeForm, RenameForm, SettingsAction, ShareChoice, ShareForm, SharedChoice, Sheet, UpscaleAction, UpscaleForm, VerticalAction, VerticalForm, VolumeAction, VolumeForm, Width,
     EMBED_BYTES,
 };
@@ -47,7 +47,6 @@ pub enum Panel {
     Blur(Box<BlurForm>, PathBuf),
     Upscale(UpscaleForm, PathBuf),
     Vertical(Box<VerticalForm>, PathBuf),
-    Gif(GifForm, PathBuf),
     Merge(MergeForm),
     /// of the open clip
     Volume(VolumeForm, PathBuf),
@@ -83,7 +82,6 @@ impl Panel {
             Panel::Blur(..) => "blur",
             Panel::Upscale(..) => "upscale",
             Panel::Vertical(..) => "vertical",
-            Panel::Gif(..) => "gif",
             Panel::Merge(_) => "merge",
             Panel::Volume(..) => "volume",
             Panel::Look(_) => "look",
@@ -106,7 +104,6 @@ impl Panel {
             Panel::Blur(form, _) => form.part.as_ref(),
             Panel::Upscale(form, _) => form.part.as_ref(),
             Panel::Vertical(form, _) => form.part.as_ref(),
-            Panel::Gif(form, _) => form.part.as_ref(),
             _ => None,
         }
     }
@@ -126,7 +123,6 @@ impl Panel {
             Panel::Blur(form, file) => all(&mut form.source, file, &mut form.part),
             Panel::Upscale(form, file) => all(&mut form.source, file, &mut form.part),
             Panel::Vertical(form, file) => all(&mut form.source, file, &mut form.part),
-            Panel::Gif(form, file) => all(&mut form.source, file, &mut form.part),
             Panel::Merge(form) => form.sources().collect(),
             Panel::Volume(form, file) => vec![&mut form.source, file],
             Panel::Look(form) => vec![&mut form.source],
@@ -146,7 +142,7 @@ impl Panel {
     pub(super) fn ends_with(&self, clip: &Path, part: bool) -> bool {
         match self {
             Panel::Volume(_, file) => same_file(file, clip),
-            Panel::Export(_, file) => part && same_file(file, clip),
+            Panel::Export(form, file) => part && form.is_of_part() && same_file(file, clip),
             _ => part && self.part().is_some_and(|cut| same_file(&cut.source, clip)),
         }
     }
@@ -219,7 +215,7 @@ impl Player {
     fn show_about(&mut self, ctx: &Context, panel: Panel, file: &Path) {
         if let Some(tools) = self.tools.get() {
             // a GIF needs none of them, and its size is there sooner when they aren't tried out beside it
-            if !matches!(panel, Panel::Gif(..)) {
+            if !matches!(&panel, Panel::Export(form, _) if form.is_gif()) {
                 work::warm_up(ctx, tools, &self.encoders);
             }
             if self.clip.as_ref().is_none_or(|c| c.path != file) {
@@ -415,14 +411,12 @@ impl Player {
         self.other.unheard = !open;
     }
 
+    /// Export with that picked. Of all of the clip there is nothing else to be had there.
     pub(super) fn open_gif(&mut self, ctx: &Context, at: f64) {
         if let Some((path, part)) = self.subject(at) {
-            self.show_gif(ctx, path, part);
+            let form = ExportForm::gif(path.clone(), part.map(|cut| (cut.start, cut.end)));
+            self.show_about(ctx, Panel::Export(form, path.clone()), &path);
         }
-    }
-
-    pub(super) fn show_gif(&mut self, ctx: &Context, path: PathBuf, part: Option<CutOptions>) {
-        self.show_about(ctx, Panel::Gif(GifForm::new(path.clone()).of(part), path.clone()), &path);
     }
 
     pub(super) fn show_volume_of_tracks(&mut self) {
@@ -687,6 +681,8 @@ impl Player {
         let ctx = &ui.ctx().clone();
         let encoders = self.encoders.get();
         match panel {
+            // as long as ffmpeg is being looked for there is nothing to make one with
+            Panel::Export(form, _) if !form.is_of_part() && self.tools.get().is_none() => {}
             Panel::Export(form, file) => {
                 match panels::export_options(ui, form, known(&self.clip, &self.other, file), &mut self.settings, self.tools.get()) {
                     None => return false,
@@ -696,7 +692,7 @@ impl Player {
                     }
                     Some(ExportAction::Cancel) => {}
                     Some(ExportAction::Export { cut, replace }) => self.export_cut(ctx, cut, replace),
-                    Some(ExportAction::Gif { range, target }) => self.make_gif(ctx, file.clone(), Some(range), target),
+                    Some(ExportAction::Gif { range, target }) => self.make_gif(ctx, file.clone(), range, target),
                 }
             }
             Panel::After(form) => match panels::after_export(ui, form, &mut self.settings, encoders) {
@@ -814,14 +810,6 @@ impl Player {
                     self.run(ctx, None, steps, then);
                 }
             },
-            Panel::Gif(form, file) => {
-                let Some(tools) = self.tools.get() else { return true };
-                match panels::gif(ui, form, known(&self.clip, &self.other, file), &mut self.settings, tools) {
-                    None => return false,
-                    Some(GifAction::Cancel) => {}
-                    Some(GifAction::Export) => self.make_gif(ctx, file.clone(), form.range(), form.target()),
-                }
-            }
             Panel::Merge(form) => match panels::merge(ui, form, |file| self.others.known(file), &mut self.settings, encoders) {
                 // the last one has been taken out
                 None if form.pieces().is_empty() => {
@@ -1059,6 +1047,7 @@ mod tests {
         assert!(!all.ends_with(clip, true) && !some.ends_with(clip, false) && !some.ends_with(other, true) && some.ends_with(clip, true));
         let export = Panel::Export(ExportForm::new(clip.into(), 1.0, 2.0), clip.into());
         assert!(export.ends_with(clip, true) && !export.ends_with(clip, false));
+        assert!(!Panel::Export(ExportForm::gif(clip.into(), None), clip.into()).ends_with(clip, true), "there is still all of it");
         let volume = Panel::Volume(VolumeForm::new(clip.into(), Vec::new(), &[], &[]), clip.into());
         assert!(volume.ends_with(clip, false) && !volume.ends_with(other, false));
     }

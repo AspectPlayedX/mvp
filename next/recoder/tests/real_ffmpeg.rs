@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use recoder::{
     blur, blurred_frame, convert, count_tracks, cut, cut_file_name, estimate_gif, find_tools, fit, gif, grab_frame, keyframes, keyframes_near, list_encoders, merge, plan_fit, probe, probe_hardware, upscale, vertical, BlurConfig, BlurEngine, BlurEvent, BlurOptions, Canceller, CodecKey, ConvertOptions,
-    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, GifOptions, GifPrefs, Keyframes, MediaInfo, MergeOptions, Part, Reel, Scaler, ToolSource, Tools, UpscaleOptions, VerticalOptions, Way,
+    CutOptions, Event, FitAction, FitEvent, FitOptions, FitPrefs, GifOptions, GifPrefs, GifQuality, Keyframes, MediaInfo, MergeOptions, Part, Reel, Scaler, ToolSource, Tools, UpscaleOptions, VerticalOptions, Way,
 };
 
 const DAMAGED: &str = "File Is Damaged Or Incomplete";
@@ -155,7 +155,7 @@ fn recode(source: &Path, codec: CodecKey, heard: Option<Vec<usize>>) -> ConvertO
 }
 
 fn animated(source: &Path, range: Option<(f64, f64)>, height: Option<u32>, fps: Option<u32>) -> GifOptions {
-    GifOptions { source: source.to_path_buf(), range, prefs: GifPrefs { height, fps }, target: source.with_extension("gif") }
+    GifOptions { source: source.to_path_buf(), range, prefs: GifPrefs { height, fps, ..GifPrefs::default() }, target: source.with_extension("gif") }
 }
 
 /// How far apart two pictures are on average.
@@ -760,12 +760,22 @@ fn the_size_of_a_gif_is_known_before_it_is_made() {
     let source = room.make("clip.mp4", &["testsrc2=s=640x360:r=30:d=10,noise=alls=6:allf=t"], &h264("90"));
     let info = room.probe(&source);
     for (range, height, fps, within) in [(None, None, None, 0.15), (Some((1.0, 9.0)), Some(240), Some(15), 0.15), (Some((2.0, 7.0)), None, Some(10), 0.15), (Some((3.0, 4.0)), Some(240), None, 0.03)] {
-        let guess = estimate_gif(&room.tools, &info, range, GifPrefs { height, fps }, &Canceller::default(), &mut |_| {}).unwrap() as f64;
+        let guess = estimate_gif(&room.tools, &info, range, GifPrefs { height, fps, ..GifPrefs::default() }, &Canceller::default(), &mut |_| {}).unwrap() as f64;
         let made = room.gif(&source, range, height, fps);
         let off = guess / made.size as f64 - 1.0;
         eprintln!("{range:?} {height:?} {fps:?}: {:.1} kB, {:+.1}%", guess / 1000.0, off * 100.0);
         assert!(off.abs() < within, "{range:?} {height:?} {fps:?}: {guess} is far from {}", made.size);
     }
+    // fewer colours weigh less, and finer ones more
+    let sizes = [GifQuality::Low, GifQuality::Medium, GifQuality::High].map(|quality| {
+        let prefs = GifPrefs { quality, height: Some(240), fps: None };
+        let guess = estimate_gif(&room.tools, &info, Some((1.0, 6.0)), prefs, &Canceller::default(), &mut |_| {}).unwrap() as f64;
+        let made = gif(&room.tools, &GifOptions { prefs, ..animated(&source, Some((1.0, 6.0)), None, None) }, &Canceller::default(), &mut |_| {}).unwrap().size;
+        eprintln!("{quality:?}: {:.1} kB, {:+.1}%", guess / 1000.0, (guess / made as f64 - 1.0) * 100.0);
+        assert!((guess / made as f64 - 1.0).abs() < 0.15, "{quality:?}: {guess} is far from {made}");
+        made
+    });
+    assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2], "{sizes:?}");
     // more pixels than are read in one go, and half of it stands still: with many keyframes to begin at, and with hardly any
     for gop in ["60", "500"] {
         let still = "testsrc2=s=1280x720:r=60:d=12,loop=loop=360:size=1:start=0";
@@ -801,12 +811,14 @@ fn weighs_real_samples() {
         let mut parts = sample.split('|');
         let source = PathBuf::from(parts.next().unwrap());
         let range = parts.next().zip(parts.next()).map(|(from, to)| (from.parse().unwrap(), to.parse().unwrap()));
-        let (info, began) = (room.probe(&source), Instant::now());
-        let guess = estimate_gif(&room.tools, &info, range, GifPrefs::default(), &Canceller::default(), &mut |_| {}).unwrap();
-        let (guessed, began) = (began.elapsed(), Instant::now());
-        let options = GifOptions { target: room.folder.join("sample.gif"), ..animated(&source, range, None, None) };
-        let made = gif(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
-        eprintln!("{} {range:?}: {:.1} MB guessed in {guessed:.1?}, {:.1} MB made in {:.1?}, {:+.1}%", source.file_name().unwrap().to_string_lossy(), guess as f64 / 1e6, made.size as f64 / 1e6, began.elapsed(), (guess as f64 / made.size as f64 - 1.0) * 100.0);
+        for quality in [GifQuality::Low, GifQuality::Medium, GifQuality::High] {
+            let (info, prefs, began) = (room.probe(&source), GifPrefs { quality, ..GifPrefs::default() }, Instant::now());
+            let guess = estimate_gif(&room.tools, &info, range, prefs, &Canceller::default(), &mut |_| {}).unwrap();
+            let (guessed, began) = (began.elapsed(), Instant::now());
+            let options = GifOptions { prefs, target: room.folder.join("sample.gif"), ..animated(&source, range, None, None) };
+            let made = gif(&room.tools, &options, &Canceller::default(), &mut |_| {}).unwrap();
+            eprintln!("{} {range:?} {quality:?}: {:.1} MB guessed in {guessed:.1?}, {:.1} MB made in {:.1?}, {:+.1}%", source.file_name().unwrap().to_string_lossy(), guess as f64 / 1e6, made.size as f64 / 1e6, began.elapsed(), (guess as f64 / made.size as f64 - 1.0) * 100.0);
+        }
     }
 }
 

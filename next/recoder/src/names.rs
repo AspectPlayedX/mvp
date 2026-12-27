@@ -35,11 +35,12 @@ fn units(c: char) -> usize {
 const AUDIO_SUFFIXES: [&str; 7] = [".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".mka"];
 
 /// A valid file name from what someone typed. The name is theirs, dots and all; the extension (with its dot) is ours.
-/// A video or audio extension they typed themselves gives way to it.
+/// One of a video, a GIF or a sound that they typed themselves gives way to it. Without one of ours, as
+/// a folder is, all of it is the name.
 pub fn file_name(typed: &str, extension: &str) -> String {
     let typed = typed.trim_end_matches([' ', '.']);
     let theirs = ext_of(Path::new(typed));
-    let known = is_video_path(Path::new(typed)) || AUDIO_SUFFIXES.contains(&theirs.as_str());
+    let known = !extension.is_empty() && (is_video_path(Path::new(typed)) || theirs == ".gif" || AUDIO_SUFFIXES.contains(&theirs.as_str()));
     let name = if known { &typed[..typed.len() - theirs.len()] } else { typed };
     format!("{}{extension}", tidy(name))
 }
@@ -336,6 +337,8 @@ pub(crate) mod tests {
             assert_eq!(file_name(typed, ".mp4"), name, "{typed:?}");
         }
         assert_eq!(file_name("talk.mp3", ".m4a"), "talk.m4a");
+        assert_eq!([file_name("ace.gif", ".gif"), file_name("ace.GIF", ".mp4")], ["ace.gif", "ace.mp4"]);
+        assert_eq!([file_name("Cats.gif", ""), file_name("Old.mp4", "")], ["Cats.gif", "Old.mp4"]);
     }
 
     #[test]

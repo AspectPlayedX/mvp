@@ -39,7 +39,7 @@ mod vertical;
 mod volume;
 
 pub use blur::{blur, texture, BlurAction, BlurForm, Render};
-pub use gif::{gif, gif_prefs, GifAction, GifForm};
+pub use gif::gif_prefs;
 use gif::{gif_outcome, gif_rows};
 pub use look::{look, LookForm};
 pub use merge::{merge, MergeAction, MergeForm, Piece};
@@ -309,6 +309,10 @@ fn page_with<S>(
 ) -> Option<Pressed> {
     let id = Id::unique(("dialog", title));
     let up_for = up_for(ui.ctx(), id);
+    // the very first time egui only draws it to see how large it gets: nobody sees that
+    let sizing = ui.is_sizing_pass();
+    let unseen = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id.with("unseen"), false), sizing));
+    let opening = up_for.is_none() || unseen;
     if up_for.is_none() {
         // what was in use behind it must not hear keys meant for the dialog
         ui.memory_mut(|m| m.focused().into_iter().for_each(|old| m.surrender_focus(old)));
@@ -359,7 +363,7 @@ fn page_with<S>(
                 pressed = foot.aside.show(ui, id, rect);
                 hidden = !ui.clip_rect().contains_rect(rect);
             }
-            keep_in_view(ui, id, most, beside);
+            keep_in_view(ui, id, most, beside, opening);
             (foot, beside, pressed, hidden)
         });
         let (foot, beside, mut pressed, hidden) = shown.inner;
@@ -463,21 +467,22 @@ fn up_for(ctx: &Context, id: Id) -> Option<f64> {
 }
 
 /// Everything in the rows can be got at without a mouse: they follow Tab, and turn over with Page Up and Page Down.
-fn keep_in_view(ui: &mut Ui, id: Id, page: f32, aside_is_outside: bool) {
+fn keep_in_view(ui: &mut Ui, id: Id, page: f32, aside_is_outside: bool, opening: bool) {
     let turns = input::repeated(ui.ctx(), Key::PageDown) as f32 - input::repeated(ui.ctx(), Key::PageUp) as f32;
     if turns != 0.0 {
         ui.scroll_with_delta(vec2(0.0, -turns * page));
     }
     let among = |f: Id, buttons: &[Pressed]| buttons.iter().any(|b| id.with(*b as u8) == f);
     let outside = |f: Id| f == id.with("corner") || among(f, &[Pressed::More, Pressed::Quiet, Pressed::Bright]) || aside_is_outside && among(f, &[Pressed::Aside, Pressed::Second, Pressed::Third]);
-    follow_focus(ui, id, outside);
+    follow_focus(ui, id, outside, opening);
 }
 
-/// Scrolls to what has just got the focus, unless it is `outside` of what scrolls or in another layer, as an open list is.
-fn follow_focus(ui: &mut Ui, id: Id, outside: impl Fn(Id) -> bool) {
+/// Scrolls to what has just got the focus, unless it is `outside` of what scrolls or in another layer, as an open list is. A dialog
+/// that is `opening` begins at its top, wherever the cursor is.
+fn follow_focus(ui: &mut Ui, id: Id, outside: impl Fn(Id) -> bool, opening: bool) {
     let focused = ui.memory(|m| m.focused());
     let before = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(id.with("focused"), None), focused));
-    let Some(new) = focused.filter(|f| focused != before && !outside(*f)) else { return };
+    let Some(new) = focused.filter(|f| focused != before && !opening && !outside(*f)) else { return };
     // asking for its response instead would take the focus away again when a click elsewhere has just given it
     let Some(control) = ui.ctx().viewport(|v| v.this_pass.widgets.get(new).copied()) else { return };
     if control.layer_id != ui.layer_id() {
@@ -585,7 +590,7 @@ fn pick(ui: &mut Ui, name: &str, shown: &str, detail: &str, add: impl FnOnce(&mu
     let mut picked = false;
     let combo = theme::combo(ui, name, shown, detail, |ui| {
         picked = add(ui);
-        follow_focus(ui, ui.scope_id(), |_| false);
+        follow_focus(ui, ui.scope_id(), |_| false, false);
         if picked {
             ui.close();
         }
@@ -661,31 +666,24 @@ fn kind(ext: &str) -> String {
     ext.trim_start_matches('.').to_uppercase()
 }
 
-/// `source` tells what "Same as source" comes to. `gif`: whether it is one instead, where it may be.
-fn format_combo(ui: &mut Ui, container: &mut Container, source: Option<&Path>, mut gif: Option<&mut bool>) {
+/// `source` tells what "Same as source" comes to.
+fn format_combo(ui: &mut Ui, container: &mut Container, source: Option<&Path>) {
     let text = |c: Container| match c {
         Container::Same => ("Same As Source", source.map(|s| kind(&c.extension(s))).unwrap_or_default()),
         Container::Mp4 => ("MP4", String::new()),
         Container::Mkv => ("MKV", String::new()),
         Container::Mov => ("MOV", String::new()),
     };
-    let is_gif = gif.as_ref().is_some_and(|gif| **gif);
-    let (shown, detail) = if is_gif { ("GIF", String::new()) } else { text(*container) };
+    let (shown, detail) = text(*container);
     pick(ui, "Format", shown, &detail, |ui| {
-        let mut picked = None;
+        let mut picked = false;
         for c in Container::ALL {
             let (name, detail) = text(c);
-            if theme::choice(ui, name, &detail, c == *container && !is_gif) {
-                (*container, picked) = (c, Some(false));
+            if theme::choice(ui, name, &detail, c == *container) {
+                (*container, picked) = (c, true);
             }
         }
-        if gif.is_some() && theme::choice(ui, "GIF", "", is_gif) {
-            picked = Some(true);
-        }
-        if let (Some(gif), Some(picked)) = (&mut gif, picked) {
-            **gif = picked;
-        }
-        picked.is_some()
+        picked
     });
 }
 
@@ -901,18 +899,25 @@ fn clip_folder(source: &Path, settings: &Settings) -> PathBuf {
     settings.export_folder.clone().unwrap_or_else(|| source.parent().map(Path::to_path_buf).unwrap_or_default())
 }
 
+/// What is made of a clip.
+#[derive(Clone, Copy, PartialEq)]
+enum Content {
+    Video,
+    Gif,
+    /// just the sound, copied into what it fits in
+    Sound,
+}
+
 pub struct ExportForm {
     pub source: PathBuf,
-    start: f64,
-    end: f64,
+    /// only this much of it, in seconds
+    range: Option<(f64, f64)>,
     /// without the extension
     name: String,
     /// typed by hand: a click beside the dialog mustn't throw it away
     pub name_edited: bool,
-    /// just the sound, copied into what it fits in
-    audio_only: bool,
-    /// only for this one: what else is cut stays a video
-    gif: bool,
+    /// only for this one: whatever is exported next begins as a video again
+    content: Content,
     estimate: SizeEstimate<GifPrefs>,
     /// the clip takes the original's place: asked for each time, never remembered
     replace: bool,
@@ -923,9 +928,26 @@ pub struct ExportForm {
 impl ExportForm {
     pub fn new(source: PathBuf, start: f64, end: f64) -> Self {
         let name = recoder::cut_file_name(&source, start, end, "");
-        ExportForm { source, start, end, name, name_edited: false, audio_only: false, gif: false, estimate: SizeEstimate::default(), replace: false, fresh: true }
+        ExportForm { source, range: Some((start, end)), name, name_edited: false, content: Content::Video, estimate: SizeEstimate::default(), replace: false, fresh: true }
     }
 
+    /// To be a GIF: of all of the clip, or of this stretch, which can still be something else.
+    pub fn gif(source: PathBuf, range: Option<(f64, f64)>) -> Self {
+        let (start, end) = range.unwrap_or_default();
+        // where the clip was named, more may have been allowed than we do
+        let own = range.is_none().then(|| recoder::file_name(&source.file_stem().unwrap_or_default().to_string_lossy(), ""));
+        let form = ExportForm::new(source, start, end);
+        ExportForm { range, content: Content::Gif, name: own.unwrap_or(form.name), ..form }
+    }
+
+    pub fn is_gif(&self) -> bool {
+        self.content == Content::Gif
+    }
+
+    /// Whether it is about the marks, and not about the whole clip.
+    pub fn is_of_part(&self) -> bool {
+        self.range.is_some()
+    }
 
     /// Where a new file goes. The recoder won't write over what it reads, so the original's own name gets a number.
     fn target(&self, ext: &str, settings: &Settings) -> PathBuf {
@@ -954,49 +976,64 @@ pub enum ExportAction {
     /// `replace`: the clip takes the original's place, which goes to the Recycle Bin
     Export { cut: CutOptions, replace: bool },
     /// as a GIF, with what is in the settings
-    Gif { range: (f64, f64), target: PathBuf },
+    Gif { range: Option<(f64, f64)>, target: PathBuf },
 }
 
-/// `tools`: with them it can be a GIF, too.
+/// Of all of a clip there is only a GIF. `tools`: without them there is none.
 pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings: &mut Settings, tools: Option<&Tools>) -> Option<ExportAction> {
     let tools = tools.filter(|_| settings.features.has(Feature::Gif));
     let facts = known.and_then(|k| k.as_ref().ok());
     let unknown = known.is_some_and(Result::is_err).then_some(("Unknown", ""));
     let (has_video, has_audio) = (facts.is_none_or(Facts::has_video), facts.is_none_or(|f| f.audio_ext().is_some()));
-    form.audio_only = form.audio_only && has_audio || !has_video;
-    let length = form.end - form.start;
-    let times = format!("{} – {} · {}", precise_time(form.start), precise_time(form.end), length_text(length));
-    let (mut action, mut ext, mut replace, mut gif) = (None, String::new(), false, None);
-    let pressed = page(ui, "Export", Some((&times, "", T2)), |ui| {
-        row(ui, "Content", COLUMN, |ui| {
-            theme::segmented_some(ui, &mut form.audio_only, &[(false, "Video", has_video), (true, "Audio Only", has_audio)]);
-        });
+    let whole = form.range.is_none();
+    let mut content = match form.content {
+        _ if whole => Content::Gif,
+        _ if !has_video => Content::Sound,
+        Content::Sound if !has_audio => Content::Video,
+        Content::Gif if tools.is_none() => Content::Video,
+        content => content,
+    };
+    let (start, end) = form.range.unwrap_or_default();
+    let length = end - start;
+    let times = format!("{} – {} · {}", precise_time(start), precise_time(end), length_text(length));
+    let (name, after) = (file_name(&form.source), facts.map(Facts::size_and_length).unwrap_or_default());
+    let (title, second) = if whole { ("Export As GIF", (&*name, &*after, T2)) } else { ("Export", (&*times, "", T2)) };
+    let (mut action, mut ext, mut replace) = (None, String::new(), false);
+    let pressed = page(ui, title, Some(second), |ui| {
+        if !whole {
+            row(ui, "Content", COLUMN, |ui| {
+                let all = [(Content::Video, "Video", has_video), (Content::Gif, "GIF", has_video), (Content::Sound, "Audio Only", has_audio)];
+                let there: Vec<_> = all.into_iter().filter(|(content, ..)| *content != Content::Gif || tools.is_some()).collect();
+                if theme::segmented_some(ui, &mut content, &there) {
+                    form.content = content;
+                }
+            });
+        }
         let sound = facts.and_then(Facts::audio_ext);
-        row(ui, "Format", COLUMN, |ui| {
-            if form.audio_only {
-                fact(ui, sound.map(kind).as_deref().map(|k| (k, "")).or(unknown));
-            } else {
-                format_combo(ui, &mut settings.container, Some(&form.source), tools.map(|_| &mut form.gif));
-            }
-        });
-        gif = tools.filter(|_| form.gif && !form.audio_only);
         // empty while it isn't known, which only the sound's can be
-        ext = match gif {
-            Some(_) => ".gif".into(),
-            None if form.audio_only => sound.unwrap_or_default().into(),
-            None => settings.container.extension(&form.source),
+        ext = match content {
+            Content::Video => settings.container.extension(&form.source),
+            Content::Gif => ".gif".into(),
+            Content::Sound => sound.unwrap_or_default().into(),
         };
-        if gif.is_some() {
+        if content == Content::Gif {
             gif_rows(ui, facts.and_then(|f| f.info.video.as_ref()), settings);
         } else {
             form.estimate.stop();
+            row(ui, "Format", COLUMN, |ui| match content {
+                Content::Sound => fact(ui, sound.map(kind).as_deref().map(|k| (k, "")).or(unknown)),
+                _ => {
+                    format_combo(ui, &mut settings.container, Some(&form.source));
+                    ext = settings.container.extension(&form.source);
+                }
+            });
             row(ui, "Tracks", COLUMN, |ui| {
-                let text = facts.map(|f| tracks_text(&f.info.tracks(), &ext, form.audio_only));
+                let text = facts.map(|f| tracks_text(&f.info.tracks(), &ext, content == Content::Sound));
                 fact(ui, text.as_ref().map(|(kept, left_out)| (kept.as_str(), *left_out)).or(unknown));
             });
         }
         // the clip takes over the original's folder and name then
-        let can_replace = !form.audio_only && gif.is_none();
+        let can_replace = content == Content::Video;
         replace = form.replace && can_replace;
         when(ui, !replace, |ui| {
             row(ui, "Folder", COLUMN, |ui| {
@@ -1017,28 +1054,31 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
         let mut never = false;
         let on = if exact_possible { &mut settings.exact_cut } else { &mut never };
         // a GIF always does, and has a row more above
-        if gif.is_none() {
-            check_row(ui, "Start", exact_possible && !form.audio_only, on, "Exact Frame");
+        if content != Content::Gif {
+            check_row(ui, "Start", exact_possible && content == Content::Video, on, "Exact Frame");
         }
-        when(ui, can_replace, |ui| {
-            let mut shown = form.replace && can_replace;
-            output_row(ui, &mut shown, REPLACE);
-            if can_replace {
-                form.replace = shown;
-            }
-        });
+        if !whole {
+            when(ui, can_replace, |ui| {
+                let mut shown = form.replace && can_replace;
+                output_row(ui, &mut shown, REPLACE);
+                if can_replace {
+                    form.replace = shown;
+                }
+            });
+        }
         replace = form.replace && can_replace;
 
         let unread = known.and_then(|k| k.as_ref().err()).map(|reason| unreadable(reason));
-        let problem = unread.or(name_problem(&form.name).filter(|_| !replace));
-        let outcome = match (problem, gif) {
+        let lacks = facts.filter(|_| whole).and_then(|f| if !has_video { Some(("No Picture", "")) } else { (f.length() <= 0.0).then_some((NO_LENGTH, "")) });
+        let problem = unread.or(lacks).or(name_problem(&form.name).filter(|_| !replace));
+        let outcome = match (problem, content) {
             (Some((says, detail)), _) => Outcome::error(says, detail),
-            (None, Some(tools)) => gif_outcome(ui.ctx(), &mut form.estimate, &form.source, Some((form.start, form.end)), facts, settings, tools),
-            (None, None) => {
-                let how = if settings.exact_cut && exact_possible && !form.audio_only { "Exact Start, Rest Lossless" } else { "Lossless" };
-                let whole = facts.map(|f| &f.info).filter(|info| info.duration > 0.0 && !form.audio_only);
-                let size = whole.map(|info| info.size as f64 * (length / info.duration).min(1.0));
-                let outcome = match (size, facts.is_some() || form.audio_only) {
+            (None, Content::Gif) => tools.map_or(Outcome::UNKNOWN, |tools| gif_outcome(ui.ctx(), &mut form.estimate, &form.source, form.range, facts, settings, tools)),
+            (None, _) => {
+                let how = if settings.exact_cut && exact_possible && content == Content::Video { "Exact Start, Rest Lossless" } else { "Lossless" };
+                let info = facts.map(|f| &f.info).filter(|info| info.duration > 0.0 && content == Content::Video);
+                let size = info.map(|info| info.size as f64 * (length / info.duration).min(1.0));
+                let outcome = match (size, facts.is_some() || content == Content::Sound) {
                     (Some(size), _) => Outcome::new(format!("~{}", recoder::human_size(size as u64)), how),
                     (None, true) => Outcome::new(length_text(length), how),
                     (None, false) => Outcome { says: None, ..Outcome::new("", how) },
@@ -1050,14 +1090,14 @@ pub fn export_options(ui: &mut Ui, form: &mut ExportForm, known: Known, settings
         Foot { enabled: possible, destructive: replace, ..Foot::new("Export", outcome) }
     });
     match pressed {
-        Some(Pressed::Bright) if gif.is_some() => Some(ExportAction::Gif { range: (form.start, form.end), target: form.target(&ext, settings) }),
+        Some(Pressed::Bright) if content == Content::Gif => Some(ExportAction::Gif { range: form.range, target: form.target(&ext, settings) }),
         Some(Pressed::Bright) => {
             let target = if replace {
-                form.source.with_file_name(recoder::cut_file_name(&form.source, form.start, form.end, &ext))
+                form.source.with_file_name(recoder::cut_file_name(&form.source, start, end, &ext))
             } else {
                 form.target(&ext, settings)
             };
-            let cut = CutOptions { audio_only: form.audio_only, ..cut_to(target, &form.source, form.start, form.end, settings) };
+            let cut = CutOptions { audio_only: content == Content::Sound, ..cut_to(target, &form.source, start, end, settings) };
             Some(ExportAction::Export { cut, replace })
         }
         Some(_) => Some(ExportAction::Cancel),
@@ -1092,6 +1132,10 @@ fn name_field(ui: &mut Ui, name: &mut String, ext: &str, fresh: &mut bool) -> bo
     if *fresh && !ui.is_sizing_pass() {
         *fresh = false;
         select_all(ui.ctx(), id, name);
+    }
+    if field.changed() {
+        // egui leaves a field alone that is out of sight
+        ui.scroll_to_rect(field.rect.expand(RING), None);
     }
     field.changed()
 }
@@ -2169,7 +2213,7 @@ pub fn settings(ui: &mut Ui, s: &mut Settings, ffmpeg_missing: bool, plain: bool
 
         ui.add_space(between);
         ticks(ui, "Clip Start", [Some((&mut s.exact_cut, "Exact Frame")), None]);
-        row(ui, "Clip Format", COLUMN, |ui| format_combo(ui, &mut s.container, None, None));
+        row(ui, "Clip Format", COLUMN, |ui| format_combo(ui, &mut s.container, None));
         row(ui, "Clip Folder", COLUMN, |ui| {
             let folder = s.export_folder.as_ref().map_or("Same As Source".into(), |f| f.to_string_lossy());
             match folder_field(ui, "Clip Folder", &folder, s.export_folder.is_some()) {
@@ -2673,6 +2717,10 @@ mod tests {
 
         let (mut s, mut form) = (settings(), ExportForm::new(source(), 3601.18, 3617.18));
         look("Export", Room::new(window, Width::Usual, |ui| drop(export_options(ui, &mut form, known, &mut s, Some(&tools)))));
+        for range in [None, Some((3601.18, 3617.18))] {
+            let (mut s, mut form) = (settings(), ExportForm::gif(source(), range));
+            look(if range.is_some() { "Export" } else { "Export As GIF" }, Room::new(window, Width::Usual, |ui| drop(export_options(ui, &mut form, known, &mut s, Some(&tools)))));
+        }
         let (mut s, mut form) = (settings(), AfterExport::new(source(), source(), "12.4 MB".into(), &settings()));
         (form.recycle, form.recode) = (true, true);
         look("Finish Clip", Room::new(window, Width::Usual, |ui| drop(after_export(ui, &mut form, &mut s, Some(&encoders)))));
@@ -2707,10 +2755,6 @@ mod tests {
         for part in [None, part()] {
             let (mut s, mut form) = (settings(), VerticalForm::new(source(), 1.0).knowing(known).of(part));
             look("Vertical Crop", Room::new(window, form.width(), |ui| drop(vertical(ui, &mut form, known, &mut s, Some(&encoders), &mut Cinema::default()))));
-        }
-        for part in [None, part()] {
-            let (mut s, mut form) = (settings(), GifForm::new(source()).of(part));
-            look("Export As GIF", Room::new(window, Width::Usual, |ui| _ = gif(ui, &mut form, known, &mut s, &tools)));
         }
         let (mut form, mut chosen) = (LookForm::new(source(), 1.0, String::new()), crate::subtitles::Look { plate: true, ..Default::default() });
         look("Visual Options", Room::new(window, Width::Broad, |ui| _ = super::look(ui, &mut form, &mut chosen, &mut Cinema::default(), window)));
@@ -2901,7 +2945,7 @@ mod tests {
         each(HIGH, None, |dialog, room| {
             let focused = room.focused().map(|n| n.name);
             let field = match dialog {
-                "Export" | "Rename" => Some("File Name"),
+                "Export" | "Export As GIF" | "Rename" => Some("File Name"),
                 "New Folder" => Some("Name"),
                 _ => None,
             };
@@ -3141,8 +3185,10 @@ mod tests {
             };
             let settings = || Settings { fit_height: Some(1000), ..Settings::default() };
             let (encoders, tools) = (all_encoders(), no_tools());
-            let (mut s, mut form) = (settings(), ExportForm::new(source.clone(), 1.0, 3.0));
-            compare(Room::new(window, Width::Usual, |ui| drop(export_options(ui, &mut form, known.get(), &mut s, Some(&tools)))));
+            for (range, gif) in [(None, true), (Some((1.0, 3.0)), true), (Some((1.0, 3.0)), false)] {
+                let (mut s, mut form) = (settings(), if gif { ExportForm::gif(source.clone(), range) } else { ExportForm::new(source.clone(), 1.0, 3.0) });
+                compare(Room::new(window, Width::Usual, |ui| drop(export_options(ui, &mut form, known.get(), &mut s, Some(&tools)))));
+            }
             let (mut s, mut form) = (settings(), RecodeForm::new(source.clone()));
             compare(Room::new(window, Width::Usual, |ui| drop(recode(ui, &mut form, known.get(), &mut s, Some(&encoders), &tools))));
             let (mut s, mut form) = (settings(), FitForm::new(source.clone(), None));
@@ -3152,8 +3198,6 @@ mod tests {
             compare(Room::new(window, Width::Usual, |ui| drop(share(ui, &mut form, known.get(), &mut s))));
             let (mut s, mut form) = (settings(), UpscaleForm::new(source.clone()));
             compare(Room::new(window, Width::Usual, |ui| drop(upscale(ui, &mut form, known.get(), &mut s, Some(&encoders)))));
-            let (mut s, mut form) = (settings(), GifForm::new(source.clone()));
-            compare(Room::new(window, Width::Usual, |ui| _ = gif(ui, &mut form, known.get(), &mut s, &tools)));
             let mut s = settings();
             let mut form = BlurForm::new(source.clone(), 1.0, None, Presets::default(), &mut s);
             compare(Room::new(window, Width::Broad, |ui| drop(blur(ui, &mut form, known.get(), &mut s, Some(&encoders), None, None))));
@@ -3457,8 +3501,8 @@ mod tests {
         ] {
             // what was picked for a larger clip counts as Auto here
             let saved = Settings { gif_height: (listed[0] < 5).then_some(1080), gif_fps: (listed[1] < 5).then_some(30), ..Settings::default() };
-            let (mut s, mut form) = (saved.clone(), GifForm::new(native_path("C:\\v\\a.mp4")));
-            let mut room = Room::new(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, Some(&facts), &mut s, &tools));
+            let (mut s, mut form) = (saved.clone(), ExportForm::gif(native_path("C:\\v\\a.mp4"), None));
+            let mut room = Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&facts), &mut s, Some(&tools))));
             for ((row, all), (auto, count)) in [("Resolution", heights), ("Frame Rate", rates)].into_iter().zip(auto.into_iter().zip(listed)) {
                 room.click(&format!("{row}: Auto, {auto}"));
                 let there: Vec<&str> = all.into_iter().filter(|name| room.has(name)).collect();
@@ -3470,10 +3514,13 @@ mod tests {
             drop(room);
             assert!(s == saved);
         }
-        let (mut s, mut form, known) = (Settings::default(), GifForm::new(native_path("C:\\v\\a.mp4")).of(part(1.0, 3.0)), Cell::new(None));
-        assert_eq!((form.target().extension().unwrap().to_str(), form.range()), (Some("gif"), Some((1.0, 3.0))));
-        let asked = Cell::new(false);
-        let mut room = Room::new(HIGH, Width::Usual, |ui| asked.set(matches!(gif(ui, &mut form, known.get(), &mut s, &tools), Some(GifAction::Export)) || asked.get()));
+        let (mut s, mut form, known) = (Settings::default(), ExportForm::gif(native_path("C:\\v\\a.mp4"), None), Cell::new(None));
+        let asked = RefCell::new(None);
+        let mut room = Room::new(HIGH, Width::Usual, |ui| {
+            if let Some(action) = export_options(ui, &mut form, known.get(), &mut s, Some(&tools)) {
+                *asked.borrow_mut() = Some(action);
+            }
+        });
         // before anything is known about the clip there is everything
         room.click("Resolution: Auto");
         room.click("720p");
@@ -3481,17 +3528,23 @@ mod tests {
         room.wait(0.2);
         room.click("Frame Rate: Auto, 20 FPS");
         room.click("10 FPS");
-        assert!(room.has("Resolution: 720p") && room.has("Frame Rate: 10 FPS") && room.has("Selection 0:01.000 – 0:03.000 · 2.0 s"), "{:?}", room.nodes);
+        assert!(room.find("Medium").on, "what suits most clips");
+        room.click("High");
+        assert!(room.has("Resolution: 720p") && room.has("Frame Rate: 10 FPS") && room.find("High").on, "{:?}", room.nodes);
         room.ctx.memory_mut(|m| m.focused().into_iter().for_each(|f| m.surrender_focus(f)));
         room.press(Key::Enter);
-        assert!(asked.get(), "it costs nobody anything");
+        assert!(matches!(asked.take(), Some(ExportAction::Gif { range: None, target }) if target == native_path("C:\\v\\a.gif")), "it costs nobody anything");
         drop(room);
-        assert_eq!((s.gif_height, s.gif_fps), (Some(720), Some(10)));
-        for (facts, says) in [(recording(|i| i.duration = 0.0), "Length Unknown"), (recording(|i| i.video = None), "No Picture")] {
-            let mut form = GifForm::new(native_path("C:\\v\\a.b.mp4"));
-            assert_eq!(form.target(), native_path("C:\\v\\a.b.gif"));
-            assert_eq!(promise(&Room::new(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, Some(&facts), &mut s, &tools)), &["Export"]), (says.into(), "no"));
-        }
+        assert_eq!(gif_prefs(&s), GifPrefs { quality: recoder::GifQuality::High, height: Some(720), fps: Some(10) });
+        let mut form = ExportForm::gif(native_path("C:\\v\\a.mp4"), None);
+        let endless = recording(|i| i.duration = 0.0);
+        assert_eq!(promise(&Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&endless), &mut s, Some(&tools)))), &["Export"]), ("Length Unknown".into(), "no"));
+        let sound = recording(|i| i.video = None);
+        assert_eq!(promise(&Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&sound), &mut s, Some(&tools)))), &["Export"]), ("No Picture".into(), "no"));
+        // of a stretch of that there is the sound, whatever was asked for
+        let mut form = ExportForm::gif(native_path("C:\\v\\a.mp4"), Some((1.0, 3.0)));
+        let room = Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&sound), &mut s, Some(&tools))));
+        assert!(room.find("Audio Only").on && !room.find("GIF").usable && !room.has("Resolution: 720p"), "{:?}", room.nodes);
     }
 
     #[test]
@@ -3506,31 +3559,69 @@ mod tests {
         });
         let foot = room.find("Export").rect;
         room.write("ace");
-        room.click("Format: MKV");
+        assert!(room.has("Format: MKV") && !room.has("Quality") && !room.has("Resolution: Auto, 480p"));
         room.click("GIF");
         room.wait(0.2);
-        assert!(room.has("Format: GIF") && room.has("Resolution: Auto, 480p") && room.has("Frame Rate: Auto, 20 FPS") && !room.has("Exact Frame"), "{:?}", room.nodes);
+        assert!(["Low", "Medium", "High"].iter().all(|quality| room.has(quality)) && room.has("Resolution: Auto, 480p") && room.has("Frame Rate: Auto, 20 FPS"), "{:?}", room.nodes);
+        assert!(!room.has("Format: MKV") && !room.has("Exact Frame"));
         assert!(!room.find("Replace Original").usable && room.find("Export").rect == foot, "it isn't a video, and nothing jumps");
         room.click("Export");
         let answer = asked.borrow_mut().take();
-        assert!(matches!(&answer, Some(ExportAction::Gif { range: (1.0, 3.0), target }) if *target == native_path("C:\\v\\ace.gif")));
+        assert!(matches!(&answer, Some(ExportAction::Gif { range: Some((1.0, 3.0)), target }) if *target == native_path("C:\\v\\ace.gif")));
         // the sound alone is no GIF, and a video is one again
         room.click("Audio Only");
         assert!(!room.has("Resolution: Auto, 480p"));
         room.click("Video");
-        room.click("Format: GIF");
-        room.click("MP4");
         room.wait(0.2);
-        assert!(room.has("Format: MP4") && room.has("Exact Frame") && room.find("Replace Original").usable);
-        drop(room);
-        assert!(s.container == Container::Mp4 && !form.gif, "only what other clips are cut into is kept");
-        // without the tool, or ffmpeg, there are only videos
+        assert!(room.has("Format: MKV") && room.has("Exact Frame") && room.find("Replace Original").usable);
+        // without the tool, or ffmpeg, there is none, even where it is asked for
         let without = Settings { features: Features::parse("gif"), ..Settings::default() };
         for (mut s, tools) in [(without, Some(&tools)), (Settings::default(), None)] {
-            let mut form = ExportForm::new(source(), 1.0, 3.0);
-            let mut room = Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&known), &mut s, tools)));
-            room.click("Format: Same As Source, MP4");
-            assert!(room.has("MOV") && !room.has("GIF"));
+            let mut form = ExportForm::gif(source(), Some((1.0, 3.0)));
+            let room = Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&known), &mut s, tools)));
+            assert!(room.has("Format: Same As Source, MP4") && room.find("Video").on && !room.has("GIF"));
+        }
+    }
+
+    #[test]
+    fn all_of_a_clip_can_only_be_a_gif() {
+        let (tools, known) = (no_tools(), recording(|_| {}));
+        for (name, field) in [("a.b.mp4", "a.b"), ("ace.gif", "ace"), ("Screen 12:30.mp4", "Screen 12-30")] {
+            let form = ExportForm::gif(PathBuf::from(name), None);
+            assert_eq!((form.name.as_str(), name_problem(&form.name)), (field, None));
+        }
+        let (mut s, mut form) = (Settings::default(), ExportForm::gif(native_path("C:\\v\\a.mp4"), None));
+        let room = Room::new(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, Some(&known), &mut s, Some(&tools))));
+        assert!(room.has("Export As GIF") && room.has("a.mp4 · 141.1 MB · 24.0 s"), "{:?}", room.nodes);
+        assert!(["Video", "Audio Only", "Replace Original", "Exact Frame"].iter().all(|other| !room.has(other)) && room.has("Quality"));
+    }
+
+    #[test]
+    fn a_low_window_shows_the_first_rows_and_then_what_is_typed() {
+        let (tools, known, up) = (no_tools(), recording(|_| {}), Cell::new(true));
+        let fresh = || ExportForm::gif(native_path("C:\\v\\a.mp4"), Some((1.0, 3.0)));
+        let (mut s, form) = (Settings::default(), RefCell::new(fresh()));
+        let mut room = Room::new(vec2(640.0, 360.0), Width::Usual, |ui| {
+            if up.get() {
+                drop(export_options(ui, &mut form.borrow_mut(), Some(&known), &mut s, Some(&tools)));
+            }
+        });
+        let seen = |room: &Room, name: &str| {
+            let at = room.find(name).rect;
+            at.top() >= room.sheet.top() + 84.0 && at.bottom() <= room.find("Cancel").rect.top()
+        };
+        // egui knows how large it gets from the second time on
+        for time in ["first", "second", "third"] {
+            assert!(seen(&room, "Video") && seen(&room, "Medium") && !seen(&room, "File Name"), "the {time} time");
+            assert_eq!(room.focused().unwrap().name, "File Name");
+            room.write("ace");
+            room.wait(0.2);
+            assert!(seen(&room, "File Name") && form.borrow().name == "ace", "the {time} time");
+            up.set(false);
+            room.wait(0.2);
+            *form.borrow_mut() = fresh();
+            up.set(true);
+            room.wait(0.5);
         }
     }
 
@@ -3570,8 +3661,8 @@ mod tests {
         let file = folder.0.join("film.mp4");
         film(&tools, &file);
         let known = Some(Facts::read(&tools, &file, &Canceller::default()));
-        let (mut s, mut form) = (Settings::default(), GifForm::new(file.clone()));
-        let mut room = Room::open(HIGH, Width::Usual, |ui| _ = gif(ui, &mut form, known.as_ref(), &mut s, &tools));
+        let (mut s, mut form) = (Settings::default(), ExportForm::gif(file.clone(), None));
+        let mut room = Room::open(HIGH, Width::Usual, |ui| drop(export_options(ui, &mut form, known.as_ref(), &mut s, Some(&tools))));
         let said = |room: &Room, shape: &str| {
             let line = room.nodes.iter().find(|n| n.role == Role::Label && n.name.ends_with(shape)).unwrap_or_else(|| panic!("no {shape} in {:?}", room.nodes));
             line.name.strip_suffix(shape).unwrap().trim_end_matches(", ").to_owned()

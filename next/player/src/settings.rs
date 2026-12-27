@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use recoder::{CodecKey, Container, Scaler, GIF_FPS, GIF_HEIGHTS};
+use recoder::{CodecKey, Container, GifQuality, Scaler, GIF_FPS, GIF_HEIGHTS};
 
 use crate::features::Features;
 use crate::folder::Sort;
@@ -65,6 +65,7 @@ pub struct Settings {
     pub upscale_codec: CodecKey,
     pub upscale_gpu: bool,
 
+    pub gif_quality: GifQuality,
     /// one of `GIF_HEIGHTS` and one of `GIF_FPS`; None for what suits most clips
     pub gif_height: Option<u32>,
     pub gif_fps: Option<u32>,
@@ -153,6 +154,7 @@ impl Default for Settings {
             upscale_lines: 2160,
             upscale_codec: CodecKey::H264,
             upscale_gpu: true,
+            gif_quality: GifQuality::default(),
             gif_height: None,
             gif_fps: None,
             blur_preset: String::new(),
@@ -195,6 +197,7 @@ const CODEC_KEYS: [(&str, CodecKey); 4] = [("h265", CodecKey::H265), ("h264", Co
 const CONTAINER_KEYS: [(&str, Container); 4] =
     [("same", Container::Same), ("mp4", Container::Mp4), ("mkv", Container::Mkv), ("mov", Container::Mov)];
 
+const GIF_QUALITY_KEYS: [(&str, GifQuality); 3] = [("low", GifQuality::Low), ("medium", GifQuality::Medium), ("high", GifQuality::High)];
 const SORT_KEYS: [(&str, Sort); 4] = [("date", Sort::Date), ("name", Sort::Name), ("size", Sort::Size), ("length", Sort::Length)];
 
 fn scaler(name: &str) -> Option<Scaler> {
@@ -252,6 +255,7 @@ impl Settings {
                     s.upscale_codec = by_name(&CODEC_KEYS, value).filter(|c| matches!(c, CodecKey::H264 | CodecKey::H265)).unwrap_or(s.upscale_codec);
                 }
                 "upscale_gpu" => s.upscale_gpu = flag(s.upscale_gpu),
+                "gif_quality" => s.gif_quality = by_name(&GIF_QUALITY_KEYS, value).unwrap_or(s.gif_quality),
                 "gif_height" => s.gif_height = value.parse().ok().filter(|n| GIF_HEIGHTS.contains(n)),
                 "gif_fps" => s.gif_fps = value.parse().ok().filter(|n| GIF_FPS.contains(n)),
                 "blur_preset" => s.blur_preset = value.into(),
@@ -325,6 +329,7 @@ impl Settings {
             format!("upscale_lines={}", self.upscale_lines),
             format!("upscale_codec={}", name_of(&CODEC_KEYS, self.upscale_codec)),
             format!("upscale_gpu={}", self.upscale_gpu),
+            format!("gif_quality={}", name_of(&GIF_QUALITY_KEYS, self.gif_quality)),
             format!("gif_height={}", number(self.gif_height)),
             format!("gif_fps={}", number(self.gif_fps)),
             format!("blur_preset={}", self.blur_preset),
@@ -706,6 +711,7 @@ mod tests {
             upscale_lines: 4320,
             upscale_codec: CodecKey::H265,
             upscale_gpu: false,
+            gif_quality: GifQuality::High,
             gif_height: Some(360),
             gif_fps: Some(15),
             blur_preset: "Jörg = 60 FPS".into(),
@@ -723,7 +729,7 @@ mod tests {
     fn nonsense_is_left_at_its_default() {
         let odd = "codec=nope\nquality=250\nhardware=maybe\ncontainer=\n\nexport_folder=\"\"\nexact_cut\nfit_height=721\nfit_fps=999\nfit_fast=1\nseparate_tracks=both\n\
             share_host=litterbox:9y\nshare_fit_first=\nvolume=NaN\nhear_all=?\nglass= \ntransparency=NaN\nmenu_size=big\nmenu_follows=1\nmenu_icons=none\nstart_size=small\nlarge_latest=\nfolder_size=?\nfolder_color=grey\nambient=0\nmovable_dialogs=no\nrecent=ja\nbrowsing=1\ndirectory=\nsort=best\nsort_back=1\nshow_hidden=\nspectrograph=2\nloop=on\n\
-            upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\ngif_height=481\ngif_fps=fast\nblur_tied=?\nblur_card=one\nsub_size=big\nsub_color=#12\n";
+            upscale_filter=best\nupscale_lines=1081\nupscale_codec=av1\nupscale_gpu=1\ngif_quality=best\ngif_height=481\ngif_fps=fast\nblur_tied=?\nblur_card=one\nsub_size=big\nsub_color=#12\n";
         assert!(Settings::parse(odd) == Settings::default());
         let s = Settings::parse("glass = False\nloop=TRUE\n");
         assert!(!s.glass && s.loop_playback);

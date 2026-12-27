@@ -1,10 +1,12 @@
 //! A clip as a GIF: it plays wherever a picture is shown, over and over, without sound.
 //!
-//! It has 256 colours for all of its frames, so those are chosen first, in a pass of its own. Within one graph ffmpeg would
+//! It has no more than 256 colours for all of its frames, so those are chosen first, in a pass of its own. Within one graph ffmpeg would
 //! keep every frame in memory until it has seen the last one.
 //!
 //! Measured on recordings and films at 480p: ordered dithering of this strength comes out a fifth to three fifths smaller
-//! than ffmpeg's usual one, shows no bands, and doesn't shimmer. New colours for every frame can take three times as much.
+//! than ffmpeg's usual one, shows next to no bands, and doesn't shimmer. The usual one is some 2 dB closer to the clip. With 64
+//! colours it takes 0.55 to 0.66 times as much, and some of the clip's colours are lost. New ones for every frame can take three
+//! times as much.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -31,14 +33,44 @@ const USUAL: (u32, f64) = (480, 20.0);
 const COLOURED: usize = 48;
 /// From so many seconds on, the keyframes alone will do for that if there are half as many, which spares decoding all of it.
 const LONG: f64 = 30.0;
-const USE: &str = "paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle";
 /// How much of the work choosing the colours is: all of the clip is decoded for it, or only the keyframes.
 const FIRST_PASS: f64 = 0.25;
 const BY_KEYFRAMES: f64 = 0.05;
 
+/// How near its colours come to the clip's, and what they may weigh.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GifQuality {
+    /// few colours
+    Low,
+    /// all that there can be, in a pattern that is the same in every frame
+    #[default]
+    Medium,
+    /// the same number, mixed as finely as it goes
+    High,
+}
+
+impl GifQuality {
+    /// How the colours are chosen: so many of them.
+    fn colours(self) -> &'static str {
+        match self {
+            GifQuality::Low => "palettegen=max_colors=64",
+            GifQuality::Medium | GifQuality::High => "palettegen",
+        }
+    }
+
+    /// How the ones in between are made of them.
+    fn mixed(self) -> &'static str {
+        match self {
+            GifQuality::Low | GifQuality::Medium => "paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle",
+            GifQuality::High => "paletteuse=dither=sierra2_4a:diff_mode=rectangle",
+        }
+    }
+}
+
 /// Choices the person can make. None, or more than the clip has, leaves it to us.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GifPrefs {
+    pub quality: GifQuality,
     pub height: Option<u32>,
     pub fps: Option<u32>,
 }
@@ -78,9 +110,9 @@ fn paced(fps: f64) -> String {
 
 /// Counts the colours and chooses the best. In steps of two, with black and white among them, because a noisy picture has so
 /// many that counting each takes several times as long, and nobody sees the difference.
-fn choose() -> String {
+fn choose(quality: GifQuality) -> String {
     let step = "'bitand(val,254)+gt(val,127)'";
-    format!("lutrgb=r={step}:g={step}:b={step},palettegen")
+    format!("lutrgb=r={step}:g={step}:b={step},{}", quality.colours())
 }
 
 /// The keyframe before each of these moments, which follow each other. None where a file can be begun anywhere, as a recording
@@ -101,6 +133,7 @@ struct Job<'a> {
     /// seconds
     length: f64,
     fps: f64,
+    quality: GifQuality,
     pictures: String,
     /// the colours, in a file
     palette: &'a Path,
@@ -128,7 +161,7 @@ impl Job<'_> {
     fn choosing(&self, quick: bool) -> Vec<OsString> {
         let mut a = self.read(quick, if quick && self.sparse { &["-skip_frame", "nokey"] } else { &[] });
         let apart = format!("select='isnan(prev_selected_t)+gte(t-prev_selected_t,{:.6})'", (self.length / COLOURED as f64).max(1.0 / self.fps));
-        a.extend(["-map", "0:V:0", "-vf", &(self.chain(apart) + "," + &choose()), "-frames:v", "1", "-update", "1"].map(OsString::from));
+        a.extend(["-map", "0:V:0", "-vf", &(self.chain(apart) + "," + &choose(self.quality)), "-frames:v", "1", "-update", "1"].map(OsString::from));
         a.push(self.palette.into());
         a
     }
@@ -136,7 +169,7 @@ impl Job<'_> {
     fn making(&self, quick: bool, target: &Path) -> Vec<OsString> {
         let mut a = self.read(quick, &[]);
         a.extend(["-i".into(), self.palette.into()]);
-        let graph = format!("[0:V:0]{}[pictures];[pictures][1:V:0]{USE}[gif]", self.chain(paced(self.fps)));
+        let graph = format!("[0:V:0]{}[pictures];[pictures][1:V:0]{}[gif]", self.chain(paced(self.fps)), self.quality.mixed());
         a.extend(["-filter_complex", &graph, "-map", "[gif]", "-c:v", "gif", "-loop", "0"].map(OsString::from));
         // or a name with "%d" in it would get a file for each frame
         a.extend(TIMED.into_iter().chain(["-f", "gif"]).chain(REPORT).map(OsString::from));
@@ -170,7 +203,8 @@ pub fn gif(tools: &Tools, options: &GifOptions, cancel: &Canceller, on_fraction:
         keys.dedup();
         keys.iter().flatten().count() >= COLOURED / 2
     };
-    let job = Job { info: &info, stretch, length, fps, pictures: pictures(Filters::needed_for(tools, video), video, (width, height)), palette: &palette, sparse };
+    let pictures = pictures(Filters::needed_for(tools, video), video, (width, height));
+    let job = Job { info: &info, stretch, length, fps, quality: options.prefs.quality, pictures, palette: &palette, sparse };
     if let Some(folder) = options.target.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(folder).map_err(|e| explain_io(&e))?;
         sweep(folder);
@@ -229,6 +263,7 @@ struct Sample<'a> {
     length: f64,
     fps: f64,
     count: usize,
+    quality: GifQuality,
     pictures: String,
     /// the same for the small copy
     copy: String,
@@ -291,13 +326,14 @@ impl Sample<'_> {
 
     /// The bytes that each of the frames takes, and each of the copy's if there is one.
     fn weigh(&self, ffmpeg: &Path, asked: &dyn Fn(bool) -> Asked, cancel: &Canceller) -> Result<[Vec<u64>; 2], String> {
+        let mixed = self.quality.mixed();
         let weigh = |quick: bool| {
             let (read, graph) = asked(quick);
             let copied = graph.contains("[copy]");
             // one frame of each run is enough to choose the colours by
             let few = if self.is_all() { String::new() } else { format!("select=not(mod(n\\,{RUN})),") };
-            let (shared, copy) = if copied { (",split[palette][same]", format!(";[copy][same]{USE}[small]")) } else { ("[palette]", String::new()) };
-            let graph = format!("{graph},setpts=N/{:.6}/TB,split[one][other];[one]{few}{}{shared};[other][palette]{USE}[gif]{copy}", self.fps, choose());
+            let (shared, copy) = if copied { (",split[palette][same]", format!(";[copy][same]{mixed}[small]")) } else { ("[palette]", String::new()) };
+            let graph = format!("{graph},setpts=N/{:.6}/TB,split[one][other];[one]{few}{}{shared};[other][palette]{mixed}[gif]{copy}", self.fps, choose(self.quality));
             let mut ask = command(ffmpeg);
             ask.args(QUIET).args(read).args(["-filter_complex", &graph, "-map", "[gif]"]).args(["-map", "[small]"].iter().filter(|_| copied));
             ask.args(["-c:v", "gif"]).args(TIMED).args(["-f", "framecrc", "-"]);
@@ -357,7 +393,7 @@ pub fn estimate_gif(tools: &Tools, info: &MediaInfo, range: Option<(f64, f64)>, 
     let ((width, height, fps), length) = (prefs.shape(video), (to - from).max(0.0));
     let filters = Filters::needed_for(tools, video);
     let [pictures, copy] = [(width, height), sized((width, height), COPY)].map(|size| pictures(filters, video, size));
-    let sample = Sample { info, from, length, fps, count: ((length * fps).round() as usize).max(1), pictures, copy };
+    let sample = Sample { info, from, length, fps, count: ((length * fps).round() as usize).max(1), quality: prefs.quality, pictures, copy };
     let most = QUICK / (f64::from(video.width) * f64::from(video.height) * video.fps.max(1.0));
     let runs = if length > SCENES && video.width * video.height <= LARGE { 2 * RUNS } else { RUNS };
     let long = (length > most || sample.count > COPIED) && !sample.is_all();
@@ -384,7 +420,7 @@ mod tests {
 
     #[test]
     fn it_is_as_large_and_as_fast_as_asked_for_but_never_more_than_the_clip() {
-        let shape = |video: Video, height, fps| GifPrefs { height, fps }.shape(&video);
+        let shape = |video: Video, height, fps| GifPrefs { height, fps, ..Default::default() }.shape(&video);
         assert_eq!(shape(video(1920, 1080, 60.0), None, None), (854, 480, 20.0));
         assert_eq!(shape(video(1080, 1920, 60.0), None, Some(30)), (480, 854, 30.0));
         assert_eq!(shape(video(1920, 1080, 60.0), Some(1080), Some(10)), (1920, 1080, 10.0));
@@ -404,12 +440,17 @@ mod tests {
     #[test]
     fn colours_are_chosen_before_the_frames_are_made() {
         let info = MediaInfo { path: "a.mp4".into(), ..MediaInfo::default() };
-        let mut job = Job { info: &info, stretch: None, length: 24.0, fps: 20.0, pictures: "scale=854:480,format=bgra".into(), palette: Path::new("p.png"), sparse: false };
+        let mut job = Job { info: &info, stretch: None, length: 24.0, fps: 20.0, quality: GifQuality::Medium, pictures: "scale=854:480,format=bgra".into(), palette: Path::new("p.png"), sparse: false };
         let first = words(job.choosing(true));
         assert!(first.contains("-hwaccel auto -i a.mp4 -map 0:V:0 -vf select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.500000)',scale=854:480,format=bgra,lutrgb=r='bitand(val,254)+gt(val,127)':g=") && first.contains(",palettegen "), "{first}");
         let second = words(job.making(true, Path::new("a.gif")));
         assert!(second.contains("-i a.mp4 -i p.png -filter_complex [0:V:0]fps=20.000000:start_time=0:round=up,scale=854:480,format=bgra[pictures];[pictures][1:V:0]paletteuse="), "{second}");
         assert!(second.contains("-loop 0") && second.ends_with("-f gif -progress pipe:1 -nostats a.gif"), "{second}");
+        // fewer of them, or as many and mixed more finely
+        for (quality, colours, mixed) in [(GifQuality::Low, ",palettegen=max_colors=64 ", "=dither=bayer:"), (GifQuality::High, ",palettegen ", "=dither=sierra2_4a:")] {
+            job.quality = quality;
+            assert!(words(job.choosing(true)).contains(colours) && words(job.making(true, Path::new("a.gif"))).contains(mixed), "{quality:?}");
+        }
         // a part, from the keyframe before it, and never more frames than it will have
         (job.stretch, job.length) = (Some(Stretch { key: 4.0, start: 5.0, end: 6.0 }), 1.0);
         let part = words(job.choosing(false));
@@ -421,7 +462,7 @@ mod tests {
     }
 
     fn sample(info: &MediaInfo, count: usize) -> Sample<'_> {
-        Sample { info, from: 2.0, length: count as f64 / 20.0, fps: 20.0, count, pictures: "large".into(), copy: "small".into() }
+        Sample { info, from: 2.0, length: count as f64 / 20.0, fps: 20.0, count, quality: GifQuality::Low, pictures: "large".into(), copy: "small".into() }
     }
 
     #[test]
