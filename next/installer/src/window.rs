@@ -13,7 +13,9 @@ use std::{fs, io, thread};
 use eframe::egui::accesskit::{Live, Role};
 use eframe::egui::{self, pos2, vec2, Color32, Context, CursorIcon, Event, FontId, Id, Key, Painter, Pos2, Rect, Response};
 use eframe::egui::{ResizeDirection, Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo};
-use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+use windows::core::HSTRING;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
 use crate::features::{Feature, Features, TOOLS};
 use crate::ground::{slope, Ground, Ready};
@@ -170,7 +172,7 @@ fn folder() -> PathBuf {
 
 /// Without a graphics driver there is no OpenGL to draw the window with. Windows can still say so.
 pub fn cannot_draw() {
-    use windows::core::{w, HSTRING};
+    use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
     let _ = unsafe { MessageBoxW(None, w!("No Graphics Driver"), &HSTRING::from(format!("{NAME} Setup")), MB_ICONWARNING) };
 }
@@ -705,7 +707,7 @@ impl Setup {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             // Windows leaves this choice to its own page
-            Does::SetAsDefault => start(Command::new("explorer").arg("ms-settings:defaultapps?registeredAppUser=mvp")),
+            Does::SetAsDefault => show_page("ms-settings:defaultapps?registeredAppUser=mvp"),
         }
     }
 
@@ -1083,6 +1085,15 @@ fn start(program: &mut Command) {
         return eprintln!("robot: would start {program:?}");
     }
     let _ = program.spawn();
+}
+
+/// A page of Windows' settings. Not by way of Explorer: for that a "=" ends the address, and it opens Documents instead.
+fn show_page(address: &str) {
+    #[cfg(feature = "robot")]
+    if !crate::robot::is_real() {
+        return eprintln!("robot: would open {address}");
+    }
+    unsafe { ShellExecuteW(None, None, &HSTRING::from(address), None, None, SW_SHOWNORMAL) };
 }
 
 #[cfg(feature = "robot")]
