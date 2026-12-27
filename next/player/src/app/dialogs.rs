@@ -339,13 +339,31 @@ impl Player {
             return;
         }
         let Some(Ok(facts)) = self.other.facts.get() else { return };
-        let heard = self.hearing.of(facts.info());
+        let (heard, file) = (self.hearing.of(facts.info()), self.other.file.clone());
+        self.tell_dialog(&file, heard);
+    }
+
+    fn tell_dialog(&mut self, about: &Path, heard: Heard) {
         match &mut self.panel {
-            Some(Panel::Fit(form, file)) if *file == self.other.file => form.hear(heard.names, heard.places),
-            Some(Panel::Share(form, file)) if *file == self.other.file => form.tracks = heard.places,
-            Some(Panel::Vertical(form, file)) if *file == self.other.file => form.tracks = heard.places,
+            Some(Panel::Fit(form, file)) if file == about => form.hear(heard.names, heard.places),
+            Some(Panel::Share(form, file)) if file == about => form.tracks = heard.places,
+            Some(Panel::Vertical(form, file)) if file == about => form.tracks = heard.places,
             _ => {}
         }
+    }
+
+    /// Other tracks of the open clip are heard than were until now, as its sound has been read: so they are by what was about to be made
+    /// of it.
+    pub(super) fn heard_changed(&mut self, file: &Path, before: &[usize]) {
+        let heard = self.heard_now();
+        if heard.places == before {
+            return;
+        }
+        let shown = if let Some(Panel::Merge(form)) = &mut self.panel { Some(form.pieces_mut()) } else { None };
+        for piece in self.pieces.iter_mut().chain(shown.into_iter().flatten()).filter(|piece| piece.source == file && piece.heard.as_deref() == Some(before)) {
+            piece.heard = Some(heard.places.clone());
+        }
+        self.tell_dialog(file, heard);
     }
 
     pub(super) fn open_share(&mut self, ctx: &Context, at: f64) {

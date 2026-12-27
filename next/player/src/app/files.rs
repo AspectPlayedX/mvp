@@ -969,6 +969,10 @@ impl Player {
             if matches!(shift, Shift::Rename | Shift::Undo) && self.start.near && self.start.cursor.as_ref() == Some(old) {
                 self.start.seek = Some(new.clone());
             }
+            // what comes out of the bin has its own name again, and is known by it
+            if shift != Shift::Restore && folder::spelled(old) != folder::spelled(new) {
+                self.hearing.gone(new);
+            }
             self.relocated(old, new);
             self.deeds.follow(old, new);
         }

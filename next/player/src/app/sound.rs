@@ -16,7 +16,6 @@ use crate::folder::spelled;
 use crate::library::rebased;
 use crate::mpv::{Choose, Flags, Kind, Track, Tracks, Voice};
 use crate::panels::LOUDEST;
-use crate::scan::Scan;
 
 /// What there is to choose from: a name, and mpv's numbers of the tracks behind it.
 pub struct Choice {
@@ -65,7 +64,17 @@ impl Taste {
     /// What is heard of this clip, going by what was chosen for it, then by the habit, then by the file.
     fn wanted(&self, file: &Path, audio: &[&Track]) -> Vec<i64> {
         let (film, usual) = (audio.len() > 1 && !is_recorded(audio), self.usual(file, audio));
-        self.chosen.heard(file, audio, film, usual.first().copied()).unwrap_or(usual)
+        let chosen = self.chosen.heard(file, audio, film, usual.first().copied());
+        chosen.map_or(usual, |chosen| self.once(file, audio, chosen))
+    }
+
+    /// Of several tracks of a recording that are heard together, those that don't only repeat another one: `All` may have been chosen
+    /// before that was known.
+    fn once(&self, file: &Path, audio: &[&Track], together: Vec<i64>) -> Vec<i64> {
+        let Some(again) = self.repeats.get(&spelled(file)).filter(|_| together.len() > 1 && is_recorded(audio)) else { return together };
+        let repeats = |id: &i64| audio.iter().position(|t| t.id == *id).is_some_and(|place| again.contains(&place));
+        let once: Vec<i64> = together.iter().copied().filter(|id| !repeats(id)).collect();
+        if once.is_empty() { together } else { once }
     }
 
     fn first_is_a_mix(&self, tracks: &[&Track]) -> bool {
@@ -81,8 +90,7 @@ impl Taste {
         if !is_recorded(audio) || self.first_is_a_mix(audio) {
             return Vec::new();
         }
-        let again = self.repeats.get(&spelled(file)).map(Vec::as_slice).unwrap_or_default();
-        audio.iter().enumerate().filter(|(place, _)| !again.contains(place)).map(|(_, t)| t.id).collect()
+        self.once(file, audio, audio.iter().map(|t| t.id).collect())
     }
 
     /// Several tracks to be mixed; or none, when mpv is to choose one.
@@ -156,6 +164,10 @@ impl Hearing {
             self.lock().chosen.forget_audio(clip);
         }
         let made_at = made_at.unwrap_or_default();
+        // which of its tracks only repeat another one is known of the new file, or still true if it has as many as the clip had
+        let known = self.repeats(by).or_else(|| self.repeats(clip).filter(|again| again.iter().all(|track| *track < made_at.len())));
+        self.set_repeats(by, None);
+        self.set_repeats(clip, known);
         let (now, own) = (self.levels(clip), self.levels(by));
         let left = |(track, was): (usize, &f32)| {
             let level = now.get(track).copied().unwrap_or(1.0);
@@ -171,11 +183,38 @@ impl Hearing {
 
     /// A clip, or a folder, is somewhere else now.
     pub fn moved(&self, old: &Path, new: &Path) {
+        /// What was known of a file that was there before goes.
+        fn follow<T>(known: &mut HashMap<String, T>, old: &Path, new: &Path) {
+            let to = |file: &str| rebased(Path::new(file), old, new).map(|there| spelled(&there));
+            let (moved, rest): (Vec<_>, Vec<_>) = std::mem::take(known).into_iter().map(|(file, what)| (to(&file), file, what)).partition(|(to, ..)| to.is_some());
+            known.extend(rest.into_iter().map(|(_, file, what)| (file, what)));
+            known.extend(moved.into_iter().map(|(to, file, what)| (to.unwrap_or(file), what)));
+        }
         let mut taste = self.lock();
-        let all = std::mem::take(&mut taste.levels);
-        let to = |file: String| rebased(Path::new(&file), old, new).map_or(file, |there| spelled(&there));
-        taste.levels = all.into_iter().map(|(file, levels)| (to(file), levels)).collect();
+        follow(&mut taste.levels, old, new);
+        follow(&mut taste.repeats, old, new);
         taste.chosen.moved(old, new);
+    }
+
+    /// Whatever had this name isn't there any more, nor what was in it if it was a folder.
+    pub fn gone(&self, file: &Path) {
+        let mut taste = self.lock();
+        let is_left = |known: &str| rebased(Path::new(known), file, file).is_none();
+        taste.levels.retain(|known, _| is_left(known));
+        taste.repeats.retain(|known, _| is_left(known));
+    }
+
+    /// The tracks of this clip that only repeat another one, counted from 0. None: nobody knows yet.
+    pub fn repeats(&self, file: &Path) -> Option<Vec<usize>> {
+        self.lock().repeats.get(&spelled(file)).cloned()
+    }
+
+    pub fn set_repeats(&self, file: &Path, tracks: Option<Vec<usize>>) {
+        let mut taste = self.lock();
+        match tracks {
+            Some(tracks) => _ = taste.repeats.insert(spelled(file), tracks),
+            None => _ = taste.repeats.remove(&spelled(file)),
+        }
     }
 
     /// The tracks that were chosen for this clip by hand.
@@ -487,22 +526,25 @@ impl Player {
 
     /// The clip's sound has been read: draw it, and correct what was guessed from the names.
     pub(super) fn sound_is_known(&mut self) {
-        let in_first = self.clip.as_ref().and_then(|c| c.scan.as_ref()).and_then(Scan::in_first);
-        let picked = self.clip.as_ref().is_none_or(|c| c.picked || !c.recorded);
-        let repeats = self.clip.as_ref().and_then(|c| Some((c.path.clone(), c.scan.as_ref()?.repeats())));
-        if let Some((file, repeats)) = &repeats {
-            self.hearing.lock().repeats.insert(spelled(file), repeats.clone());
-        }
-        if let Some((in_first, (file, _))) = in_first.filter(|_| !picked).zip(repeats) {
+        let Some((clip, scan)) = self.clip.as_ref().and_then(|c| Some((c, c.scan.as_ref()?))) else { return };
+        let (file, picked, recorded, in_first, repeats) = (clip.path.clone(), clip.picked, clip.recorded, scan.in_first(), scan.repeats());
+        let twice = !repeats.is_empty();
+        self.hearing.set_repeats(&file, Some(repeats));
+        if recorded && (twice || in_first.is_some()) {
+            let before = self.heard_places();
             let state = self.transport.mpv.state();
             let audio = audio(&state.tracks);
-            let usual = {
+            let hears = {
                 let mut taste = self.hearing.lock();
-                taste.mixes.insert(signature(&audio), in_first > 0.5);
-                taste.usual(&file, &audio)
+                if let Some(in_first) = in_first.filter(|_| !picked) {
+                    taste.mixes.insert(signature(&audio), in_first > 0.5);
+                }
+                // what was chosen, and not what is left of it by now: a clip may be read again once its length is known
+                if picked { taste.wanted(&file, &audio) } else { taste.usual(&file, &audio) }
             };
             let one = || audio.iter().find(|t| t.selected).or(audio.first()).map(|t| t.id).into_iter().collect();
-            self.hear(if usual.is_empty() { one() } else { usual });
+            self.hear(if hears.is_empty() { one() } else { hears });
+            self.heard_changed(&file, &before);
         }
         let heard = self.heard_levels();
         if let Some(scan) = self.clip.as_mut().and_then(|c| c.scan.as_mut()) {
@@ -553,7 +595,12 @@ mod tests {
         taste.repeats.insert(spelled(Path::new(FILE)), vec![1]);
         assert_eq!((taste.usual(Path::new(FILE), &audio(&obs)), offered(&obs, &taste)), (vec![1], vec!["Track 1".into(), "Track 2".into()]), "the same twice");
         assert_eq!(taste.usual(Path::new("b.mp4"), &audio(&obs)), [1, 2], "in that clip only");
-        assert_eq!(taste.usual(Path::new(FILE), &audio(&recording(&["", "", ""]))), [1, 3]);
+        let three = recording(&["", "", ""]);
+        assert_eq!(taste.usual(Path::new(FILE), &audio(&three)), [1, 3]);
+        assert_eq!(taste.once(Path::new(FILE), &audio(&three), vec![1, 2, 3]), [1, 3], "All, chosen before that was known");
+        assert_eq!(taste.once(Path::new(FILE), &audio(&three), vec![2]), [2], "that one, chosen by hand");
+        taste.repeats.insert(spelled(Path::new(FILE)), Vec::new());
+        assert_eq!(taste.once(Path::new(FILE), &audio(&three), vec![1, 2, 3]), [1, 2, 3], "read again, and it has more on it");
         taste.together = false;
         assert!(taste.usual(Path::new(FILE), &audio(&obs)).is_empty());
     }
@@ -638,6 +685,37 @@ mod tests {
         assert_eq!(choose(moved, &clip).heard, [(1, 1.5)]);
         hearing.set_levels(moved, vec![1.0, 1.0]);
         assert_eq!(hearing.levels(moved), []);
+    }
+
+    #[test]
+    fn a_repeated_track_is_known_wherever_the_clip_goes() {
+        let (a, b, new) = (&native_path("C:\\Clips\\a.mp4"), &native_path("C:\\Clips\\b.mp4"), &native_path("C:\\Clips\\a - Merged.mp4"));
+        let hearing = Hearing::new(true);
+        let heard = |file: &Path| hearing.choose()(file, &recording(&["Game", "Game 2", "Mic"])).heard.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        hearing.set_repeats(a, Some(vec![1]));
+        hearing.set_repeats(b, Some(vec![2]));
+        assert_eq!((heard(a), heard(b)), (vec![1, 3], vec![1, 2]));
+        hearing.moved(a, b);
+        assert_eq!((heard(a), heard(b)), (vec![1, 2, 3], vec![1, 3]), "what was there before is gone");
+        hearing.moved(&native_path("C:\\Clips"), &native_path("C:\\Best"));
+        let b = &native_path("C:\\Best\\b.mp4");
+        assert_eq!(heard(b), [1, 3]);
+        // the same tracks in another format, then something made of others, too
+        hearing.replaced(b, new, Some(&[1.0, 1.0, 1.0]));
+        assert_eq!(heard(b), [1, 3]);
+        hearing.replaced(b, new, None);
+        assert_eq!(heard(b), [1, 2, 3], "nobody knows yet");
+        hearing.set_repeats(b, Some(vec![1]));
+        hearing.set_repeats(new, Some(vec![]));
+        hearing.replaced(b, new, None);
+        assert_eq!(heard(b), [1, 2, 3], "it was listened to by itself");
+        assert_eq!(hearing.repeats(new), None);
+        // another file gets a name that was known
+        hearing.set_repeats(b, Some(vec![1]));
+        hearing.gone(&native_path("C:\\Best\\B"));
+        assert_eq!(hearing.repeats(b), Some(vec![1]));
+        hearing.gone(b.parent().unwrap());
+        assert_eq!(heard(b), [1, 2, 3]);
     }
 
     #[test]

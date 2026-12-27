@@ -24,6 +24,7 @@ const FAILED: &str = "Undo Failed";
 struct About {
     starred: bool,
     levels: Vec<f32>,
+    repeats: Option<Vec<usize>>,
     chosen: Option<Choice>,
     watched: Option<Seen>,
 }
@@ -37,6 +38,7 @@ impl About {
             chosen: if now.chosen == since.chosen { self.chosen } else { now.chosen },
             watched: if now.watched == since.watched || !same { self.watched } else { now.watched },
             levels: self.levels,
+            repeats: self.repeats,
         }
     }
 }
@@ -99,8 +101,8 @@ fn hand_over(pieces: &mut [Piece], mut before: Vec<Piece>, clip: &Path, there: &
 
 impl Player {
     fn about(&self, file: &Path) -> About {
-        let (levels, chosen) = (self.hearing.levels(file), self.hearing.chosen_for(file));
-        About { starred: self.library.is_starred(file), levels, chosen, watched: self.watched.seen(file) }
+        let (levels, repeats, chosen) = (self.hearing.levels(file), self.hearing.repeats(file), self.hearing.chosen_for(file));
+        About { starred: self.library.is_starred(file), levels, repeats, chosen, watched: self.watched.seen(file) }
     }
 
     /// Returns whether it is a favourite now and wasn't before, or the other way round.
@@ -108,6 +110,7 @@ impl Player {
         let starred = self.library.is_starred(file) != about.starred;
         self.library.star(file, about.starred);
         self.hearing.set_levels(file, about.levels);
+        self.hearing.set_repeats(file, about.repeats);
         self.hearing.choose_for(file, about.chosen);
         self.watched.put(file, about.watched);
         starred
@@ -306,7 +309,7 @@ mod tests {
             watched.leave(clip, at);
             watched.seen(clip)
         };
-        let about = |starred, level, at| About { starred, levels: vec![level], chosen: None, watched: left_at(at) };
+        let about = |starred, level, at| About { starred, levels: vec![level], repeats: None, chosen: None, watched: left_at(at) };
         // the blur that replaced it was a favourite and was left at 7 seconds
         let (before, since) = (about(false, 0.5, 3.0), about(true, 1.0, 7.0));
         assert_eq!(before.clone().again(&since, since.clone(), true), before);
