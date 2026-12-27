@@ -669,8 +669,13 @@ impl Player {
     pub(super) fn menu_bar(&mut self, ctx: &Context, f: &Facts) {
         let (now, no_dialog) = (self.transport.now(), self.panel.is_none() && self.naming.is_none());
         let file = self.clip.as_ref().map(|c| c.path.clone()).filter(|file| self.trim.is_none() && (now.loaded || self.error.is_some()) && !in_bin(file));
+        let binned = self.clip.as_ref().is_some_and(|c| self.trashed(&c.path).is_some_and(|trashed| trashed.file.is_absolute()));
+        let gif = self.settings.features.has(Feature::Gif) && self.current().is_some_and(|file| !in_bin(file));
         self.native.show_menu(MenuState {
             no_dialog,
+            undo: self.can_undo(),
+            gif,
+            binned,
             newest: self.clip.is_some() || self.start.has_clips(),
             file: file.is_some(),
             loaded: now.loaded,
@@ -692,6 +697,12 @@ impl Player {
                 (MenuChoice::Rename, Some(_)) => Choice::Rename,
                 (MenuChoice::Show, Some(file)) => Choice::Do(Do::Show(file.clone())),
                 (MenuChoice::Trash, Some(_)) => Choice::Recycle,
+                (MenuChoice::Restore, _) if binned => Choice::Restore,
+                (MenuChoice::Gif, _) if gif => Choice::Gif,
+                (MenuChoice::Undo, _) => {
+                    self.undo_last(ctx);
+                    continue;
+                }
                 (MenuChoice::Speed(speed), _) if now.loaded => Choice::Speed(speed),
                 (MenuChoice::Loop, _) if now.loaded => Choice::Loop,
                 (MenuChoice::Mute, _) if now.loaded => {

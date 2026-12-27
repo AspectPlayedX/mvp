@@ -49,6 +49,9 @@ struct Taste {
     /// Recorders whose first track turned out to be a mix of the others, or not, by the names of their tracks: the next
     /// clip is then right from its first moment.
     mixes: HashMap<String, bool>,
+    /// Clips, as `folder::spelled` has them, with tracks that only repeat another one, counted from 0. The names say nothing about that,
+    /// so it is known once the clip has been read.
+    repeats: HashMap<String, Vec<usize>>,
     /// to be heard once more, as a clip is opened again, and how many audio tracks that has
     again: Option<(Vec<i64>, usize)>,
     /// clips, as `folder::spelled` has them, with tracks that have been made louder or quieter: how loud each is, 1 being as it was
@@ -61,7 +64,7 @@ struct Taste {
 impl Taste {
     /// What is heard of this clip, going by what was chosen for it, then by the habit, then by the file.
     fn wanted(&self, file: &Path, audio: &[&Track]) -> Vec<i64> {
-        let (film, usual) = (audio.len() > 1 && !is_recorded(audio), self.usual(audio));
+        let (film, usual) = (audio.len() > 1 && !is_recorded(audio), self.usual(file, audio));
         self.chosen.heard(file, audio, film, usual.first().copied()).unwrap_or(usual)
     }
 
@@ -73,11 +76,19 @@ impl Taste {
         })
     }
 
+    /// The parts of a recording that are heard together: none if the first is the mix of them.
+    fn parts(&self, file: &Path, audio: &[&Track]) -> Vec<i64> {
+        if !is_recorded(audio) || self.first_is_a_mix(audio) {
+            return Vec::new();
+        }
+        let again = self.repeats.get(&spelled(file)).map(Vec::as_slice).unwrap_or_default();
+        audio.iter().enumerate().filter(|(place, _)| !again.contains(place)).map(|(_, t)| t.id).collect()
+    }
+
     /// Several tracks to be mixed; or none, when mpv is to choose one.
-    fn usual(&self, audio: &[&Track]) -> Vec<i64> {
+    fn usual(&self, file: &Path, audio: &[&Track]) -> Vec<i64> {
         if is_recorded(audio) {
-            let together = self.together && !self.first_is_a_mix(audio);
-            return if together { audio.iter().map(|t| t.id).collect() } else { Vec::new() };
+            return if self.together { self.parts(file, audio) } else { Vec::new() };
         }
         original(audio).filter(|place| *place > 0).map(|place| audio[place].id).into_iter().collect()
     }
@@ -328,13 +339,13 @@ fn is_recorded(audio: &[&Track]) -> bool {
     audio.len() > 1 && audio.iter().all(|t| t.language.is_empty())
 }
 
-fn choices(audio: &[&Track], first_is_a_mix: bool) -> Vec<Choice> {
-    let all = Choice { name: "All".into(), tracks: audio.iter().map(|t| t.id).collect() };
+/// `parts`: those that are heard together, see `Taste::parts`.
+fn choices(audio: &[&Track], parts: Vec<i64>) -> Vec<Choice> {
+    let all = Some(parts).filter(|parts| parts.len() > 1).map(|tracks| Choice { name: "All".into(), tracks });
     let single = audio.iter().zip(names(audio.iter().copied())).map(|(t, name)| Choice { name, tracks: vec![t.id] });
     // Discord adds a copy of the mix under another name
     let single = single.filter(|choice| !choice.name.ends_with(" copy"));
-    let together = is_recorded(audio) && !first_is_a_mix;
-    together.then_some(all).into_iter().chain(single).collect()
+    all.into_iter().chain(single).collect()
 }
 
 impl Player {
@@ -345,7 +356,8 @@ impl Player {
         if audio.is_empty() {
             return Vec::new();
         }
-        choices(&audio, self.hearing.lock().first_is_a_mix(&audio))
+        let file = self.clip.as_ref().map(|c| c.path.as_path()).unwrap_or(Path::new(""));
+        choices(&audio, self.hearing.lock().parts(file, &audio))
     }
 
     /// The clip has opened, and these are the tracks that are heard.
@@ -477,13 +489,17 @@ impl Player {
     pub(super) fn sound_is_known(&mut self) {
         let in_first = self.clip.as_ref().and_then(|c| c.scan.as_ref()).and_then(Scan::in_first);
         let picked = self.clip.as_ref().is_none_or(|c| c.picked || !c.recorded);
-        if let Some(in_first) = in_first.filter(|_| !picked) {
+        let repeats = self.clip.as_ref().and_then(|c| Some((c.path.clone(), c.scan.as_ref()?.repeats())));
+        if let Some((file, repeats)) = &repeats {
+            self.hearing.lock().repeats.insert(spelled(file), repeats.clone());
+        }
+        if let Some((in_first, (file, _))) = in_first.filter(|_| !picked).zip(repeats) {
             let state = self.transport.mpv.state();
             let audio = audio(&state.tracks);
             let usual = {
                 let mut taste = self.hearing.lock();
                 taste.mixes.insert(signature(&audio), in_first > 0.5);
-                taste.usual(&audio)
+                taste.usual(&file, &audio)
             };
             let one = || audio.iter().find(|t| t.selected).or(audio.first()).map(|t| t.id).into_iter().collect();
             self.hear(if usual.is_empty() { one() } else { usual });
@@ -500,6 +516,8 @@ mod tests {
     use super::*;
     use crate::desktop::native_path;
 
+    const FILE: &str = "a.mp4";
+
     fn recording(titles: &[&str]) -> Vec<Track> {
         let track = |(i, title): (usize, &&str)| {
             let (title, language) = ((*title).into(), String::new());
@@ -510,15 +528,15 @@ mod tests {
 
     fn offered(tracks: &[Track], taste: &Taste) -> Vec<String> {
         let tracks = audio(tracks);
-        choices(&tracks, taste.first_is_a_mix(&tracks)).into_iter().map(|c| c.name).collect()
+        choices(&tracks, taste.parts(Path::new(FILE), &tracks)).into_iter().map(|c| c.name).collect()
     }
 
     #[test]
     fn a_discord_clip_starts_with_its_mix() {
         let clip = recording(&["0:all", "0:application", "0:soundboard", "591075204185456641:voice", "858100775523319839:voice", "0:all_copy"]);
         assert_eq!(offered(&clip, &Taste::default()), ["All", "Application", "Soundboard", "Voice 1", "Voice 2"]);
-        assert_eq!(choices(&audio(&clip), true)[0].tracks, [1], "the mix alone, not everything twice");
-        assert!(Taste { together: true, ..Taste::default() }.usual(&audio(&clip)).is_empty(), "mpv takes the first by itself");
+        assert_eq!(choices(&audio(&clip), Taste::default().parts(Path::new(FILE), &audio(&clip)))[0].tracks, [1], "the mix alone, not everything twice");
+        assert!(Taste { together: true, ..Taste::default() }.usual(Path::new(FILE), &audio(&clip)).is_empty(), "mpv takes the first by itself");
     }
 
     #[test]
@@ -531,9 +549,13 @@ mod tests {
         assert_eq!(offered(&obs, &taste), ["Track 1", "Track 2"]);
         taste.mixes.insert(signature(&audio(&obs)), false);
         assert_eq!(offered(&obs, &taste), ["All", "Track 1", "Track 2"]);
-        assert_eq!(taste.usual(&audio(&obs)), [1, 2]);
+        assert_eq!(taste.usual(Path::new(FILE), &audio(&obs)), [1, 2]);
+        taste.repeats.insert(spelled(Path::new(FILE)), vec![1]);
+        assert_eq!((taste.usual(Path::new(FILE), &audio(&obs)), offered(&obs, &taste)), (vec![1], vec!["Track 1".into(), "Track 2".into()]), "the same twice");
+        assert_eq!(taste.usual(Path::new("b.mp4"), &audio(&obs)), [1, 2], "in that clip only");
+        assert_eq!(taste.usual(Path::new(FILE), &audio(&recording(&["", "", ""]))), [1, 3]);
         taste.together = false;
-        assert!(taste.usual(&audio(&obs)).is_empty());
+        assert!(taste.usual(Path::new(FILE), &audio(&obs)).is_empty());
     }
 
     #[test]
@@ -541,7 +563,7 @@ mod tests {
         let mut film = recording(&["Commentary", "", ""]);
         (film[0].language, film[1].language, film[2].language) = ("eng".into(), "eng".into(), "deu".into());
         assert_eq!(offered(&film, &Taste::default()), ["Commentary (ENG)", "ENG", "DEU"]);
-        assert!(Taste { together: true, ..Taste::default() }.usual(&audio(&film)).is_empty(), "never several languages at once");
+        assert!(Taste { together: true, ..Taste::default() }.usual(Path::new(FILE), &audio(&film)).is_empty(), "never several languages at once");
     }
 
     #[test]
@@ -552,7 +574,7 @@ mod tests {
                 track.language = (*language).into();
                 track.flags = Flags { default: flags.contains('d'), original: flags.contains('o'), of_picture: flags.contains('p') };
             }
-            Taste { together: true, ..Taste::default() }.usual(&audio(&film))
+            Taste { together: true, ..Taste::default() }.usual(Path::new(FILE), &audio(&film))
         };
         let dub = ("HDrezka Studio", "rus", "d");
         assert_eq!(film(&[dub, ("", "ukr", ""), ("", "eng", "o")]), [3]);

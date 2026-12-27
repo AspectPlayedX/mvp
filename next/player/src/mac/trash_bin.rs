@@ -128,11 +128,12 @@ impl Trashed {
 
     /// Its folder may have to be made again.
     fn leave(&self, made: &mut Made) -> Result<(), String> {
-        self.file.parent().map_or(Ok(()), |dir| made.folder(dir, reason))?;
-        match &self.still_open {
+        let folder = self.file.parent().map_or(Ok(()), |dir| made.folder(dir, reason));
+        let left = folder.and_then(|()| match &self.still_open {
             Some(still_open) => still_open.bring_to(&self.file).map_err(|e| reason(&e)),
-            None => move_to(&self.in_trash, &self.file).map_err(|why| if self.is_away() { NO_DRIVE.into() } else { why }),
-        }
+            None => move_to(&self.in_trash, &self.file),
+        });
+        left.map_err(|why| if self.still_open.is_none() && self.is_away() { NO_DRIVE.into() } else { why })
     }
 
     /// Of one that is still open only a copy has left, and nobody can tell whether the Trash still has the file itself.

@@ -78,7 +78,7 @@ What differs from Windows:
 
 - <kbd>⌘</kbd> takes the place of Ctrl, and ⌘⌫ recycles a clip as well.
 - Settings are in `~/Library/Application Support/MVP`, deleted clips go to the Trash. Where they were is noted in `recycled.txt` there, as macOS doesn't tell.
-- The menu bar has what is done most: opening, the open clip's file, playback, settings and shortcuts.
+- The menu bar has what is done most: opening, the open clip's file, `Export As GIF`, `Undo`, playback, settings and shortcuts.
 - The media keys, headphones and Control Center play, pause and change clips.
 - The icon in the Dock shows how far an export is, and `!` when it failed.
 - `Choose Folder` is what `Select Directory` is elsewhere, and `Show In Finder` what `Show In Folder` is.
@@ -182,6 +182,7 @@ Before the folders of the chosen directory is the Recycle Bin, or the Trash on L
 - **Merge** makes one video of several clips: of those selected on the start screen, or of whatever `Add To Merge` has collected, which while trimming is the selection. The largest clip sets the size, the fastest the frame rate.
 - **Vertical Crop** makes a 1080 × 1920 video of the part of the picture inside the frame. The clip plays in the dialog, with its own timeline and volume.
 - **Export As GIF** makes a GIF of the clip, or while trimming of the selection. `GIF` among the formats of `Export` does the same for the selection. It says beforehand about how large the file will be, measured on a few frames of the clip, and says so anew for every resolution and frame rate. Where little happens but now and then, as in a recording of the screen, that number is grey until all of the clip has been looked at. `Auto` is 480p at 20 FPS, or what the clip has if that is less. The GIF lies beside the clip, plays over and over and has no sound.
+- Some recorders write the same sound on two tracks, a moment apart or at another speed, which echoes when both play. The second one is left out of `All` as soon as the clip has been read, and can still be chosen under Audio.
 - **Track Volume**, under Audio, sets how loud each audio track is, from 0 to 200%. It is heard at once, applies to everything made of the clip, and lasts until the player is closed.
 
 ## Watching
