@@ -52,7 +52,7 @@
       <script>
         // The button offers what fits this computer. For a new version, change the addresses here, above and in the list below
         {
-          const files = 'https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/';
+          const files = 'https://github.com/AspectPlayedX/mvp/releases/download/1.0.1/';
           const [get, others, needs] = ['get', 'others', 'needs'].map((id) => document.getElementById(id));
           const system = navigator.userAgentData?.platform || navigator.platform || '';
           const offer = (name, file, other, need) => {
@@ -67,9 +67,9 @@
             others.remove();
             needs.textContent = 'For Windows, Linux and macOS';
           } else if (/mac/i.test(system)) {
-            offer('macOS', 'MVP-1.0.0-macos-arm64.dmg', 'Windows and Linux', 'Experimental. Apple silicon, macOS 15 or newer, 39\u00a0MB');
+            offer('macOS', 'MVP-1.0.1-macos-arm64.dmg', 'Windows and Linux', 'Experimental. Apple silicon, macOS 15 or newer, 39\u00a0MB');
           } else if (/linux/i.test(system)) {
-            offer('Linux', 'MVP-1.0.0-linux-x86_64.tar.gz', 'Windows and macOS', 'Needs libmpv 2 and FFmpeg, 7.7\u00a0MB');
+            offer('Linux', 'MVP-1.0.1-linux-x86_64.tar.gz', 'Windows and macOS', 'Needs libmpv 2 and FFmpeg, 8\u00a0MB');
           }
         }
       </script>
@@ -135,7 +135,7 @@
       <div class="shot" style="background-image:url(data:image/webp;base64,UklGRmgAAABXRUJQVlA4IFwAAACQAwCdASoUAA0APxFwsFAsJiSisAgBgCIJZQAAXKuxKUMybq+AAP7NxeKbbXnrBY7A5AtwOlj7CxxpprmTmq1gcDaYpEEU+381SIWU/f7kcxHTHxNRzij/1+AAAA==)">
         <img src="media/folders.webp" width="768" height="480" loading="lazy" decoding="async" alt="A clip being dragged onto the folder Highlights">
       </div>
-      <figcaption><h3>Folders</h3><p class="quiet">Drag a clip onto a folder to move it there. On Windows, drag it straight into a chat, too.</p></figcaption>
+      <figcaption><h3>Folders</h3><p class="quiet">Drag a clip onto a folder to move it there. On Windows and macOS, drag it out of the window, too.</p></figcaption>
     </figure>
   </div>
   <div class="figures pair">
@@ -271,8 +271,8 @@
   <div>
     <ul class="list files">
       <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.1/MVP-Setup.exe"><strong>Download for Windows</strong><span class="size quiet">128&nbsp;MB</span><span class="quiet">Windows 10 or 11, 64-bit</span></a></li>
-      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/MVP-1.0.0-linux-x86_64.tar.gz"><strong>Download for Linux</strong><span class="size quiet">7.7&nbsp;MB</span><span class="quiet">x86-64, as new as Ubuntu 24.04, with libmpv 2 and FFmpeg installed</span></a></li>
-      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.0/MVP-1.0.0-macos-arm64.dmg"><strong>Download for macOS</strong><span class="size quiet">39&nbsp;MB</span><span class="quiet">Experimental. Apple silicon, macOS 15 or newer</span></a></li>
+      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.1/MVP-1.0.1-linux-x86_64.tar.gz"><strong>Download for Linux</strong><span class="size quiet">8&nbsp;MB</span><span class="quiet">x86-64, as new as Ubuntu 24.04, with libmpv 2 and FFmpeg installed</span></a></li>
+      <li><a href="https://github.com/AspectPlayedX/mvp/releases/download/1.0.1/MVP-1.0.1-macos-arm64.dmg"><strong>Download for macOS</strong><span class="size quiet">39&nbsp;MB</span><span class="quiet">Experimental. Apple silicon, macOS 15 or newer</span></a></li>
     </ul>
     <p class="note small quiet">MVP isn’t code-signed yet. Windows may ask you to confirm the first start, and macOS blocks it until you allow it in System Settings. <a href="https://github.com/AspectPlayedX/mvp#download">How to install it</a></p>
   </div>
