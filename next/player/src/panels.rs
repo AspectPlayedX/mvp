@@ -3510,7 +3510,13 @@ mod tests {
                 room.press(Key::Escape);
                 room.wait(0.2);
             }
-            assert!(room.nodes.iter().any(|n| n.name.contains("Size Unknown")) && room.find("Export").usable, "nothing to measure with: {:?}", room.nodes);
+            // that is found out beside, and may take a moment
+            let (since, unknown) = (std::time::Instant::now(), |room: &Room| room.nodes.iter().any(|n| n.name.contains("Size Unknown")));
+            while !unknown(&room) && since.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+                room.frame(vec![], 0.02);
+            }
+            assert!(unknown(&room) && room.find("Export").usable, "nothing to measure with: {:?}", room.nodes);
             drop(room);
             assert!(s == saved);
         }

@@ -97,7 +97,8 @@ for name in h264_videotoolbox hevc_videotoolbox; do
     note "$name with the same words, on the processor" encode $name -q:v 60 -allow_sw 1
 done
 note 'videos are decoded in hardware' make -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -i "$owls" -frames:v 30 -f null -
-note 'Vulkan, for FSRCNNX' make -init_hw_device vulkan -f lavfi -i testsrc2=size=320x180:rate=1 -vf format=yuv420p,libplacebo=w=640:h=360:format=yuv420p,format=yuv420p -frames:v 1 -f null -
+# the player tells ffmpeg where the libraries are, too. Behind perl, which wouldn't pass that on
+note 'Vulkan, for FSRCNNX' within 120 /usr/bin/env DYLD_LIBRARY_PATH="$app/Contents/Frameworks" "$ffmpeg" -hide_banner -nostdin -loglevel warning -y -init_hw_device vulkan -f lavfi -i testsrc2=size=320x180:rate=1 -vf format=yuv420p,libplacebo=w=640:h=360:format=yuv420p,format=yuv420p -frames:v 1 -f null -
 
 part 'A script of clicks and keys'
 mkdir -p "$out/robot"

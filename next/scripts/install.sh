@@ -31,9 +31,9 @@ put() {
 how() {
     case " $(. /etc/os-release 2>/dev/null && echo "${ID:-} ${ID_LIKE:-}") " in
         *' debian '* | *' ubuntu '*) echo 'Run: sudo apt install libmpv2 ffmpeg xdg-utils' ;;
-        *' fedora '*) echo 'Run: sudo dnf install mpv-libs ffmpeg-free xdg-utils' ;;
+        *' fedora '*) echo 'Turn On RPM Fusion (rpmfusion.org/Configuration), Then Run: sudo dnf install --allowerasing mpv-libs ffmpeg xdg-utils' ;;
         *' arch '*) echo 'Run: sudo pacman -S --needed mpv ffmpeg xdg-utils' ;;
-        *' suse '* | *' opensuse '*) echo 'Run: sudo zypper install libmpv2 ffmpeg xdg-utils' ;;
+        *' suse '* | *' opensuse '*) echo 'Run: sudo zypper install libmpv2 xdg-utils opi && opi codecs' ;;
         *) echo 'Needed: libmpv 2, FFmpeg And xdg-utils' ;;
     esac
 }

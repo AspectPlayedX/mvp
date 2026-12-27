@@ -668,9 +668,11 @@ impl Player {
         let file = self.clip.as_ref().map(|c| c.path.clone()).filter(|file| self.trim.is_none() && (now.loaded || self.error.is_some()) && !in_bin(file));
         let binned = self.clip.as_ref().is_some_and(|c| self.trashed(&c.path).is_some_and(|trashed| trashed.file.is_absolute()));
         let gif = self.settings.features.has(Feature::Gif) && self.current().is_some_and(|file| !in_bin(file));
+        // as with the key, that is about the text while something is typed
+        let undo = self.can_undo() && !ctx.text_edit_focused();
         self.native.show_menu(MenuState {
             no_dialog,
-            undo: self.can_undo(),
+            undo,
             gif,
             binned,
             newest: self.clip.is_some() || self.start.has_clips(),
@@ -699,7 +701,7 @@ impl Player {
                     self.open_gif(ctx, f.now);
                     return;
                 }
-                (MenuChoice::Undo, _) => {
+                (MenuChoice::Undo, _) if undo => {
                     self.undo_last(ctx);
                     continue;
                 }
