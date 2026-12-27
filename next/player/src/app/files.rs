@@ -745,6 +745,20 @@ impl Player {
         self.ask(ctx, "Deleting", move || Answer::PresetGone(shell::trash(&file).map(drop)));
     }
 
+    /// What Ctrl+Z does.
+    pub(super) fn undo_last(&mut self, ctx: &Context) {
+        // back before the first mark; and from there to the clip recycled last, even when its folder is empty now
+        if !self.undo_trim() && self.trim.take().is_none() {
+            self.undo(ctx, None);
+        }
+    }
+
+    /// Whether that would do anything.
+    #[cfg(target_os = "macos")]
+    pub(super) fn can_undo(&self) -> bool {
+        self.trim.is_some() || !self.past.is_empty() || !self.deeds.0.is_empty() || self.is_undoable_soon(None)
+    }
+
     /// What was recycled, moved, renamed or replaced last is as it was before, or what was asked for then. A clip that was open is
     /// opened again.
     pub(super) fn undo(&mut self, ctx: &Context, which: Option<Instant>) {

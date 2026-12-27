@@ -84,11 +84,8 @@ impl Player {
         if fresh_with(ctx, Modifiers::CTRL, Key::O) || (self.trim.is_none() && pressed(Key::O)) {
             self.pick_file(ctx);
         }
-        if fresh_with(ctx, Modifiers::CTRL, Key::Z) && !self.undo_trim() {
-            // back before the first mark; and from there to the clip recycled last, even when its folder is empty now
-            if self.trim.take().is_none() {
-                self.undo(ctx, None);
-            }
+        if fresh_with(ctx, Modifiers::CTRL, Key::Z) {
+            self.undo_last(ctx);
         }
         let now = self.transport.now();
         // these don't wait for a clip that is still on its way: it then opens paused, or muted

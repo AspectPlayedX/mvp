@@ -23,6 +23,9 @@ pub enum MenuChoice {
     Rename,
     Show,
     Trash,
+    Restore,
+    Gif,
+    Undo,
     Media(MediaButton),
     Speed(f64),
     Loop,
@@ -36,6 +39,9 @@ pub struct MenuState {
     pub no_dialog: bool,
     pub newest: bool,
     pub file: bool,
+    pub binned: bool,
+    pub gif: bool,
+    pub undo: bool,
     pub loaded: bool,
     pub speed: f64,
     pub loops: bool,
@@ -57,6 +63,9 @@ fn look(choice: MenuChoice, state: MenuState, media: &Media) -> Look {
         MenuChoice::Open | MenuChoice::Settings | MenuChoice::Shortcuts => (state.no_dialog, false),
         MenuChoice::Newest => (state.no_dialog && state.newest, false),
         MenuChoice::Rename | MenuChoice::Show | MenuChoice::Trash => (state.no_dialog && state.file, false),
+        MenuChoice::Restore => (state.no_dialog && state.binned, false),
+        MenuChoice::Gif => (state.no_dialog && state.gif, false),
+        MenuChoice::Undo => (state.no_dialog && state.undo, false),
         MenuChoice::Speed(speed) => (state.no_dialog && state.loaded, state.loaded && (speed - state.speed).abs() < 0.001),
         MenuChoice::Loop => (state.no_dialog && state.loaded, state.loops),
         MenuChoice::Mute => (state.no_dialog && state.loaded, state.muted),
@@ -146,9 +155,13 @@ impl MenuBar {
         file.addItem(&made.item(main, "Open", MenuChoice::Open, "o"));
         file.addItem(&made.item(main, "Newest Clip", MenuChoice::Newest, ""));
         file.addItem(&NSMenuItem::separatorItem(main));
+        file.addItem(&made.item(main, "Export As GIF", MenuChoice::Gif, ""));
+        file.addItem(&NSMenuItem::separatorItem(main));
+        file.addItem(&made.item(main, "Undo", MenuChoice::Undo, ""));
         file.addItem(&made.item(main, "Rename", MenuChoice::Rename, ""));
         file.addItem(&made.item(main, SHOW, MenuChoice::Show, ""));
         file.addItem(&made.item(main, &format!("Move To {RECYCLE}"), MenuChoice::Trash, ""));
+        file.addItem(&made.item(main, "Restore", MenuChoice::Restore, ""));
         file.addItem(&NSMenuItem::separatorItem(main));
         file.addItem(&system_item(main, "Close", sel!(performClose:), "w", NSEventModifierFlags::Command));
 
@@ -223,6 +236,9 @@ mod tests {
         assert!(on(MenuChoice::Open, page) && !on(MenuChoice::Trash, page) && !on(MenuChoice::Loop, page));
         let clip = MenuState { file: true, loaded: true, speed: 1.0, ..page };
         assert!(on(MenuChoice::Trash, clip) && look(MenuChoice::Speed(1.0), clip, &media).ticked && !look(MenuChoice::Speed(2.0), clip, &media).ticked);
+        assert!(![MenuChoice::Restore, MenuChoice::Gif, MenuChoice::Undo].into_iter().any(|choice| on(choice, clip)));
+        let binned = MenuState { binned: true, undo: true, ..page };
+        assert!(on(MenuChoice::Restore, binned) && on(MenuChoice::Undo, binned) && !on(MenuChoice::Trash, binned));
         assert!(!on(MenuChoice::Trash, MenuState { no_dialog: false, ..clip }), "a dialog is about something else");
     }
 

@@ -21,6 +21,8 @@ const LAYOUTS: [(&str, &[&str]); 7] = [
     ("6.1", &["FL", "FR", "FC", "LFE", "BC", "SL", "SR"]),
     ("7.1", &["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"]),
 ];
+/// -70 dB: below that it is an open microphone's hiss, or nothing at all
+const SILENT: f64 = 1e-7;
 /// How many tracks can be read in one go.
 pub const MOST_TRACKS: usize = 8;
 
@@ -32,6 +34,9 @@ pub struct Loudness {
     /// How much of the other tracks' sound is also on the first, from 0 to 1. Near 1, the first one is the whole mix, and
     /// playing the others with it would double everything. None if the others are silent, or there are none.
     pub in_first: Option<f32>,
+    /// Those of the tracks, counted from 0, that hold the same sound as one before them, only a little sooner or later: some recorders
+    /// record a program twice. Heard together they echo.
+    pub repeats: Vec<usize>,
 }
 
 /// Decode audio tracks (counted from 0) and measure them, `step` seconds at a time. Blocks until done or cancelled.
@@ -102,6 +107,74 @@ struct Track {
     /// all of it, by itself and against the first track
     own: f64,
     with_first: f64,
+    /// how it begins, sample by sample, to look for the same sound at another moment
+    sound: Vec<f32>,
+}
+
+/// shortcut: only the first two minutes are looked at, which take 30 MB with eight tracks; more if a repeat is ever missed in a long clip.
+const LISTENED: usize = 120 * RATE;
+/// So many samples are compared at a time, in so many places.
+const PIECE: usize = 2048;
+const PIECES: usize = 8;
+/// The same sound comes at most so many samples sooner or later, a quarter of a second.
+const FARTHEST: usize = RATE / 4;
+/// It is that far off everywhere, give or take 3 ms. Music fits itself at many distances, but at another one in every place.
+const SAME: usize = 24;
+/// How alike two pieces are, from 0 to 1, that hold the same sound. Compressed anew they are about 0.7 where it is quiet.
+const ALIKE: f64 = 0.6;
+
+/// Several at a time, or it would take ten times as long.
+fn product(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0; 16];
+    for (a, b) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
+        (0..16).for_each(|i| sums[i] += a[i] * b[i]);
+    }
+    sums.iter().sum()
+}
+
+/// Where `sound` is loudest, in each of several stretches of it.
+fn loud_pieces(sound: &[f32]) -> Vec<usize> {
+    let stretch = (sound.len() / PIECES).max(PIECE);
+    let loudness = |at: &usize| product(&sound[*at..*at + PIECE], &sound[*at..*at + PIECE]);
+    let loudest = |from: usize| (from..=(from + stretch).min(sound.len()) - PIECE).step_by(PIECE / 2).max_by(|a, b| loudness(a).total_cmp(&loudness(b)));
+    let found = (0..sound.len() / stretch).filter_map(|i| loudest(i * stretch));
+    found.filter(|at| loudness(at) > SILENT as f32 * PIECE as f32).collect()
+}
+
+/// Recorded at 44.1 kHz and written down as 48 kHz it is that much too fast.
+const TOO_FAST: f64 = 48.0 / 44.1;
+/// Trimmed since, such a track may be that many samples off, three seconds.
+const DRIFTED: usize = 3 * RATE;
+
+/// So many samples from `at` on, played `slower` times as long.
+fn slowed(sound: &[f32], at: usize, slower: f64) -> Vec<f32> {
+    let sample = |i: usize| {
+        let place = i as f64 / slower;
+        let (before, share) = (at + place as usize, place.fract() as f32);
+        sound[before] * (1.0 - share) + sound.get(before + 1).unwrap_or(&0.0) * share
+    };
+    (0..PIECE).map(sample).collect()
+}
+
+/// Whether what is on `track` is on `before` as well, a little sooner or later, or at another speed.
+fn repeats(before: &[f32], track: &[f32]) -> bool {
+    let pieces = loud_pieces(track);
+    // the loudness of any piece of it is what lies between two of these
+    let sums: Vec<f64> = std::iter::once(0.0).chain(before.iter().scan(0.0, |sum, x| { *sum += f64::from(x * x); Some(*sum) })).collect();
+    let is_on = |slower: f64, farthest: usize| {
+        let nearest = |at: usize| {
+            let (piece, there) = (slowed(track, at, slower), (at as f64 * slower) as usize);
+            let own = f64::from(product(&piece, &piece));
+            let alike = |place: usize| (f64::from(product(&piece, &before[place..place + PIECE])).powi(2) / (own * (sums[place + PIECE] - sums[place])).max(f64::MIN_POSITIVE), place);
+            let places = there.saturating_sub(farthest)..=(there + farthest).min(before.len().checked_sub(PIECE)?);
+            let (alike, place) = places.map(alike).max_by(|a, b| a.0.total_cmp(&b.0))?;
+            (alike > ALIKE * ALIKE).then_some(place + farthest - there)
+        };
+        let found: Vec<usize> = pieces.iter().filter_map(|at| nearest(*at)).collect();
+        let most = found.iter().map(|off| found.iter().filter(|other| other.abs_diff(*off) <= SAME).count()).max().unwrap_or(0);
+        most >= 3 && most * 2 >= pieces.len()
+    };
+    is_on(1.0, FARTHEST) || is_on(TOO_FAST, DRIFTED)
 }
 
 /// Adds up samples into one mean square per step, and finds out how much of each track is on the first.
@@ -125,6 +198,9 @@ impl Meter {
             let x = f64::from(sample) / 32768.0;
             let y = KEEP * (track.last.1 + x - track.last.0);
             track.last = (x, y);
+            if track.sound.len() < LISTENED {
+                track.sound.push(y as f32);
+            }
             track.sum += y * y;
             track.own += y * y;
             track.with_first += y * *first.get_or_insert(y);
@@ -149,13 +225,20 @@ impl Meter {
             self.step();
         }
         let samples = (self.tracks[0].power.len() * self.size) as f64;
-        // -70 dB: below that it is an open microphone's hiss, or nothing at all
-        let others: Vec<&Track> = self.tracks[1..].iter().filter(|t| t.own > 1e-7 * samples).collect();
+        let others: Vec<&Track> = self.tracks[1..].iter().filter(|t| t.own > SILENT * samples).collect();
         // the share of a track found on the first one is 1 if it is mixed into it as it is, and 0 if it is only here
         let shared: f64 = others.iter().map(|t| t.with_first.clamp(0.0, t.own)).sum();
         let all: f64 = others.iter().map(|t| t.own).sum();
         let in_first = (all > 0.0).then(|| (shared / all) as f32);
-        Loudness { power: self.tracks.into_iter().map(|t| t.power).collect(), in_first }
+        let mut again: Vec<usize> = Vec::new();
+        for i in 1..self.tracks.len() {
+            // a microphone that hears the speakers has them on it as well, but a voice besides: that is much quieter than what it hears
+            let as_loud = |before: usize| (0.25..4.0).contains(&(self.tracks[i].own / self.tracks[before].own));
+            if (0..i).any(|before| !again.contains(&before) && as_loud(before) && repeats(&self.tracks[before].sound, &self.tracks[i].sound)) {
+                again.push(i);
+            }
+        }
+        Loudness { repeats: again, power: self.tracks.into_iter().map(|t| t.power).collect(), in_first }
     }
 }
 
@@ -176,7 +259,7 @@ mod tests {
             meter.finish()
         };
         let sound: Vec<i16> = tone(0.0, 400).chain(tone(1000.0, 400)).chain(tone(20.0, 800)).chain(tone(1000.0, 100)).collect();
-        let Loudness { power, in_first } = measure(sound.clone());
+        let Loudness { power, in_first, .. } = measure(sound.clone());
         let out = &power[0];
         assert_eq!((out.len(), in_first), (5, None));
         assert!(out[0] == 0.0 && (0.10..0.13).contains(&out[1]), "{out:?}");
@@ -200,6 +283,33 @@ mod tests {
         assert!(measure(&[game.clone(), voice.clone()]).unwrap() < 0.05);
         assert!(measure(&[voice.clone(), game.clone(), silence.clone()]).unwrap() < 0.05);
         assert_eq!(measure(&[mix, silence]), None);
+    }
+
+    #[test]
+    fn finds_the_same_sound_a_little_later() {
+        let noise = |seed: u32| {
+            let next = move |n: &mut u32| {
+                *n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                Some((*n >> 18) as i16 - 8192)
+            };
+            std::iter::successors(Some(seed), |n| Some(*n)).scan(seed, move |n, _| next(n)).take(9000).collect::<Vec<i16>>()
+        };
+        let (game, voice) = (noise(1), noise(2).iter().map(|s| s / 3).collect::<Vec<i16>>());
+        let late = |by: usize, times: i16| -> Vec<i16> { std::iter::repeat_n(0, by).chain(game.iter().map(|s| s / times)).take(9000).collect() };
+        let found = |tracks: &[Vec<i16>]| {
+            let mut meter = Meter::new(tracks.len(), 400);
+            (0..tracks[0].len()).for_each(|i| meter.add(tracks.iter().map(|t| t[i])));
+            meter.finish().repeats
+        };
+        // 26 ms late; a voice of its own, and silence
+        assert_eq!(found(&[game.clone(), late(208, 1), voice.clone(), vec![0; 9000]]), [1]);
+        assert_eq!(found(&[late(208, 1), game.clone()]), [1], "or sooner");
+        assert!(found(&[game.clone(), late(208, 3)]).is_empty(), "a microphone beside the speakers");
+        assert!(found(&[game.clone(), voice, late(4000, 1)]).is_empty(), "half a second is an echo that was meant");
+        let fast = |i: usize| game.get((i as f64 * TOO_FAST) as usize + 100).copied().unwrap_or(0);
+        assert_eq!(found(&[game.clone(), (0..9000).map(fast).collect()]), [1], "too fast");
+        let hum: Vec<i16> = tone(431.0, 9000).collect();
+        assert!(found(&[game, hum]).is_empty());
     }
 
     #[test]

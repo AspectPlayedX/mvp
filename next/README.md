@@ -78,7 +78,7 @@ What differs from Windows:
 
 - <kbd>⌘</kbd> takes the place of Ctrl, and ⌘⌫ recycles a clip as well.
 - Settings are in `~/Library/Application Support/MVP`, deleted clips go to the Trash. Where they were is noted in `recycled.txt` there, as macOS doesn't tell.
-- The menu bar has what is done most: opening, the open clip's file, playback, settings and shortcuts.
+- The menu bar has what is done most: opening, the open clip's file, `Export As GIF`, `Undo`, playback, settings and shortcuts.
 - The media keys, headphones and Control Center play, pause and change clips.
 - The icon in the Dock shows how far an export is, and `!` when it failed.
 - `Choose Folder` is what `Select Directory` is elsewhere, and `Show In Finder` what `Show In Folder` is.
@@ -184,6 +184,7 @@ Before the folders of the chosen directory is the Recycle Bin, or the Trash on L
 - **GIF** is one of the choices under `Content` in `Export`, for a selection. Without one, G makes a GIF of the whole clip. It plays over and over and has no sound. You choose its quality, resolution and frame rate, and MVP says beforehand about how large the file will be, measured on a few frames of the clip. In a short clip where something only happens now and then, such as a screen recording, that number is grey until MVP has looked at all of it.
   - `Low` has 64 colours, and came to between 0.55 and 0.66 times the size of `Medium` in our tests. `High` has as many colours as `Medium`, 256, but blends them more finely, and took 1.2 to 2.5 times as much.
   - `Auto` is 480p at 20 FPS, or what the clip has if that is less.
+- Some recorders write the same sound on two tracks, a moment apart or at another speed, which echoes when both play. The second one is left out of `All` as soon as the clip has been read, and can still be chosen under Audio. One that has more on it, such as your voice, stays.
 - **Track Volume**, under Audio, sets how loud each audio track is, from 0 to 200%. It is heard at once, applies to everything made of the clip, and lasts until the player is closed.
 
 ## Watching

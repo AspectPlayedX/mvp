@@ -106,6 +106,11 @@ impl Scan {
         self.found.as_ref()?.in_first
     }
 
+    /// The tracks that only repeat another one, see `Loudness`.
+    pub fn repeats(&self) -> Vec<usize> {
+        self.found.iter().flat_map(|found| &found.repeats).filter_map(|i| self.tracks.get(*i).copied()).collect()
+    }
+
     /// The ridge shows what is heard, each track as loud as it is played. False if one was asked for that wasn't read.
     pub fn show(&mut self, heard: &[(usize, f32)]) -> bool {
         if heard.iter().any(|(t, _)| !self.tracks.contains(t)) {
