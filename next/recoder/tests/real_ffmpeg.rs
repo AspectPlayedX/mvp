@@ -894,6 +894,28 @@ fn a_frame_shows_what_the_settings_will_make_of_it() {
     assert_eq!(room.files(), ["clip.mp4"]);
 }
 
+/// A copy that was cut without re-encoding begins at a keyframe, and hides what comes before the cut.
+#[test]
+fn a_blur_leaves_out_what_the_clip_hides() {
+    let (Some(room), Some(engine)) = (Room::new("blur-hidden"), engine()) else { return };
+    let whole = room.make("whole.mp4", &[&numbered("30", 4), "sine=d=4"], &h264("30"));
+    let clip = room.folder.join("clip.mp4");
+    let cut = room.ffmpeg().args(["-ss", "1.5", "-i"]).arg(&whole).args(["-c", "copy"]).arg(&clip).output().unwrap();
+    assert!(cut.status.success(), "{}", String::from_utf8_lossy(&cut.stderr));
+    assert_eq!(room.numbers(&clip), (45..120).collect::<Vec<_>>());
+
+    let plain = BlurConfig { blur: false, interpolate: false, deduplicate: false, filters: false, ..BlurConfig::default() };
+    let look = blurred_frame(&room.tools, &engine, &plain, &clip, 0.51, 180, &Canceller::default()).unwrap();
+    assert_eq!(number(|x| look.rgba[(320 * 20 + x) * 4]), 60);
+    let made = blur(&room.tools, &engine, &blurry(&clip, plain.clone()), &Canceller::default(), &mut |_| {}).unwrap();
+    assert_eq!(room.numbers(&made.path), (45..120).collect::<Vec<_>>());
+
+    // half as fast, everything lasts twice as long, what is hidden too
+    let slow = BlurConfig { timescale: true, output_timescale: 0.5, ..plain };
+    let made = blur(&room.tools, &engine, &blurry(&clip, slow), &Canceller::default(), &mut |_| {}).unwrap();
+    assert_eq!(room.numbers(&made.path), (45..120).collect::<Vec<_>>());
+}
+
 #[test]
 fn a_blur_stops_at_once() {
     let (Some(room), Some(engine)) = (Room::new("blur-stop"), engine()) else { return };

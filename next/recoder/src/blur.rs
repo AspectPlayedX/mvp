@@ -12,6 +12,7 @@ use crate::convert::on_scale_of;
 use crate::errors::{cause, explain_io, shorten};
 use crate::ffmpeg::{command, worker, Tools, PATIENCE};
 use crate::frame::{shrunk, Picture};
+use crate::frames::frames_around;
 use crate::job::{run_job, run_picturing, spawn, Canceller, CANCELLED, QUIET, REPORT, REPORT_ASIDE};
 use crate::names::{extended, sweep, unique_path, Kind, Work};
 use crate::probe::{accept, probe, Audio, MediaInfo, Video};
@@ -771,8 +772,8 @@ impl BlurEngine {
         self.rife_card.max(0)
     }
 
-    /// The script on its way to ffmpeg, as raw pictures. `only`: this one alone, counted in the frames that come out.
-    fn script(&self, info: &MediaInfo, video: &Video, config: &BlurConfig, card: &str, only: Option<u64>) -> Command {
+    /// The script on its way to ffmpeg, as raw pictures, from the frame `first` on, counted in those that come out. `only`: that one alone.
+    fn script(&self, info: &MediaInfo, video: &Video, config: &BlurConfig, card: &str, first: u64, only: bool) -> Command {
         let mut run = self.runner(worker);
         let (top, bottom) = video.rate.split_once('/').unwrap_or((&video.rate, "1"));
         let range = if video.colour.range.is_empty() { "undefined" } else { &video.colour.range };
@@ -783,8 +784,9 @@ impl BlurEngine {
             run.arg("-a").arg(format!("{key}={value}"));
         }
         run.args(["-a", self.plugins()]);
-        if let Some(frame) = only {
-            run.args(["-s", &frame.to_string(), "-e", &frame.to_string()]);
+        run.args(["-s", &first.to_string()]);
+        if only {
+            run.args(["-e", &first.to_string()]);
         }
         run.arg(lib(&self.folder, "blur.py")).arg("-");
         run
@@ -943,6 +945,15 @@ fn handles_sound(arguments: &str) -> bool {
     ["-c:a copy", "-codec:a copy", "-acodec copy", "-c copy", "-codec copy", "-af ", "-filter:a", "-an"].iter().any(|own| arguments.contains(own))
 }
 
+/// How many frames come out before the clip begins. One that was cut without encoding it anew starts at a keyframe and hides what
+/// is before the cut, but Blur reads that as well.
+fn hidden(tools: &Tools, info: &MediaInfo, video: &Video, config: &BlurConfig) -> u64 {
+    // shortcut: what is hidden after the end still gets rendered; matters once clips turn up that hide more than a few frames there
+    let frames = frames_around(tools, info, 0.0, 0.0).map_or(Vec::new(), |frames| frames.list);
+    let before = frames.iter().filter(|frame| !frame.shown).map(|frame| -frame.at).fold(0.0, f64::max);
+    (config.length(before) * config.renders_at(video.fps)).round() as u64
+}
+
 /// Renders a file with motion blur, blocking until done. The original stays as it is.
 pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &Canceller, on_event: &mut dyn FnMut(BlurEvent)) -> Result<MediaInfo, String> {
     let (ffmpeg, config) = (tools.ffmpeg()?, &options.config);
@@ -957,7 +968,7 @@ pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &
     let target = folder.join(format!("{}.{}", config.name(&stem), config.container));
     sweep(folder);
     let work = Work::on(&target, Kind::Recode);
-    let length = config.length(info.duration);
+    let (length, first) = (config.length(info.duration), hidden(tools, &info, video, config));
 
     let mut render = |gpu: bool| {
         let mut encode = worker(ffmpeg);
@@ -987,7 +998,7 @@ pub fn blur(tools: &Tools, engine: &BlurEngine, options: &BlurOptions, cancel: &
             encode.args(["-map", "0:v", "-vf", &filters.join(","), "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]);
         }
         let card = CARDS[card(gpu, &options.encoders)];
-        piped(engine.script(&info, video, config, card, None), encode, length, cancel, small, on_event)
+        piped(engine.script(&info, video, config, card, first, false), encode, length, cancel, small, on_event)
     };
     let mut done = render(config.gpu_encoding);
     if done.is_err() && !cancel.is_cancelled() && config.gpu_encoding && config.custom_ffmpeg.is_empty() {
@@ -1072,7 +1083,7 @@ pub fn blurred_frame(tools: &Tools, engine: &BlurEngine, config: &BlurConfig, so
     let video = info.picture()?;
     let fps = config.renders_at(video.fps);
     let last = (config.length(info.duration) * fps - 2.0).max(0.0);
-    let frame = (config.length(at.max(0.0)) * fps).clamp(0.0, last) as u64;
+    let frame = (config.length(at.max(0.0)) * fps).clamp(0.0, last) as u64 + hidden(tools, &info, video, config);
     let (wide, tall) = shrunk(video, tall);
 
     let mut filters = after(video);
@@ -1080,7 +1091,7 @@ pub fn blurred_frame(tools: &Tools, engine: &BlurEngine, config: &BlurConfig, so
     let mut shrink = command(tools.ffmpeg()?);
     shrink.args(QUIET).args(["-i", "-", "-vf", &filters.join(","), "-frames:v", "1", "-f", "rawvideo", "-"]);
 
-    let mut script = engine.script(&info, video, config, CARDS[0], Some(frame));
+    let mut script = engine.script(&info, video, config, CARDS[0], frame, true);
     let mut child = spawn(script.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|_| "Blur Can't Be Started")?;
     let (pictures, said) = (child.stdout.take().ok_or("Blur Can't Be Started")?, child.stderr.take());
     let rendering = Canceller::default();
